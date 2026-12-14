@@ -16,13 +16,14 @@ import zlib
 import unpack_backends
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
-    FormatError, archive_members, auto_base64, decode_stream, decode_text,
+    FormatError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
     detect_format, upx_decode,
 )
 
 
 MAX_INPUT = 512 * 1024 * 1024
 MAX_LAYER_FILES = 256
+MAX_NESTED_LIFTS = 4
 MAX_REGION = 128 * 1024 * 1024
 MAX_DICTIONARY = 32 * 1024 * 1024
 MAX_QML = 1024 * 1024
@@ -30,6 +31,7 @@ MAX_CANDIDATES = 512
 QLZ_HEADER = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
 QML_START = re.compile(rb"(?:\xef\xbb\xbf)?import (?:Qt|\.)")
 GZIP_HEADER = re.compile(rb"\x1f\x8b\x08")
+PACKER_PREFIXES = (".themida", ".winlice", ".vmp", ".eac", "upx", ".upx")
 
 
 @dataclass(frozen=True)
@@ -401,16 +403,16 @@ def clear_mapped_certificate(view):
         struct.pack_into("<II", view, opt + directory + 32, 0, 0)
 
 
-def run_vmp_backend(data, input_name, original, digest, opts, stage, record):
+def run_vmp_backend(data, input_name, original, digest, opts, stage, record, import_dir):
     output = stage / "backends" / "vmpunpack"
     output.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="unpack-vmp-") as temporary:
         work = Path(temporary)
         source = work / "input" / input_name
-        if not opts.vmpunpack_output:
+        if not import_dir:
             source.parent.mkdir()
             source.write_bytes(data)
-        image_name, artifacts = unpack_backends.vmpunpack(opts, source, work, output, digest)
+        image_name, artifacts = unpack_backends.vmpunpack(opts, source, work, output, digest, import_dir)
     record["artifacts"] = artifacts
     meta_path = output / "unpacked.meta"
     if meta_path.stat().st_size > 4096:
@@ -456,7 +458,47 @@ def lift_backend(name, opts, image, stage, record):
     record["status"] = "completed" if record["artifacts"] else "no-results"
 
 
-def recover_pe(data, path, opts, stage):
+def entry_section(pe):
+    return next((s for s in pe.sections if 0 <= pe.entry_rva - s.rva < max(s.virtual_size, s.raw_size)), None)
+
+
+def automatic_vmp(path, digest, opts, needs_recovery, nested, warnings):
+    if opts.dump:
+        return None, None
+    if not nested:
+        candidate = path.with_name(f"{path.stem}_unpacked")
+        if candidate.is_dir():
+            try:
+                unpack_backends.vmp_artifact_names(candidate, digest)
+            except (FormatError, OSError) as exc:
+                warnings.append(f"Skipped vmpunpack output beside the input: {exc}")
+            else:
+                return candidate, {"status": "pending", "reason": "Matching vmpunpack output beside the input"}
+    if not needs_recovery:
+        return None, None
+    problem = ("Live vmpunpack is available for top-level inputs." if nested else
+               unpack_backends.vmp_setup_problem())
+    if problem:
+        return None, {"status": "skipped", "reason": problem}
+    return None, {"status": "pending", "reason": "VMProtect sections and a packed PE layout"}
+
+
+def automatic_mergen(pe, allow_lift, packed_entry=False):
+    section = entry_section(pe)
+    if (packed_entry or not pe.entry_rva or section is None or not section.flags & 0x20000000 or
+            pe.file_offset(pe.entry_rva) is None or
+            section.name.lower().startswith(PACKER_PREFIXES)):
+        return None
+    if not allow_lift:
+        return {"status": "skipped", "reason": "Reached the automatic function-lift limit for nested files"}
+    try:
+        unpack_backends.executable(None, "mergen")
+    except (FormatError, OSError) as exc:
+        return {"status": "skipped", "reason": str(exc)}
+    return {"status": "pending", "reason": "File-backed native x64 entry point"}
+
+
+def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     original = PE.parse(data)
     digest = sha256(data).hexdigest()
     warnings = []
@@ -471,20 +513,42 @@ def recover_pe(data, path, opts, stage):
         "qml": [],
         "warnings": warnings,
     }
+    indicators = [s.name for s in original.sections if s.name.lower().startswith(PACKER_PREFIXES)]
+    has_zero_raw_exec = any(s.flags & 0x20000000 and s.missing_file_data for s in original.sections)
+    vmp_markers = b"VMProtectBegin" in data or b"VMProtectEnd" in data
+    vmprotect = any(name.lower().startswith(".vmp") for name in indicators) or vmp_markers
+    entry = entry_section(original)
+    renamed_packed_entry = (
+        entry is not None and len(original.sections) > 1 and
+        entry != original.sections[0] and has_zero_raw_exec
+    )
+    protected_entry = (entry is not None and entry.name in indicators) or renamed_packed_entry
+    needs_vmp_recovery = vmprotect and (
+        (entry is not None and entry.name.lower().startswith(".vmp")) or
+        renamed_packed_entry or
+        (not protected_entry and has_zero_raw_exec)
+    )
+    automatic = not opts.backend and not opts.no_backends
+    auto_native = automatic and original.machine == 0x8664 and not original.cli_rva
+    report["backend_mode"] = "auto" if automatic else "off" if opts.no_backends else "manual"
+
     backend_order = sorted(opts.backend, key=lambda name: name != "vmpunpack")
     backend_records = {name: {"backend": name, "status": "pending"} for name in backend_order}
-    if backend_records:
-        report["backends"] = list(backend_records.values())
+    import_dir = opts.vmpunpack_output
+    if auto_native:
+        import_dir, choice = automatic_vmp(path, digest, opts, needs_vmp_recovery, nested, warnings)
+        if choice:
+            backend_records["vmpunpack"] = {"backend": "vmpunpack", **choice}
 
     dump = dump_data = lifted_image = None
     vmp_record = backend_records.get("vmpunpack")
-    if vmp_record is not None:
+    if vmp_record is not None and vmp_record["status"] == "pending":
         vmp_record["input_sha256"] = digest
         try:
             if original.machine != 0x8664:
                 raise FormatError("vmpunpack expects a native x64 PE")
             dump, dump_data, lifted_image = run_vmp_backend(
-                data, path.name, original, digest, opts, stage, vmp_record
+                data, path.name, original, digest, opts, stage, vmp_record, import_dir
             )
         except (FormatError, OSError) as exc:
             vmp_record.update(status="failed", error=str(exc))
@@ -511,15 +575,34 @@ def recover_pe(data, path, opts, stage):
             "entry_rva": vmp_record["oep_rva"] if vmp_recovered else pe.entry_rva,
             **image_record,
         }
-        if lifted_image is None and any(name in backend_records for name in ("mergen", "novmp")):
+        if lifted_image is None and (auto_native or any(name in backend_records for name in ("mergen", "novmp"))):
             lifted_image = mapped_file_view(dump_data, pe) if mapped else dump_data
     else:
         decoded = lzma_descriptor_recovery(data, original)
         regions = file_regions(data, original) + decoded
         recovered = [(r, "raw-lzma1", r.data) for r in decoded]
 
+    if auto_native:
+        if lifted_image is not None or not needs_vmp_recovery:
+            try:
+                lift_pe = PE.parse(lifted_image) if lifted_image is not None else original
+            except FormatError as exc:
+                choice = {"status": "skipped", "reason": f"Analysis image could not be lifted: {exc}"}
+            else:
+                lift_packed = protected_entry if lifted_image is None else False
+                choice = automatic_mergen(lift_pe, allow_lift, packed_entry=lift_packed)
+            if choice:
+                backend_records["mergen"] = {"backend": "mergen", **choice}
+        if vmprotect:
+            backend_records["novmp"] = {
+                "backend": "novmp", "status": "skipped",
+                "reason": "VMProtect sections detected. NoVmp evaluates VM-handler code in its process and requires explicit selection.",
+            }
+    if backend_records:
+        report["backends"] = list(backend_records.values())
+
     for name, record in backend_records.items():
-        if name == "vmpunpack":
+        if name == "vmpunpack" or record["status"] != "pending":
             continue
         try:
             if original.machine != 0x8664:
@@ -584,11 +667,9 @@ def recover_pe(data, path, opts, stage):
         {"section": s.name, "rva": s.rva, "virtual_size": s.virtual_size}
         for s in original.sections if s.missing_file_data and s.rva not in restored
     ]
-    report["packer_section_indicators"] = [
-        section.name for section in original.sections
-        if section.name.lower().startswith((".themida", ".winlice", ".vmp", ".eac", "upx", ".upx"))
-    ]
-    report["status"] = ("partial" if report["sections_without_file_data"] else
+    report["packer_section_indicators"] = indicators
+    unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None
+    report["status"] = ("partial" if report["sections_without_file_data"] or unrecovered else
                         "sections-recovered" if restored else "inspected")
     return report
 
@@ -604,6 +685,7 @@ class LayerWalker:
         self.warnings = []
         self.seen = {}
         self.remaining = MAX_INPUT
+        self.nested_lifts = 0
 
     def visit(self, data, name, parent=None, depth=0, forced=None):
         layer_id = len(self.layers)
@@ -631,20 +713,30 @@ class LayerWalker:
             folder = self.stage / f"pe/{layer_id:04d}"
             folder.mkdir(parents=True)
             try:
-                report = recover_pe(data, Path(name), self.opts, folder)
+                report = recover_pe(data, Path(name), self.opts, folder, nested=True,
+                                    allow_lift=self.nested_lifts < MAX_NESTED_LIFTS)
             except FormatError as exc:
                 entry.update(status="invalid", reason=str(exc))
             else:
                 report_path = f"pe/{layer_id:04d}/report.json"
                 (self.stage / report_path).write_text(json.dumps(report, indent=2) + "\n",
                                                      encoding="utf-8")
-                entry.update(status=report["status"], pe_report=report_path)
+                attempted = [item for item in report.get("backends", ()) if item["status"] != "skipped"]
+                self.nested_lifts += len(attempted)
+                status = "partial" if any(item["status"] == "failed" for item in attempted) else report["status"]
+                entry.update(status=status, pe_report=report_path)
             return
 
         limit = min(self.remaining, MAX_MEMBER)
-        automatic = auto_base64(data, limit) if kind == "unknown" else None
-        if automatic is not None:
-            entry["format"] = kind = "base64"
+        automatic = None
+        if kind == "unknown":
+            automatic = auto_hex(data, limit)
+            if automatic is not None:
+                entry["format"] = kind = "hex"
+            else:
+                automatic = auto_base64(data, limit)
+                if automatic is not None:
+                    entry["format"] = kind = "base64"
         if kind in {"elf", "mach-o", "wasm", "java-class", "png", "pdf", "unknown"}:
             if kind == "unknown":
                 entry.update(status="unsupported", reason="No supported format signature")
@@ -739,7 +831,8 @@ def main():
     parser.add_argument("--libarchive", type=Path, help="path to the libarchive DLL or shared library")
     parser.add_argument("--password-file", type=Path, help="file containing an archive's known password")
     parser.add_argument("--backend", action="append", choices=unpack_backends.BACKENDS, default=[],
-                        help="run an additional PE backend; repeat to select more than one")
+                        help="override automatic PE backend selection; repeat to select more than one")
+    parser.add_argument("--no-backends", action="store_true", help="skip optional PE analysis backends")
     parser.add_argument("--backend-timeout", type=int, default=300, help="seconds per backend")
     parser.add_argument("--mergen", type=Path, help="path to Mergen's lifter executable")
     parser.add_argument("--lift-va", type=address, help="Mergen function VA (defaults to the PE entry VA)")
@@ -764,9 +857,15 @@ def main():
         "novmp": (opts.novmp, opts.novmp_rva, opts.novmp_section, opts.novmp_base),
         "vmpunpack": (opts.vmpunpack, opts.vmpunpack_oep, opts.vmpunpack_output),
     }
-    for backend, values in backend_options.items():
-        if backend not in opts.backend and any(value is not None for value in values):
-            parser.error(f"{backend} options require --backend {backend}")
+    configured = [name for name, values in backend_options.items() if any(value is not None for value in values)]
+    if opts.no_backends and (opts.backend or configured):
+        parser.error("--no-backends cannot be combined with PE backend options")
+    if opts.backend:
+        for name in configured:
+            if name not in opts.backend:
+                parser.error(f"{name} options require --backend {name} when selecting backends manually")
+    else:
+        opts.backend = configured
     if not 1 <= opts.backend_timeout <= 1800:
         parser.error("--backend-timeout must be between 1 and 1800 seconds")
     if opts.vmpunpack_output and (opts.vmpunpack or opts.vmpunpack_oep):
@@ -820,7 +919,8 @@ def main():
               f"{len(report['embedded_pe'])} embedded PEs, {len(report['qml'])} QML resources, "
               f"{len(report['gzip_resources'])} GZip resources")
     for backend in report.get("backends", ()):
-        detail = f" ({backend['error']})" if "error" in backend else ""
+        message = backend.get("error") or backend.get("reason")
+        detail = f" ({message})" if message else ""
         print(f"{backend['backend']}: {backend['status']}{detail}")
     print(output / "report.json")
     if any(backend["status"] == "failed" for backend in report.get("backends", ())):

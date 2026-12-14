@@ -104,15 +104,30 @@ def lift(name, opts, source, work, destination, va):
     return publish(routines, destination, names)
 
 
-def vmpunpack(opts, source, work, destination, require_hash):
-    if opts.vmpunpack_output:
-        out = opts.vmpunpack_output.resolve()
+def vmp_entry(path=None):
+    entry = (path or TOOLS / "vmpunpack").resolve()
+    return entry / "vmpunpack" / "vmpunpack.py" if entry.is_dir() else entry
+
+
+def vmp_setup_problem():
+    if os.name != "nt":
+        return "The live vmpunpack engine requires Windows x64. Supply its output to import it."
+    entry = vmp_entry()
+    root = entry.parent.parent
+    emuroot = root / "emu_root" / "root"
+    if not (entry.is_file() and (root / "sogen" / "analyzer.exe").is_file() and
+            (emuroot / "registry").is_dir() and (emuroot / "filesys").is_dir()):
+        return "The vmpunpack engine is not configured. Run tools/vmpunpack/setup.cmd."
+    return None
+
+
+def vmpunpack(opts, source, work, destination, require_hash, import_dir):
+    if import_dir:
+        out = import_dir.resolve()
     else:
         if os.name != "nt":
             raise FormatError("vmpunpack requires its Windows x64 runner and emulation root")
-        entry = (opts.vmpunpack or TOOLS / "vmpunpack").resolve()
-        if entry.is_dir():
-            entry = entry / "vmpunpack" / "vmpunpack.py"
+        entry = vmp_entry(opts.vmpunpack)
         if not entry.is_file():
             raise FormatError("Cannot find the vmpunpack Python entry point")
         out = work / "result"
@@ -122,6 +137,11 @@ def vmpunpack(opts, source, work, destination, require_hash):
             command.extend(["--oep", hex(opts.vmpunpack_oep)])
         invoke(command, work, destination / "backend.log", opts.backend_timeout + 30)
 
+    names = vmp_artifact_names(out, require_hash)
+    return names[2], publish(out, destination, names)
+
+
+def vmp_artifact_names(out, require_hash):
     iocs = out / "iocs.txt"
     if not iocs.is_file() or iocs.is_symlink():
         raise FormatError("vmpunpack output is missing its source SHA-256 record in iocs.txt")
@@ -137,4 +157,4 @@ def vmpunpack(opts, source, work, destination, require_hash):
     if any((out / name).is_symlink() or not (out / name).is_file() or
            not (out / name).stat().st_size for name in names):
         raise FormatError("vmpunpack output is incomplete")
-    return images[0], publish(out, destination, names)
+    return names

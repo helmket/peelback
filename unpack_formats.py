@@ -39,6 +39,7 @@ MACHO_MAGICS = {
     )
 }
 BASE64_PATTERN = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
+HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 
 
 def detect_format(data):
@@ -122,6 +123,19 @@ def decode_text(data, kind, limit):
     return plain
 
 
+def auto_hex(data, limit):
+    if not 16 <= len(data) <= min(limit * 2, 4 * 1024 * 1024):
+        return None
+    text = b"".join(data.split())
+    if len(text) < 16 or len(text) % 2 or not HEX_PATTERN.fullmatch(text):
+        return None
+    try:
+        plain = decode_text(text, "hex", limit)
+    except (binascii.Error, FormatError):
+        return None
+    return plain if detect_format(plain) != "unknown" else None
+
+
 def auto_base64(data, limit):
     if not 16 <= len(data) <= min(limit * 2, 4 * 1024 * 1024):
         return None
@@ -166,8 +180,23 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
         yield from libarchive_members(data, kind, limit, password, warnings, archive_library)
 
 
+def find_libarchive(archive_library):
+    if archive_library:
+        return str(archive_library.resolve())
+    found = find_library("archive")
+    if found:
+        return found
+    for candidate in (
+        Path("/opt/homebrew/opt/libarchive/lib/libarchive.dylib"),
+        Path("/usr/local/opt/libarchive/lib/libarchive.dylib"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def libarchive_members(data, kind, limit, password, warnings, archive_library):
-    library = str(archive_library.resolve()) if archive_library else find_library("archive")
+    library = find_libarchive(archive_library)
     if library is None:
         raise FormatError(f"{kind} archive support requires libarchive. Pass its path with --libarchive.")
     try:

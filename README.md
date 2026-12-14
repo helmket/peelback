@@ -8,19 +8,23 @@ Windows PowerShell
 
 ```powershell
 py -3 .\unpack.py .\sample.zip -o .\recovery\archive
-py -3 .\unpack.py .\sample.exe --dump .\mapped.bin --dump-layout mapped -o .\recovery\pe
+py -3 .\unpack.py .\sample.exe -o .\recovery\pe
 ```
 
 macOS Terminal
 
 ```sh
 python3 unpack.py sample.zip -o recovery/archive
-python3 unpack.py sample.exe --dump mapped.bin --dump-layout mapped -o recovery/pe
+python3 unpack.py sample.exe -o recovery/pe
 ```
 
-Each run writes to a new output directory. `report.json` records detected formats, source SHA-256 digests, artifacts, and incomplete stages. The core handles ZIP, TAR, GZip, bzip2, XZ, zlib, LZMA, Base64, hex, and PE inspection. Zstandard requires Python 3.14 or newer. Use `--upx` for a local UPX executable and `--libarchive` for a local libarchive DLL or dylib when decoding RAR and 7z. The library must match Python's process architecture. [UPX](https://upx.github.io/), [libarchive](https://libarchive.org/)
+Each run writes to a new output directory. `report.json` records detected formats, source SHA-256 digests, artifacts, and incomplete stages. The core automatically detects and unpacks ZIP, TAR, GZip, bzip2, XZ, zlib, LZMA, Base64, hex, UPX (when `upx` is on `PATH`), and PE structures. Zstandard requires Python 3.14 or newer. Use `--upx` to specify a UPX executable explicitly and `--libarchive` for a local libarchive DLL or dylib when decoding RAR and 7z (standard system and Homebrew libarchive paths are checked automatically). The library must match Python's process architecture. [UPX](https://upx.github.io/), [libarchive](https://libarchive.org/)
 
 ## Optional PE backends
+
+The default run detects the format and selects compatible analysis automatically. For an x64 PE with a file-backed native entry point, it tries Mergen when installed. It imports matching vmpunpack output from a sibling `<input-stem>_unpacked` directory when present. On Windows it can also use a configured vmpunpack engine when VMProtect section names, SDK markers, or a zero-raw-size executable section layout suggest the file is still packed. The report records the evidence behind each selection and explains skipped backends. These checks are heuristic and can still miss custom packers that obscure both section names and layout.
+
+NoVmp evaluates VM-handler code in its own process. When automatic analysis finds VMProtect indicators, it reports NoVmp as an option for an unpacked image. Request a NoVmp run with `--backend novmp`. Use `--backend` to override automatic selection and `--no-backends` to skip optional PE tools. You can pass an existing analysis image with `--dump` and use `--dump-layout mapped` for an RVA-indexed dump.
 
 | Backend | Windows x64 | macOS | Output |
 | --- | --- | --- | --- |
@@ -34,7 +38,7 @@ Set `--mergen` or `--novmp` to select an executable explicitly. The CLI then che
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\install-windows.ps1
-py -3 .\unpack.py .\unpacked.exe --backend mergen --backend novmp -o .\recovery\lift
+py -3 .\unpack.py .\unpacked.exe -o .\recovery\lift
 ```
 
 The installer downloads and checks hashes for Mergen v0.7 and NoVmp v1.0.6. To run vmpunpack, set up the engine in the vendored v0.2.0 checkout and verify it before the first run. [vmpunpack installation](tools/vmpunpack/README.md#install)
@@ -42,7 +46,7 @@ The installer downloads and checks hashes for Mergen v0.7 and NoVmp v1.0.6. To r
 ```powershell
 .\tools\vmpunpack\setup.cmd
 .\tools\vmpunpack\setup.cmd --check
-py -3 .\unpack.py .\packed.exe --backend vmpunpack --backend novmp -o .\recovery\vmprotect
+py -3 .\unpack.py .\packed.exe -o .\recovery\vmprotect
 ```
 
 To use another configured checkout, pass `--vmpunpack C:\path\to\vmpunpack`.
@@ -52,12 +56,11 @@ To use another configured checkout, pass `--vmpunpack C:\path\to\vmpunpack`.
 Run `python3 unpack.py` for the portable core. To lift functions, put native builds at the tool paths in the table or pass their paths explicitly. The local Apple Silicon Mergen build uses LLVM 23 from Homebrew. The local macOS x86-64 NoVmp build uses Rosetta on Apple Silicon. These native executables are local dependencies, so a fresh Git checkout needs copies of the tools you want to use.
 
 ```sh
-python3 unpack.py unpacked.exe --backend mergen --backend novmp -o recovery/lift
-python3 unpack.py packed.exe --backend vmpunpack \
-  --vmpunpack-output windows-output --backend novmp -o recovery/vmprotect
+python3 unpack.py unpacked.exe -o recovery/lift
+python3 unpack.py packed.exe -o recovery/vmprotect
 ```
 
-For the second command, copy the Windows run's `backends/vmpunpack` directory to `windows-output`. The importer checks that the report SHA-256 matches the original input and that the rebuilt image and dump match its PE layout. When selected together, vmpunpack runs first and passes the rebuilt PE to the other backends. Backend artifacts and logs are under `backends/`. A failed backend exits with code 1 and still writes the report.
+For automatic import in the second command, copy the Windows run's `backends/vmpunpack` directory next to `packed.exe` and name it `packed_unpacked`. Use `--vmpunpack-output` for an output directory elsewhere. The importer checks that the report SHA-256 matches the original input and that the rebuilt image and dump match its PE layout. When selected together, vmpunpack runs first and passes the rebuilt PE to the other backends. Backend artifacts and logs are under `backends/`. A failed backend on a top-level PE exits with code 1 and still writes the report.
 
 ## Repository contents and checks
 
