@@ -1,0 +1,66 @@
+# Unpacker
+
+Command-line tools for extracting archive layers and analyzing Windows executables on Windows and macOS. The core uses Python 3.9 or newer and its standard library.
+
+## Run
+
+Windows PowerShell
+
+```powershell
+py -3 .\unpack.py .\sample.zip -o .\recovery\archive
+py -3 .\unpack.py .\sample.exe --dump .\mapped.bin --dump-layout mapped -o .\recovery\pe
+```
+
+macOS Terminal
+
+```sh
+python3 unpack.py sample.zip -o recovery/archive
+python3 unpack.py sample.exe --dump mapped.bin --dump-layout mapped -o recovery/pe
+```
+
+Each run writes to a new output directory. `report.json` records detected formats, source SHA-256 digests, artifacts, and incomplete stages. The core handles ZIP, TAR, GZip, bzip2, XZ, zlib, LZMA, Base64, hex, and PE inspection. Zstandard requires Python 3.14 or newer. Use `--upx` for a local UPX executable and `--libarchive` for a local libarchive DLL or dylib when decoding RAR and 7z. The library must match Python's process architecture. [UPX](https://upx.github.io/), [libarchive](https://libarchive.org/)
+
+## Optional PE backends
+
+| Backend | Windows x64 | macOS | Output |
+| --- | --- | --- | --- |
+| [Mergen](https://github.com/NaC-L/Mergen) | `tools/mergen/lifter.exe` | `tools/mergen/lifter` | LLVM IR for a native function. Use `--lift-va` for an absolute address. |
+| [NoVmp](https://github.com/can1357/NoVmp#usage) | `tools/novmp/NoVmp.exe` | `tools/novmp/NoVmp` | VTIL for supported VMProtect x64 3.0–3.5 routines in an unpacked image. Use `--novmp-rva` to select a VM entry. |
+| [vmpunpack](https://github.com/milk-analyzer/vmpunpack) | Native engine after setup | Import Windows output | Rebuilt PE and memory dump at the original entry point. |
+
+Set `--mergen` or `--novmp` to select an executable explicitly. The CLI then checks the local tool paths in the table, followed by `PATH`. Mergen and NoVmp expect x64 PE inputs, even when the analysis host uses Apple Silicon.
+
+### Windows x64 setup
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\install-windows.ps1
+py -3 .\unpack.py .\unpacked.exe --backend mergen --backend novmp -o .\recovery\lift
+```
+
+The installer downloads and checks hashes for Mergen v0.7 and NoVmp v1.0.6. To run vmpunpack, set up the engine in the vendored v0.2.0 checkout and verify it before the first run. [vmpunpack installation](tools/vmpunpack/README.md#install)
+
+```powershell
+.\tools\vmpunpack\setup.cmd
+.\tools\vmpunpack\setup.cmd --check
+py -3 .\unpack.py .\packed.exe --backend vmpunpack --backend novmp -o .\recovery\vmprotect
+```
+
+To use another configured checkout, pass `--vmpunpack C:\path\to\vmpunpack`.
+
+### macOS setup
+
+Run `python3 unpack.py` for the portable core. To lift functions, put native builds at the tool paths in the table or pass their paths explicitly. The local Apple Silicon Mergen build uses LLVM 23 from Homebrew. The local macOS x86-64 NoVmp build uses Rosetta on Apple Silicon. These native executables are local dependencies, so a fresh Git checkout needs copies of the tools you want to use.
+
+```sh
+python3 unpack.py unpacked.exe --backend mergen --backend novmp -o recovery/lift
+python3 unpack.py packed.exe --backend vmpunpack \
+  --vmpunpack-output windows-output --backend novmp -o recovery/vmprotect
+```
+
+For the second command, copy the Windows run's `backends/vmpunpack` directory to `windows-output`. The importer checks that the report SHA-256 matches the original input and that the rebuilt image and dump match its PE layout. When selected together, vmpunpack runs first and passes the rebuilt PE to the other backends. Backend artifacts and logs are under `backends/`. A failed backend exits with code 1 and still writes the report.
+
+## Repository contents and checks
+
+The portable project uses explicit analysis dumps with `--dump`. The original workspace contains the sample-specific emulator scripts and cached evidence. The new repository contains the CLI, tests, and vendored vmpunpack Python source, pinned at `c24b1ca8b9f60f7370e308070a864c0eae3ae7cb`. [Upstream source](https://github.com/milk-analyzer/vmpunpack/tree/c24b1ca8b9f60f7370e308070a864c0eae3ae7cb)
+
+Run the tests with `py -3 -B -m unittest discover -s tests -v` on Windows or `python3 -B -m unittest discover -s tests -v` on macOS. CI runs the same suite on both platforms. Tests use generated PE and archive fixtures.

@@ -1,0 +1,265 @@
+"""Bounded, data-only decoders for the unpacker."""
+
+import base64
+import binascii
+import bz2
+import ctypes as c
+from ctypes.util import find_library
+import gzip
+import io
+import lzma
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+import zlib
+
+
+class FormatError(ValueError):
+    """A format or data availability check failed."""
+
+
+MAX_MEMBER = 128 * 1024 * 1024
+XZ_MEMORY_LIMIT = 128 * 1024 * 1024
+ARCHIVE_FORMATS = {"zip", "tar", "7z", "rar"}
+STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
+INPUT_FORMATS = ("auto", "pe", "upx", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
+DECODER_ERRORS = (
+    FormatError, binascii.Error, EOFError, OSError, lzma.LZMAError, zlib.error,
+    zipfile.BadZipFile, tarfile.TarError, subprocess.TimeoutExpired,
+)
+MACHO_MAGICS = {
+    bytes.fromhex(x) for x in (
+        "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "cafebabf",
+        "bebafeca", "bfbafeca",
+    )
+}
+BASE64_PATTERN = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
+
+
+def detect_format(data):
+    if data.startswith(b"MZ"):
+        executable = "pe"
+    elif data.startswith(b"\x7fELF"):
+        executable = "elf"
+    elif data[:4] in MACHO_MAGICS:
+        # Java class files share the big-endian FAT_MAGIC. Check the fat architecture count.
+        executable = "java-class" if (data[:4] == b"\xca\xfe\xba\xbe"
+                                     and int.from_bytes(data[4:8], "big") > 32) else "mach-o"
+    else:
+        executable = None
+    if executable:
+        prefix = data[:131072]
+        if executable != "java-class" and (
+                b"UPX!" in prefix or (b"UPX0\0" in prefix and b"UPX1\0" in prefix)):
+            return "upx"
+        return executable
+    for magic, name in (
+        (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"PK\x07\x08", "zip"),
+        (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"),
+        (b"\x1f\x8b\x08", "gzip"), (b"BZh", "bzip2"), (b"\xfd7zXZ\0", "xz"),
+        (b"\x28\xb5\x2f\xfd", "zstd"), (b"\0asm", "wasm"),
+        (b"\x89PNG\r\n\x1a\n", "png"), (b"%PDF-", "pdf"),
+    ):
+        if data.startswith(magic):
+            return name
+    if len(data) >= 512 and data[257:262] == b"ustar":
+        return "tar"
+    if len(data) > 5 and data[0] == 0x78 and int.from_bytes(data[:2], "big") % 31 == 0:
+        return "zlib"
+    return "unknown"
+
+
+def bounded_read(stream, limit):
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise FormatError("Decoded data exceeds the per-member or remaining output limit")
+    return data
+
+
+def decode_stream(data, kind, limit):
+    if kind == "gzip":
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
+            return bounded_read(archive, limit)
+    if kind == "zstd":
+        try:
+            from compression import zstd
+        except ImportError as exc:
+            raise FormatError("Zstandard requires Python 3.14 or newer") from exc
+        with zstd.ZstdFile(io.BytesIO(data), "rb") as archive:
+            return bounded_read(archive, limit)
+    if kind in {"xz", "lzma-alone"}:
+        decoder = lzma.LZMADecompressor(
+            format=lzma.FORMAT_XZ if kind == "xz" else lzma.FORMAT_ALONE,
+            memlimit=XZ_MEMORY_LIMIT,
+        )
+    elif kind == "bzip2":
+        decoder = bz2.BZ2Decompressor()
+    else:
+        decoder = zlib.decompressobj()
+    plain = decoder.decompress(data, limit + 1)
+    if len(plain) > limit:
+        raise FormatError("Decoded data exceeds the per-member or remaining output limit")
+    if not decoder.eof:
+        raise FormatError(f"Truncated {kind} stream")
+    if decoder.unused_data:
+        raise FormatError(f"Additional data follows the {kind} stream")
+    return plain
+
+
+def decode_text(data, kind, limit):
+    text = b"".join(data.split())
+    maximum = limit * 2 if kind == "hex" else ((limit + 2) // 3) * 4
+    if len(text) > maximum:
+        raise FormatError("Encoded input exceeds the remaining output limit")
+    plain = binascii.unhexlify(text) if kind == "hex" else base64.b64decode(text, validate=True)
+    if len(plain) > limit:
+        raise FormatError("Decoded data exceeds the remaining output limit")
+    return plain
+
+
+def auto_base64(data, limit):
+    if not 16 <= len(data) <= min(limit * 2, 4 * 1024 * 1024):
+        return None
+    text = b"".join(data.split())
+    if len(text) % 4 or not BASE64_PATTERN.fullmatch(text):
+        return None
+    try:
+        plain = decode_text(text, "base64", limit)
+    except (binascii.Error, FormatError):
+        return None
+    return plain if detect_format(plain) != "unknown" else None
+
+
+def archive_members(data, kind, limit, password, warnings, archive_library=None):
+    if kind == "tar":
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            for member in archive:
+                if not member.isfile():
+                    continue
+                if member.size > limit:
+                    warnings.append(f"Skipped TAR member over output limit: {member.name}")
+                    continue
+                with archive.extractfile(member) as stream:
+                    yield member.name, bounded_read(stream, limit)
+    elif kind == "zip":
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for member in archive.infolist():
+                file_type = stat.S_IFMT(member.external_attr >> 16)
+                if member.is_dir() or file_type not in (0, stat.S_IFREG):
+                    continue
+                if member.file_size > limit:
+                    warnings.append(f"Skipped ZIP member over output limit: {member.filename}")
+                    continue
+                try:
+                    with archive.open(member, pwd=password) as stream:
+                        contents = bounded_read(stream, limit)
+                except (RuntimeError, NotImplementedError, zipfile.BadZipFile, FormatError) as exc:
+                    warnings.append(f"Skipped ZIP member {member.filename}: {exc}")
+                    continue
+                yield member.filename, contents
+    else:
+        yield from libarchive_members(data, kind, limit, password, warnings, archive_library)
+
+
+def libarchive_members(data, kind, limit, password, warnings, archive_library):
+    library = str(archive_library.resolve()) if archive_library else find_library("archive")
+    if library is None:
+        raise FormatError(f"{kind} archive support requires libarchive. Pass its path with --libarchive.")
+    try:
+        lib = c.CDLL(library)
+    except OSError as exc:
+        raise FormatError(f"Could not load libarchive from {library}: {exc}") from exc
+
+    def bind(name, result, *args):
+        function = getattr(lib, name)
+        function.restype = result
+        function.argtypes = args
+        return function
+
+    pointer = c.c_void_p
+    reader = bind("archive_read_new", pointer)()
+    if not reader:
+        raise FormatError("Could not create libarchive reader")
+    release = bind("archive_read_free", c.c_int, pointer)
+    error = bind("archive_error_string", c.c_char_p, pointer)
+
+    def require_ok(status):
+        if status != 0:
+            message = error(reader)
+            raise FormatError(message.decode("utf-8", "replace") if message else "libarchive error")
+
+    try:
+        names = ("7zip",) if kind == "7z" else ("rar", "rar5")
+        installed = False
+        for name in names:
+            entry_point = f"archive_read_support_format_{name}"
+            if hasattr(lib, entry_point):
+                require_ok(bind(entry_point, c.c_int, pointer)(reader))
+                installed = True
+        if not installed:
+            raise FormatError(f"Installed libarchive does not support {kind}")
+        if password:
+            require_ok(bind("archive_read_add_passphrase", c.c_int, pointer, c.c_char_p)(reader, password))
+        require_ok(bind("archive_read_open_memory", c.c_int, pointer, c.c_char_p, c.c_size_t)(
+            reader, data, len(data)
+        ))
+        next_entry = bind("archive_read_next_header", c.c_int, pointer, c.POINTER(pointer))
+        entry_name = bind("archive_entry_pathname", c.c_char_p, pointer)
+        entry_type = bind("archive_entry_filetype", c.c_uint, pointer)
+        entry_size = bind("archive_entry_size", c.c_int64, pointer)
+        hardlink = bind("archive_entry_hardlink", c.c_char_p, pointer)
+        read = bind("archive_read_data", c.c_ssize_t, pointer, pointer, c.c_size_t)
+        skip = bind("archive_read_data_skip", c.c_int, pointer)
+        buffer = c.create_string_buffer(64 * 1024)
+        entry = pointer()
+        while True:
+            result = next_entry(reader, c.byref(entry))
+            if result == 1:
+                return
+            require_ok(result)
+            name = (entry_name(entry) or b"member").decode("utf-8", "replace")
+            if entry_type(entry) != stat.S_IFREG or hardlink(entry) is not None:
+                require_ok(skip(reader))
+                continue
+            if entry_size(entry) > limit:
+                warnings.append(f"Skipped {kind} member over output limit: {name}")
+                require_ok(skip(reader))
+                continue
+            contents = bytearray()
+            while True:
+                count = read(reader, buffer, min(len(buffer), limit + 1 - len(contents)))
+                if count == 0:
+                    break
+                if count < 0:
+                    require_ok(count)
+                contents.extend(buffer[:count])
+                if len(contents) > limit:
+                    raise FormatError(f"{kind} member exceeded output limit: {name}")
+            yield name, bytes(contents)
+    finally:
+        release(reader)
+
+
+def upx_decode(data, executable, limit):
+    program = str(executable.resolve()) if executable else shutil.which("upx")
+    if not program:
+        raise FormatError("UPX backend unavailable. Add upx to PATH or pass --upx.")
+    with tempfile.TemporaryDirectory(prefix="unpack-upx-") as temporary:
+        source = Path(temporary) / "packed.bin"
+        destination = Path(temporary) / "decoded.bin"
+        source.write_bytes(data)
+        # The backend reads the executable as data. The source is never invoked.
+        command = [program, "-d", "-q", "-o", str(destination), str(source)]
+        result = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=temporary, timeout=30, check=False,
+        )
+        if result.returncode != 0 or not destination.is_file():
+            raise FormatError(f"UPX could not unpack this image (exit {result.returncode})")
+        with destination.open("rb") as stream:
+            return bounded_read(stream, limit)

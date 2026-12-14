@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+/recovery/
+/samples/
+/tools/mergen/*
+!/tools/mergen/LICENSE
+/tools/novmp/*
+!/tools/novmp/LICENSE
+
+*.exe
+*.dll
+*.sys
+*.bin
+*.vtil

@@ -1,0 +1,832 @@
+#!/usr/bin/env python3
+"""Unpack layered files and recover executable analysis data offline."""
+
+import argparse
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+import lzma
+from pathlib import Path
+import re
+import struct
+import sys
+import tempfile
+import zlib
+
+import unpack_backends
+from unpack_formats import (
+    ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
+    FormatError, archive_members, auto_base64, decode_stream, decode_text,
+    detect_format, upx_decode,
+)
+
+
+MAX_INPUT = 512 * 1024 * 1024
+MAX_LAYER_FILES = 256
+MAX_REGION = 128 * 1024 * 1024
+MAX_DICTIONARY = 32 * 1024 * 1024
+MAX_QML = 1024 * 1024
+MAX_CANDIDATES = 512
+QLZ_HEADER = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
+QML_START = re.compile(rb"(?:\xef\xbb\xbf)?import (?:Qt|\.)")
+GZIP_HEADER = re.compile(rb"\x1f\x8b\x08")
+
+
+@dataclass(frozen=True)
+class Section:
+    name: str
+    rva: int
+    virtual_size: int
+    raw_offset: int
+    raw_size: int
+    flags: int
+
+    @property
+    def missing_file_data(self):
+        uninitialized = self.flags & 0x80 and not self.flags & 0x60
+        return bool(self.virtual_size and not self.raw_size and not uninitialized)
+
+
+@dataclass(frozen=True)
+class PE:
+    machine: int
+    image_base: int
+    image_size: int
+    headers_size: int
+    entry_rva: int
+    file_alignment: int
+    subsystem: int
+    characteristics: int
+    cli_rva: int
+    certificate_size: int
+    extent: int
+    sections: tuple
+
+    @classmethod
+    def parse(cls, headers, available=None, mapped=False):
+        available = len(headers) if available is None else available
+        if len(headers) < 64 or headers[:2] != b"MZ":
+            raise FormatError("Missing DOS header")
+        nt = struct.unpack_from("<I", headers, 0x3C)[0]
+        if nt < 64 or nt + 24 > len(headers) or headers[nt:nt + 4] != b"PE\0\0":
+            raise FormatError("Invalid PE signature")
+        machine, count, _, _, _, opt_size, flags = struct.unpack_from(
+            "<HHIIIHH", headers, nt + 4
+        )
+        opt = nt + 24
+        table = opt + opt_size
+        if not (1 <= count <= 96) or table + count * 40 > len(headers) or opt_size < 96:
+            raise FormatError("Invalid optional header or section table")
+        magic = struct.unpack_from("<H", headers, opt)[0]
+        if magic == 0x10B:
+            image_base = struct.unpack_from("<I", headers, opt + 28)[0]
+            directory = 96
+        elif magic == 0x20B and opt_size >= 112:
+            image_base = struct.unpack_from("<Q", headers, opt + 24)[0]
+            directory = 112
+        else:
+            raise FormatError("Unsupported PE optional header")
+        entry_rva = struct.unpack_from("<I", headers, opt + 16)[0]
+        alignment = struct.unpack_from("<I", headers, opt + 36)[0]
+        image_size, headers_size = struct.unpack_from("<II", headers, opt + 56)
+        subsystem = struct.unpack_from("<H", headers, opt + 68)[0]
+        directories = struct.unpack_from("<I", headers, opt + directory - 4)[0]
+        if table + count * 40 > headers_size or not 0 < alignment <= 0x10000:
+            raise FormatError("Invalid PE alignment or header size")
+        if headers_size > available or image_size < headers_size:
+            raise FormatError("Truncated PE headers or invalid image size")
+        sections = []
+        extent = headers_size
+        for index in range(count):
+            section_at = table + index * 40
+            name, vsize, rva, raw_size, raw_offset = struct.unpack_from(
+                "<8sIIII", headers, section_at
+            )
+            section_flags = struct.unpack_from("<I", headers, section_at + 36)[0]
+            if rva + vsize > image_size:
+                raise FormatError("Section extends beyond the image")
+            if raw_size and not mapped:
+                if raw_offset < headers_size or raw_offset + raw_size > available:
+                    raise FormatError("Truncated or invalid section data")
+                extent = max(extent, raw_offset + raw_size)
+            sections.append(Section(name.rstrip(b"\0").decode("ascii", "replace"),
+                                    rva, vsize, raw_offset, raw_size, section_flags))
+        certificate_size = 0
+        cli_rva = 0
+        if directories > 4 and directory + 40 <= opt_size and not mapped:
+            cert, certificate_size = struct.unpack_from("<II", headers, opt + directory + 32)
+            if certificate_size:
+                if cert < extent or cert + certificate_size > available:
+                    raise FormatError("Invalid PE certificate table")
+                extent = cert + certificate_size
+        if directories > 14 and directory + 120 <= opt_size:
+            cli_rva, cli_size = struct.unpack_from("<II", headers, opt + directory + 112)
+            if cli_size < 72:
+                cli_rva = 0
+        return cls(
+            machine, image_base, image_size, headers_size, entry_rva, alignment,
+            subsystem, flags, cli_rva, certificate_size, extent, tuple(sections),
+        )
+
+    def file_offset(self, rva, length=1):
+        for section in self.sections:
+            delta = rva - section.rva
+            if 0 <= delta and delta + length <= section.raw_size:
+                return section.raw_offset + delta
+        return None
+
+    def layout(self):
+        return (
+            self.machine, self.image_base,
+            tuple((s.name, s.rva, s.virtual_size) for s in self.sections),
+        )
+
+
+@dataclass(frozen=True)
+class Region:
+    section: str
+    rva: int
+    data: bytes
+    source: str
+    offset: int
+
+    def location(self, displacement):
+        return {
+            "section": self.section, "rva": self.rva + displacement,
+            "source": self.source, "region_offset": displacement,
+            "source_offset": None if self.source == "lzma1" else self.offset + displacement,
+        }
+
+
+def read_input(path):
+    with path.open("rb") as stream:
+        data = stream.read(MAX_INPUT + 1)
+    if len(data) > MAX_INPUT:
+        raise FormatError(f"{path.name} exceeds the {MAX_INPUT // (1024 * 1024)} MiB input limit")
+    return data
+
+
+def file_regions(data, pe, source="file"):
+    return [
+        Region(s.name, s.rva, data[s.raw_offset:s.raw_offset + s.raw_size], source, s.raw_offset)
+        for s in pe.sections if s.raw_size
+    ]
+
+
+def dump_regions(data, pe, original, packed_data, mapped):
+    regions = []
+    recovered = []
+    for current, before in zip(pe.sections, original.sections):
+        offset = current.rva if mapped else current.raw_offset
+        length = (current.virtual_size or current.raw_size) if mapped else current.raw_size
+        if not length:
+            continue
+        if offset + length > len(data):
+            raise FormatError(f"Truncated analyst dump section {current.name}")
+        region = Region(current.name, current.rva, data[offset:offset + length], "dump", offset)
+        regions.append(region)
+        useful_size = current.virtual_size or length
+        changed = region.data[:useful_size]
+        old = packed_data[before.raw_offset:before.raw_offset + min(before.raw_size, useful_size)]
+        if changed != old and changed.count(0) != len(changed):
+            recovered.append((region, "analyst-dump", changed))
+    return regions, recovered
+
+
+def lzma_descriptor_recovery(data, pe):
+    """Recover the raw LZMA1 section descriptor layout observed in Runner-A."""
+    missing = {s.rva: s for s in pe.sections if s.missing_file_data}
+    if not pe.cli_rva or not missing:
+        return []
+
+    recovered = {}
+    for region in file_regions(data, pe):
+        for match in re.finditer(rb"\x05\x00\x00\x00", region.data):
+            entry = match.start() - 4
+            if entry < 0 or entry + 16 > len(region.data):
+                continue
+            props_rva, _, _, dst = struct.unpack_from("<IIII", region.data, entry)
+            if dst not in missing:
+                continue
+            props_at = pe.file_offset(props_rva, 5)
+            if props_at != region.offset + entry - 5:
+                continue
+            prop, dictionary = struct.unpack_from("<BI", data, props_at)
+            pb, rest = divmod(prop, 45)
+            lp, lc = divmod(rest, 9)
+            if pb > 4 or lc + lp > 4 or not 4096 <= dictionary <= MAX_DICTIONARY:
+                continue
+
+            streams = []
+            seen = set()
+            for cursor in range(entry + 8, len(region.data) - 7, 8):
+                src, dst = struct.unpack_from("<II", region.data, cursor)
+                start = pe.file_offset(src)
+                if (dst not in missing or dst in seen or start is None or
+                        not region.offset <= start < props_at):
+                    break
+                seen.add(dst)
+                streams.append((start, missing[dst]))
+                if seen == missing.keys():
+                    break
+
+            streams.sort(key=lambda item: item[0])
+            for i, (start, section) in enumerate(streams):
+                if section.rva in recovered:
+                    continue
+                end = streams[i + 1][0] if i + 1 < len(streams) else props_at
+                maximum = ((section.virtual_size + pe.file_alignment - 1)
+                           // pe.file_alignment * pe.file_alignment)
+                if start >= end or maximum > MAX_REGION:
+                    continue
+                try:
+                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[{
+                        "id": lzma.FILTER_LZMA1, "dict_size": dictionary,
+                        "lc": lc, "lp": lp, "pb": pb,
+                    }])
+                    decoded = decoder.decompress(data[start:end], max_length=maximum + 1)
+                except lzma.LZMAError:
+                    continue
+                if not decoder.eof or not section.virtual_size <= len(decoded) <= maximum:
+                    continue
+                recovered[section.rva] = Region(section.name, section.rva, decoded, "lzma1", start)
+    return [recovered[rva] for rva in sorted(recovered)]
+
+
+def pe_candidates(regions, xor_keys):
+    tables = {
+        key: bytes(value ^ key for value in range(256))
+        for key in xor_keys
+    }
+    for region in regions:
+        for key, table in tables.items():
+            marker = b"MZ".translate(table)
+            cursor = 0
+            while True:
+                pos = region.data.find(marker, cursor)
+                if pos < 0 or pos + 64 > len(region.data):
+                    break
+                cursor = pos + len(marker)
+                view = memoryview(region.data)[pos:]
+                dos = bytes(view[:64]).translate(table) if key else view
+                nt = struct.unpack_from("<I", dos, 0x3C)[0]
+                if not 64 <= nt <= 0x10000 or nt + 24 > len(view):
+                    continue
+                sig = bytes(view[nt:nt + 4])
+                if sig != b"PE\0\0".translate(table):
+                    continue
+                # An embedded file needs its whole header table, not its whole body, to validate.
+                if key:
+                    coff = bytes(view[nt + 4:nt + 24]).translate(table)
+                    _, count, _, _, _, opt_size, _ = struct.unpack("<HHIIIHH", coff)
+                    header_end = nt + 24 + opt_size + count * 40
+                    if not 1 <= count <= 96 or header_end > len(view):
+                        continue
+                    headers = bytes(view[:header_end]).translate(table)
+                else:
+                    headers = view
+                try:
+                    pe = PE.parse(headers, available=len(view))
+                except FormatError:
+                    continue
+                blob = view[:pe.extent]
+                if key:
+                    blob = bytes(blob).translate(table)
+                kind = "managed" if pe.cli_rva else (
+                    "native-system" if pe.subsystem == 1 else (
+                        "native-dll" if pe.characteristics & 0x2000 else "native-executable"
+                    )
+                )
+                yield pe, blob, {
+                    **region.location(pos), "size": pe.extent, "sha256": sha256(blob).hexdigest(),
+                    "kind": kind, "machine": pe.machine,
+                    "certificate_table_size": pe.certificate_size,
+                    "transform": "single-byte-xor" if key else "plain",
+                    "xor_key": key if key else None,
+                }
+
+
+def gzip_resources(data, pe):
+    if not pe.cli_rva:
+        return
+    cli = pe.file_offset(pe.cli_rva, 72)
+    if cli is None:
+        return
+    rva, size = struct.unpack_from("<II", data, cli + 24)
+    if not rva or not 0 < size <= MAX_REGION:
+        return
+    start = pe.file_offset(rva, size)
+    if start is None:
+        return
+    for match in GZIP_HEADER.finditer(data, start + 4, start + size):
+        offset = match.start() - 4
+        stored = struct.unpack_from("<I", data, offset)[0]
+        if stored < 18 or offset + 4 + stored > start + size:
+            continue
+        try:
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            blob = decoder.decompress(data[offset + 4:offset + 4 + stored], MAX_REGION + 1)
+        except zlib.error:
+            continue
+        if decoder.eof and not decoder.unused_data and len(blob) <= MAX_REGION:
+            yield offset, stored, blob
+
+
+def is_qml(data):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return False
+    return text.startswith("import ") and "{" in text and text.rstrip().endswith("}")
+
+
+def qml_candidates(regions):
+    for region in regions:
+        data = region.data
+        for match in QML_START.finditer(data):
+            start = match.start()
+            if start < 4:
+                continue
+            size = struct.unpack_from(">I", data, start - 4)[0]
+            if 0 < size <= MAX_QML and start + size <= len(data):
+                plain = data[start:start + size]
+                if is_qml(plain):
+                    yield region, start - 4, "qt-plain", plain
+        for match in QLZ_HEADER.finditer(data):
+            start = match.start()
+            if start < 8:
+                continue
+            stored, size = struct.unpack_from(">II", data, start - 8)
+            end = start + stored - 4
+            if not (4 < stored <= MAX_QML and 0 < size <= MAX_QML and end <= len(data)):
+                continue
+            try:
+                decoder = zlib.decompressobj()
+                plain = decoder.decompress(data[start:end], size + 1)
+            except zlib.error:
+                continue
+            if decoder.eof and not decoder.unused_data and len(plain) == size and is_qml(plain):
+                yield region, start - 8, "qt-zlib", plain
+
+
+def write_artifact(stage, name, data):
+    path = stage / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as stream:
+        stream.write(data)
+    return {"path": name, "size": len(data), "sha256": sha256(data).hexdigest()}
+
+
+def mapped_file_view(data, pe):
+    """Make a file-layout copy for tools that cannot read an RVA-indexed dump."""
+    view = bytearray(data)
+    nt = struct.unpack_from("<I", view, 0x3C)[0]
+    opt = nt + 24
+    optional_size = struct.unpack_from("<H", view, nt + 20)[0]
+    table = opt + optional_size
+    clear_mapped_certificate(view)
+    for index, section in enumerate(pe.sections):
+        size = section.virtual_size or section.raw_size
+        struct.pack_into("<II", view, table + index * 40 + 16, size, section.rva if size else 0)
+    return view
+
+
+def clear_mapped_certificate(view):
+    # The Authenticode directory uses file offsets from the original file.
+    nt = struct.unpack_from("<I", view, 0x3C)[0]
+    opt = nt + 24
+    optional_size = struct.unpack_from("<H", view, nt + 20)[0]
+    directory = 112 if struct.unpack_from("<H", view, opt)[0] == 0x20B else 96
+    if optional_size >= directory + 40:
+        struct.pack_into("<II", view, opt + directory + 32, 0, 0)
+
+
+def run_vmp_backend(data, input_name, original, digest, opts, stage, record):
+    output = stage / "backends" / "vmpunpack"
+    output.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix="unpack-vmp-") as temporary:
+        work = Path(temporary)
+        source = work / "input" / input_name
+        if not opts.vmpunpack_output:
+            source.parent.mkdir()
+            source.write_bytes(data)
+        image_name, artifacts = unpack_backends.vmpunpack(opts, source, work, output, digest)
+    record["artifacts"] = artifacts
+    meta_path = output / "unpacked.meta"
+    if meta_path.stat().st_size > 4096:
+        raise FormatError("vmpunpack metadata is oversized")
+    raw = read_input(output / "unpacked.bin")
+    image = read_input(output / image_name)
+    raw_pe = PE.parse(raw, mapped=True)
+    if original.certificate_size:
+        PE.parse(image, mapped=True)
+        image = bytearray(image)
+        clear_mapped_certificate(image)
+    pe = PE.parse(image)
+    try:
+        metadata = dict(line.split("=", 1) for line in meta_path.read_text().splitlines() if "=" in line)
+        oep, entry, size, base = (int(metadata[key], 16)
+                                  for key in ("oep_rva", "entry_rva", "size_of_image", "base"))
+    except (KeyError, ValueError) as exc:
+        raise FormatError("Invalid vmpunpack entry or image size metadata") from exc
+    if (entry != original.entry_rva or raw_pe.entry_rva != entry or pe.entry_rva != oep or
+            size not in (original.image_size, (original.image_size + 0xFFF) & ~0xFFF) or
+            len(raw) != size or pe.layout() != original.layout() or raw_pe.layout() != pe.layout() or
+            not 0 < oep < original.image_size or pe.file_offset(oep) is None):
+        raise FormatError("vmpunpack image, entry point, or section layout did not match the input")
+    record.update(oep_rva=oep, mapped_base=base)
+    return output / image_name, raw, image
+
+
+def lift_backend(name, opts, image, stage, record):
+    pe = PE.parse(image)
+    va = opts.lift_va if opts.lift_va is not None else pe.image_base + pe.entry_rva
+    if name == "mergen" and pe.file_offset(va - pe.image_base) is None:
+        raise FormatError("Mergen needs a file-backed function address; select one with --lift-va")
+    output = stage / "backends" / name
+    output.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(prefix=f"unpack-{name}-") as temporary:
+        work = Path(temporary)
+        source = work / "input.exe"
+        source.write_bytes(image)
+        record["input_sha256"] = sha256(image).hexdigest()
+        if name == "mergen":
+            record["function_va"] = va
+        record["artifacts"] = unpack_backends.lift(name, opts, source, work, output, va)
+    record["status"] = "completed" if record["artifacts"] else "no-results"
+
+
+def recover_pe(data, path, opts, stage):
+    original = PE.parse(data)
+    digest = sha256(data).hexdigest()
+    warnings = []
+    report = {
+        "format": "pe",
+        "input": {"name": path.name, "size": len(data), "sha256": digest},
+        "image": asdict(original),
+        "analysis_image": None,
+        "recovered_sections": [],
+        "embedded_pe": [],
+        "gzip_resources": [],
+        "qml": [],
+        "warnings": warnings,
+    }
+    backend_order = sorted(opts.backend, key=lambda name: name != "vmpunpack")
+    backend_records = {name: {"backend": name, "status": "pending"} for name in backend_order}
+    if backend_records:
+        report["backends"] = list(backend_records.values())
+
+    dump = dump_data = lifted_image = None
+    vmp_record = backend_records.get("vmpunpack")
+    if vmp_record is not None:
+        vmp_record["input_sha256"] = digest
+        try:
+            if original.machine != 0x8664:
+                raise FormatError("vmpunpack expects a native x64 PE")
+            dump, dump_data, lifted_image = run_vmp_backend(
+                data, path.name, original, digest, opts, stage, vmp_record
+            )
+        except (FormatError, OSError) as exc:
+            vmp_record.update(status="failed", error=str(exc))
+        else:
+            vmp_record["status"] = "completed"
+    vmp_recovered = lifted_image is not None
+    if opts.dump:
+        dump, dump_data = opts.dump, read_input(opts.dump)
+    if dump_data is not None:
+        mapped = vmp_recovered or opts.dump_layout == "mapped"
+        pe = original if vmp_recovered else PE.parse(dump_data, mapped=mapped)
+        if pe.layout() != original.layout():
+            raise FormatError("Analysis image does not match the source PE's section layout")
+        regions, recovered = dump_regions(dump_data, pe, original, data, mapped)
+        if vmp_recovered:
+            recovered = [(region, "vmpunpack", blob) for region, _, blob in recovered]
+            image_record = {"sha256": sha256(dump_data).hexdigest(), "path": "backends/vmpunpack/unpacked.bin"}
+        else:
+            image_record = {"sha256": sha256(dump_data).hexdigest()}
+        report["analysis_image"] = {
+            "name": "unpacked.bin" if vmp_recovered else dump.name,
+            "layout": "mapped" if mapped else "file",
+            "origin": "vmpunpack" if vmp_recovered else "supplied",
+            "entry_rva": vmp_record["oep_rva"] if vmp_recovered else pe.entry_rva,
+            **image_record,
+        }
+        if lifted_image is None and any(name in backend_records for name in ("mergen", "novmp")):
+            lifted_image = mapped_file_view(dump_data, pe) if mapped else dump_data
+    else:
+        decoded = lzma_descriptor_recovery(data, original)
+        regions = file_regions(data, original) + decoded
+        recovered = [(r, "raw-lzma1", r.data) for r in decoded]
+
+    for name, record in backend_records.items():
+        if name == "vmpunpack":
+            continue
+        try:
+            if original.machine != 0x8664:
+                raise FormatError(f"{name} expects a native x64 PE")
+            lift_backend(name, opts, lifted_image if lifted_image is not None else data, stage, record)
+        except (FormatError, OSError) as exc:
+            record.update(status="failed", error=str(exc))
+
+    for region, method, blob in recovered:
+        filename = f"sections/rva-{region.rva:08x}.bin"
+        report["recovered_sections"].append({
+            "section": region.section, "rva": region.rva, "method": method,
+            "source_offset": region.offset, **write_artifact(stage, filename, blob),
+        })
+
+    keys = dict.fromkeys([0, 0xA7] + opts.xor_key)
+    managed_images = [(original, data, None)]
+    for embedded, blob, item in pe_candidates(regions, keys):
+        if len(report["embedded_pe"]) >= MAX_CANDIDATES:
+            warnings.append("Embedded PE candidate limit reached")
+            break
+        report["embedded_pe"].append(item)
+        if embedded.cli_rva:
+            managed_images.append((embedded, blob, item))
+
+    resource_bytes = 0
+    resource_limit = False
+    for embedded, image, parent in managed_images:
+        if resource_limit:
+            break
+        prefix = f"rva-{parent['rva']:08x}" if parent else "input"
+        for offset, stored, blob in gzip_resources(image, embedded):
+            if resource_bytes + len(blob) > MAX_REGION or len(report["gzip_resources"]) >= MAX_CANDIDATES:
+                warnings.append("GZip resource output limit reached")
+                resource_limit = True
+                break
+            name = f"resources/{prefix}-file-{offset:08x}.bin"
+            report["gzip_resources"].append({
+                "parent_rva": parent["rva"] if parent else None,
+                "parent_file_offset": offset, "stored_size": stored,
+                **write_artifact(stage, name, blob),
+            })
+            resource_bytes += len(blob)
+
+    qml_seen = set()
+    for region, pos, encoding, blob in qml_candidates(regions):
+        qml_digest = sha256(blob).hexdigest()
+        if qml_digest in qml_seen:
+            continue
+        if len(qml_seen) >= MAX_CANDIDATES:
+            warnings.append("QML candidate limit reached")
+            break
+        qml_seen.add(qml_digest)
+        name = f"rva-{region.rva+pos:08x}.qml"
+        report["qml"].append({
+            **region.location(pos), "encoding": encoding,
+            **write_artifact(stage, f"qml/{name}", blob),
+        })
+
+    restored = {item["rva"] for item in report["recovered_sections"]}
+    report["sections_without_file_data"] = [
+        {"section": s.name, "rva": s.rva, "virtual_size": s.virtual_size}
+        for s in original.sections if s.missing_file_data and s.rva not in restored
+    ]
+    report["packer_section_indicators"] = [
+        section.name for section in original.sections
+        if section.name.lower().startswith((".themida", ".winlice", ".vmp", ".eac", "upx", ".upx"))
+    ]
+    report["status"] = ("partial" if report["sections_without_file_data"] else
+                        "sections-recovered" if restored else "inspected")
+    return report
+
+
+class LayerWalker:
+    """Track each container, decoded stream, and executable in one manifest."""
+
+    def __init__(self, stage, opts, password):
+        self.stage = stage
+        self.opts = opts
+        self.password = password
+        self.layers = []
+        self.warnings = []
+        self.seen = {}
+        self.remaining = MAX_INPUT
+
+    def visit(self, data, name, parent=None, depth=0, forced=None):
+        layer_id = len(self.layers)
+        digest = sha256(data).hexdigest()
+        kind = forced or detect_format(data)
+        entry = {
+            "id": layer_id, "parent": parent, "depth": depth, "name": name,
+            "format": kind, "size": len(data), "sha256": digest, "status": "inspected",
+        }
+        self.layers.append(entry)
+        if digest in self.seen:
+            prior = self.seen[digest]
+            entry.update(status="duplicate", duplicate_of=prior["id"])
+            if "path" in prior:
+                entry["path"] = prior["path"]
+            return
+        self.seen[digest] = entry
+        if parent is not None:
+            basename = name.replace("\\", "/").rsplit("/", 1)[-1]
+            basename = re.sub(r"[^A-Za-z0-9._-]", "_", basename).strip(".")[:100] or "data.bin"
+            entry.update(write_artifact(self.stage, f"layers/{layer_id:04d}-{basename}", data))
+            self.remaining -= len(data)
+
+        if kind == "pe":
+            folder = self.stage / f"pe/{layer_id:04d}"
+            folder.mkdir(parents=True)
+            try:
+                report = recover_pe(data, Path(name), self.opts, folder)
+            except FormatError as exc:
+                entry.update(status="invalid", reason=str(exc))
+            else:
+                report_path = f"pe/{layer_id:04d}/report.json"
+                (self.stage / report_path).write_text(json.dumps(report, indent=2) + "\n",
+                                                     encoding="utf-8")
+                entry.update(status=report["status"], pe_report=report_path)
+            return
+
+        limit = min(self.remaining, MAX_MEMBER)
+        automatic = auto_base64(data, limit) if kind == "unknown" else None
+        if automatic is not None:
+            entry["format"] = kind = "base64"
+        if kind in {"elf", "mach-o", "wasm", "java-class", "png", "pdf", "unknown"}:
+            if kind == "unknown":
+                entry.update(status="unsupported", reason="No supported format signature")
+            return
+        if depth >= self.opts.max_depth or limit <= 0:
+            entry.update(status="partial", reason="Depth or decoded-byte limit reached")
+            return
+
+        warnings_before = len(self.warnings)
+        children = 0
+        try:
+            if kind in ARCHIVE_FORMATS:
+                outputs = archive_members(data, kind, limit, self.password, self.warnings,
+                                          self.opts.libarchive)
+            else:
+                if kind == "upx":
+                    plain = upx_decode(data, self.opts.upx, limit)
+                elif kind == "xor":
+                    table = bytes(value ^ self.opts.decode_xor for value in range(256))
+                    plain = data.translate(table)
+                elif kind in STREAM_FORMATS:
+                    plain = decode_stream(data, kind, limit)
+                elif automatic is not None:
+                    plain = automatic
+                else:
+                    plain = decode_text(data, kind, limit)
+                outputs = iter([("decoded.bin", plain)])
+            try:
+                for child_name, blob in outputs:
+                    if len(self.layers) >= MAX_LAYER_FILES or len(blob) > self.remaining:
+                        self.warnings.append("Layer-count or decoded-byte limit reached")
+                        break
+                    self.visit(blob, child_name, layer_id, depth + 1)
+                    children += 1
+            finally:
+                if kind in ARCHIVE_FORMATS:
+                    outputs.close()
+        except DECODER_ERRORS as exc:
+            entry.update(status="partial" if children else "blocked", reason=str(exc))
+        else:
+            entry["status"] = "partial" if len(self.warnings) != warnings_before else "decoded"
+
+    def report(self):
+        incomplete = {"unsupported", "partial", "invalid", "blocked"}
+        main = self.layers[0]
+        status = main["status"]
+        if status == "decoded" and any(
+            layer["status"] in incomplete - {"unsupported"} for layer in self.layers[1:]
+        ):
+            status = "partial"
+        return {
+            "format": main["format"], "input": {key: main[key] for key in ("name", "size", "sha256")},
+            "status": status, "layers": self.layers, "warnings": self.warnings,
+        }
+
+
+def byte_key(value):
+    try:
+        key = int(value, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected a byte such as 0x5a") from exc
+    if not 0 <= key <= 255:
+        raise argparse.ArgumentTypeError("XOR key must be between 0 and 255")
+    return key
+
+
+def address(value):
+    try:
+        number = int(value, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Expected an address such as 0x140001000") from exc
+    if not 0 < number <= 0xFFFFFFFFFFFFFFFF:
+        raise argparse.ArgumentTypeError("Expected a nonzero 64-bit address")
+    return number
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path, help="executable, archive, stream, or encoded file")
+    parser.add_argument("-o", "--output", type=Path, required=True,
+                        help="new directory for the extracted data and report")
+    parser.add_argument("--dump", type=Path, help="existing analysis image for this PE")
+    parser.add_argument("--dump-layout", choices=("file", "mapped"), default="file",
+                        help="section data indexed by file offsets or RVAs")
+    parser.add_argument("--xor-key", action="append", type=byte_key, default=[],
+                        help="additional single-byte XOR key to check for embedded PE files")
+    parser.add_argument("--decode-xor", type=byte_key, help="apply a known single-byte XOR key to the input")
+    parser.add_argument("--format", choices=INPUT_FORMATS, default="auto",
+                        help="override the outer format when signature detection is insufficient")
+    parser.add_argument("--max-depth", type=int, default=6, help="maximum nested decoding depth")
+    parser.add_argument("--upx", type=Path, help="path to the trusted UPX executable")
+    parser.add_argument("--libarchive", type=Path, help="path to the libarchive DLL or shared library")
+    parser.add_argument("--password-file", type=Path, help="file containing an archive's known password")
+    parser.add_argument("--backend", action="append", choices=unpack_backends.BACKENDS, default=[],
+                        help="run an additional PE backend; repeat to select more than one")
+    parser.add_argument("--backend-timeout", type=int, default=300, help="seconds per backend")
+    parser.add_argument("--mergen", type=Path, help="path to Mergen's lifter executable")
+    parser.add_argument("--lift-va", type=address, help="Mergen function VA (defaults to the PE entry VA)")
+    parser.add_argument("--novmp", type=Path, help="path to the NoVmp executable")
+    parser.add_argument("--novmp-rva", action="append", type=address, help="NoVmp VMEnter RVA; repeatable")
+    parser.add_argument("--novmp-section", action="append", help="NoVmp section name; repeatable")
+    parser.add_argument("--novmp-base", type=address, help="NoVmp image-base override")
+    parser.add_argument("--vmpunpack", type=Path, help="configured vmpunpack checkout or Python entry point")
+    parser.add_argument("--vmpunpack-oep", type=address, help="vmpunpack original entry point RVA override")
+    parser.add_argument("--vmpunpack-output", type=Path, help="import vmpunpack's output from Windows")
+    opts = parser.parse_args()
+    if opts.dump_layout == "mapped" and not opts.dump:
+        parser.error("--dump-layout mapped requires --dump")
+    if not 1 <= opts.max_depth <= 16:
+        parser.error("--max-depth must be between 1 and 16")
+    if opts.decode_xor is not None and opts.format != "auto":
+        parser.error("--decode-xor and --format are mutually exclusive")
+    if len(opts.backend) != len(set(opts.backend)):
+        parser.error("Select each backend at most once")
+    backend_options = {
+        "mergen": (opts.mergen, opts.lift_va),
+        "novmp": (opts.novmp, opts.novmp_rva, opts.novmp_section, opts.novmp_base),
+        "vmpunpack": (opts.vmpunpack, opts.vmpunpack_oep, opts.vmpunpack_output),
+    }
+    for backend, values in backend_options.items():
+        if backend not in opts.backend and any(value is not None for value in values):
+            parser.error(f"{backend} options require --backend {backend}")
+    if not 1 <= opts.backend_timeout <= 1800:
+        parser.error("--backend-timeout must be between 1 and 1800 seconds")
+    if opts.vmpunpack_output and (opts.vmpunpack or opts.vmpunpack_oep):
+        parser.error("--vmpunpack-output cannot be combined with --vmpunpack or --vmpunpack-oep")
+    if "vmpunpack" in opts.backend and opts.dump:
+        parser.error("--dump cannot be combined with --backend vmpunpack")
+    if opts.novmp_rva and any(rva > 0xFFFFFFFF for rva in opts.novmp_rva):
+        parser.error("--novmp-rva must fit in 32 bits")
+    if opts.novmp_section and any(not re.fullmatch(r"[.A-Za-z0-9_$-]{1,8}", name) or name.startswith("-")
+                                  for name in opts.novmp_section):
+        parser.error("--novmp-section must be a PE section name or prefix of at most 8 characters")
+    output = opts.output
+    try:
+        if output.exists() or output.is_symlink():
+            raise FormatError("Output directory already exists")
+        data = read_input(opts.input)
+        password = None
+        if opts.password_file:
+            with opts.password_file.open("rb") as stream:
+                password = stream.read(4097)
+            if len(password) > 4096 or b"\0" in password:
+                raise FormatError("Archive password file must contain at most 4096 bytes without NUL")
+            password = password.rstrip(b"\r\n")
+        forced = ("xor" if opts.decode_xor is not None else
+                  opts.format if opts.format != "auto" else None)
+        kind = forced or detect_format(data)
+        if opts.dump and kind != "pe":
+            raise FormatError("--dump applies to a Windows PE input")
+        if opts.backend and kind != "pe":
+            raise FormatError("--backend applies to a Windows PE input")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".unpack-", dir=output.parent) as temporary:
+            stage = Path(temporary) / "result"
+            stage.mkdir()
+            if kind == "pe":
+                report = recover_pe(data, opts.input, opts, stage)
+            else:
+                walker = LayerWalker(stage, opts, password)
+                walker.visit(data, opts.input.name, forced=forced)
+                report = walker.report()
+            (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            if output.exists() or output.is_symlink():
+                raise FormatError("Output directory already exists")
+            stage.rename(output)
+    except (FormatError, OSError) as exc:
+        parser.exit(2, f"unpack.py: {exc}\n")
+    if "layers" in report:
+        print(f"{report['status']}: {len(report['layers'])} layers identified")
+    else:
+        print(f"{report['status']}: {len(report['recovered_sections'])} sections, "
+              f"{len(report['embedded_pe'])} embedded PEs, {len(report['qml'])} QML resources, "
+              f"{len(report['gzip_resources'])} GZip resources")
+    for backend in report.get("backends", ()):
+        detail = f" ({backend['error']})" if "error" in backend else ""
+        print(f"{backend['backend']}: {backend['status']}{detail}")
+    print(output / "report.json")
+    if any(backend["status"] == "failed" for backend in report.get("backends", ())):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
