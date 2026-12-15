@@ -16,46 +16,134 @@ MAX_WORKER_THREADS = 16
 
 # Authentic Windows 10 22H2 (Build 19045) x64 syscall numbers (SSNs).
 WIN10_19045_SSNS = {
+    "AccessCheck": 0x0000,
+    "AcceptConnectPort": 0x0002,
     "WaitForSingleObject": 0x0004,
     "ReadFile": 0x0006,
+    "DeviceIoControlFile": 0x0007,
     "WriteFile": 0x0008,
+    "ReleaseSemaphore": 0x000A,
     "SetInformationThread": 0x000D,
+    "SetEvent": 0x000E,
     "Close": 0x000F,
     "QueryObject": 0x0010,
+    "QueryInformationFile": 0x0011,
     "OpenKey": 0x0012,
+    "EnumerateValueKey": 0x0013,
     "QueryValueKey": 0x0017,
     "AllocateVirtualMemory": 0x0018,
     "QueryInformationProcess": 0x0019,
     "SetInformationProcess": 0x001C,
+    "CreateKey": 0x001D,
     "FreeVirtualMemory": 0x001E,
+    "ReleaseMutant": 0x0020,
+    "QueryInformationToken": 0x0021,
     "QueryVirtualMemory": 0x0023,
+    "OpenThreadToken": 0x0024,
     "QueryInformationThread": 0x0025,
     "OpenProcess": 0x0026,
+    "SetInformationFile": 0x0027,
     "MapViewOfSection": 0x0028,
     "UnmapViewOfSection": 0x002A,
     "TerminateProcess": 0x002C,
+    "OpenThreadTokenEx": 0x002F,
+    "OpenProcessTokenEx": 0x0030,
     "QueryPerformanceCounter": 0x0031,
+    "EnumerateKey": 0x0032,
     "OpenFile": 0x0033,
     "DelayExecution": 0x0034,
+    "QueryDirectoryFile": 0x0035,
     "QuerySystemInformation": 0x0036,
     "OpenSection": 0x0037,
+    "QueryTimer": 0x0038,
+    "FsControlFile": 0x0039,
     "WriteVirtualMemory": 0x003A,
+    "CloseObjectAuditAlarm": 0x003B,
+    "DuplicateObject": 0x003C,
+    "QueryAttributesFile": 0x003D,
     "ReadVirtualMemory": 0x003F,
+    "OpenEvent": 0x0040,
+    "AdjustPrivilegesToken": 0x0041,
+    "DuplicateToken": 0x0042,
+    "Continue": 0x0043,
+    "QueueApcThread": 0x0045,
+    "YieldExecution": 0x0046,
+    "CreateEvent": 0x0048,
+    "QueryVolumeInformationFile": 0x0049,
     "CreateSection": 0x004A,
+    "FlushBuffersFile": 0x004B,
+    "CreateProcessEx": 0x004D,
+    "CreateThread": 0x004E,
     "ProtectVirtualMemory": 0x0050,
+    "QuerySection": 0x0051,
     "ResumeThread": 0x0052,
     "TerminateThread": 0x0053,
     "CreateFile": 0x0055,
+    "QuerySystemTime": 0x005A,
+    "WaitForMultipleObjects": 0x005B,
+    "SetInformationObject": 0x005C,
+    "PowerInformation": 0x005F,
+    "SetValueKey": 0x0060,
+    "AlertThread": 0x006F,
+    "AllocateLocallyUniqueId": 0x0073,
     "CreateDebugObject": 0x00AC,
+    "CreateMutant": 0x00B3,
+    "CreateProcess": 0x00B9,
+    "CreateSemaphore": 0x00BF,
     "CreateThreadEx": 0x00C2,
+    "CreateTimer": 0x00C3,
+    "CreateToken": 0x00C4,
+    "DebugActiveProcess": 0x00C9,
+    "DebugContinue": 0x00CA,
+    "DeleteFile": 0x00CC,
+    "DeleteKey": 0x00CD,
+    "DeleteValueKey": 0x00D0,
     "FlushInstructionCache": 0x00E4,
+    "FlushVirtualMemory": 0x00EB,
     "GetContextThread": 0x00F2,
-    "QueryKey": 0x010E,
+    "GetCurrentProcessorNumber": 0x00F3,
+    "GetNextProcess": 0x00F7,
+    "GetNextThread": 0x00F8,
+    "GetTickCount": 0x00FC,
+    "LoadDriver": 0x010B,
+    "LockVirtualMemory": 0x010E,
+    "QueryKey": 0x010F,
+    "OpenMutant": 0x0128,
+    "OpenProcessToken": 0x012D,
+    "OpenSymbolicLinkObject": 0x0132,
+    "OpenThread": 0x0133,
+    "PulseEvent": 0x0139,
+    "QueryDebugFilterState": 0x013D,
+    "QueryDirectoryFileEx": 0x0140,
+    "QueryDirectoryObject": 0x0141,
+    "QueryEaFile": 0x0143,
+    "QueryEvent": 0x0144,
+    "QueryInformationJobObject": 0x0149,
+    "QueryInstallUILanguage": 0x014D,
+    "QueryFullAttributesFile": 0x0151,
+    "QueryLicenseValue": 0x0152,
+    "QueryMutant": 0x0154,
+    "QuerySecurityObject": 0x0159,
+    "QuerySymbolicLinkObject": 0x015C,
+    "QuerySystemEnvironmentValue": 0x015D,
+    "QuerySystemEnvironmentValueEx": 0x015E,
+    "RaiseException": 0x016A,
     "RaiseHardError": 0x016B,
+    "RemoveProcessDebug": 0x0172,
+    "ResetEvent": 0x0178,
     "ResumeProcess": 0x0179,
     "SetContextThread": 0x018B,
+    "SetDebugFilterState": 0x018D,
+    "SetInformationToken": 0x01A2,
+    "SetSystemInformation": 0x01B0,
+    "ShutdownSystem": 0x01B8,
     "SuspendProcess": 0x01BA,
     "SuspendThread": 0x01BB,
+    "SystemDebugControl": 0x01BD,
+    "TestAlert": 0x01C0,
+    "UnloadDriver": 0x01C7,
+    "UnlockVirtualMemory": 0x01C9,
+    "WaitForDebugEvent": 0x01CC,
 }
 
 NTDLL_EXPORTS = sorted(
@@ -70,6 +158,9 @@ NTDLL_EXPORTS = sorted(
         "RtlLeaveCriticalSection", "RtlLookupFunctionEntry", "RtlNtStatusToDosError",
         "RtlRaiseException", "RtlRemoveVectoredExceptionHandler",
         "RtlSetLastWin32Error", "RtlSizeHeap", "RtlUnwindEx", "RtlVirtualUnwind",
+        "atoi", "memcmp", "memcpy", "memmove", "memset", "strcat", "strchr",
+        "strcmp", "strcpy", "strlen", "strncmp", "strncpy", "wcscat", "wcscmp",
+        "wcscpy", "wcslen", "wcsncmp", "wcsncpy",
     }
 )
 
@@ -635,10 +726,15 @@ class _Sandbox:
         reg = self._find_region(page_start)
         old_prot = reg["protect"] if reg else 0x40
         uc_prot = _win_prot_to_uc(new_prot)
-        try:
-            self.mu.mem_protect(page_start, page_end - page_start, uc_prot)
-        except Exception:
-            pass
+        # Only invoke Unicorn's mem_protect when transitioning into/out of PAGE_NOACCESS or PAGE_GUARD;
+        # avoid splitting the executing PE image MemoryRegion on normal RW/RX/RWX transitions (prevents ARM64 TCG SIGILL).
+        needs_trap = bool((new_prot & 0x100) or ((new_prot & 0xFF) == 0x01))
+        had_trap = bool((old_prot & 0x100) or ((old_prot & 0xFF) == 0x01) or any(pg in self.guard_pages for pg in range(page_start, page_end, 0x1000)))
+        if needs_trap or had_trap:
+            try:
+                self.mu.mem_protect(page_start, page_end - page_start, uc_prot)
+            except Exception:
+                pass
         for pg in range(page_start, page_end, 0x1000):
             if new_prot & 0x100:  # PAGE_GUARD
                 self.guard_pages[pg] = new_prot & ~0x100
@@ -768,8 +864,22 @@ class _Sandbox:
         self.dll_cursor += 0x01000000
         names = sorted(set(export_names))
 
+        # For ntdll.dll, lay out all Zw* stubs at exact contiguous Win10 19045 SSN order (0..max_ssn)
+        # so BOTH hardcoded Win10 19045 SSNs AND VMProtect/SysWhispers2 Zw*-RVA-index resolution match 1:1!
+        max_ssn = max(WIN10_19045_SSNS.values()) if is_ntdll else -1
+        ssn_to_base = {ssn: bname for bname, ssn in WIN10_19045_SSNS.items()} if is_ntdll else {}
+        if is_ntdll:
+            extra_zws = []
+            for ssn in range(max_ssn + 1):
+                if ssn not in ssn_to_base:
+                    bname = f"ReservedSyscall{ssn:03X}"
+                    ssn_to_base[ssn] = bname
+                    extra_zws.append("Zw" + bname)
+            names = sorted(set(names) | set(extra_zws))
+
         text_rva = 0x1000
-        text_size = _align_up((len(names) + 64) * 16)
+        total_slots = (max_ssn + 1 + len(names) + 64) if is_ntdll else (len(names) + 64)
+        text_size = _align_up(total_slots * 16)
         edata_rva = text_rva + text_size
 
         n = len(names)
@@ -790,32 +900,37 @@ class _Sandbox:
             edata_rva + fn_table_off, edata_rva + nm_table_off, edata_rva + ord_table_off,
         )
         exports_map = {}
-        assigned_ssns = {}
+        base_to_ssn = {bname: ssn for ssn, bname in ssn_to_base.items()}
+        next_non_zw_slot = (max_ssn + 1) if is_ntdll else 0
         text_buf = bytearray(text_size)
         for idx, nm in enumerate(names):
-            stub_rva = text_rva + idx * 16
+            is_nt_or_zw = is_ntdll and (nm.startswith("Nt") or nm.startswith("Zw"))
+            if is_nt_or_zw:
+                base_sys = nm[2:]
+                if base_sys in base_to_ssn:
+                    ssn = base_to_ssn[base_sys]
+                else:
+                    ssn = self.next_extra_ssn
+                    self.next_extra_ssn += 1
+                    base_to_ssn[base_sys] = ssn
+                self.ssn_to_name[ssn] = "Nt" + base_sys
+                # Zw* and Nt* share the exact same syscall stub VA at slot `ssn` (just like real ntdll.dll!)
+                slot = ssn
+                stub = b"\x4c\x8b\xd1\xb8" + struct.pack("<I", ssn) + b"\x0f\x05\xc3\x90\x90\x90\x90\x90"
+            else:
+                slot = next_non_zw_slot
+                next_non_zw_slot += 1
+                stub = b"\xc3" + b"\x90" * 15
+            stub_rva = text_rva + slot * 16
             stub_va = base + stub_rva
             struct.pack_into("<I", edata, fn_table_off + idx * 4, stub_rva)
             struct.pack_into("<I", edata, nm_table_off + idx * 4, name_rvas[idx])
             struct.pack_into("<H", edata, ord_table_off + idx * 2, idx)
             exports_map[nm] = stub_va
             self.all_exports_va[stub_va] = (dll_name, nm)
-            if is_ntdll and (nm.startswith("Nt") or nm.startswith("Zw")):
-                base_sys = nm[2:]
-                if base_sys in WIN10_19045_SSNS:
-                    ssn = WIN10_19045_SSNS[base_sys]
-                elif base_sys in assigned_ssns:
-                    ssn = assigned_ssns[base_sys]
-                else:
-                    ssn = self.next_extra_ssn
-                    self.next_extra_ssn += 1
-                    assigned_ssns[base_sys] = ssn
-                self.ssn_to_name[ssn] = "Nt" + base_sys
-                stub = b"\x4c\x8b\xd1\xb8" + struct.pack("<I", ssn) + b"\x0f\x05\xc3\x90\x90\x90\x90\x90"
-            else:
+            if not is_nt_or_zw:
                 self.trap_to_api[stub_va] = (dll_name, nm)
-                stub = b"\xc3" + b"\x90" * 15
-            text_buf[idx * 16:idx * 16 + 16] = stub
+            text_buf[slot * 16:slot * 16 + 16] = stub
         edata[dll_str_off:] = str_blob
 
         edata_size = _align_up(len(edata))
@@ -861,7 +976,7 @@ class _Sandbox:
 
         mod = {
             "base": base, "size": image_size, "name": dll_name, "exports": exports_map,
-            "next_dyn": base + text_rva + n * 16, "raw_bytes": bytes(full_img), "real_dll": False,
+            "next_dyn": base + text_rva + next_non_zw_slot * 16, "raw_bytes": bytes(full_img), "real_dll": False,
         }
         self.dll_modules[dll_name.lower()] = mod
         self._add_ldr_entry(base, image_size, base + text_rva, f"C:\\Windows\\System32\\{dll_name}", dll_name)
@@ -966,10 +1081,14 @@ class _Sandbox:
 
         if fn in ("HeapAlloc", "RtlAllocateHeap"):
             sz = max(r8, 0x10)
-            rax = self.heap_cursor
-            self.heap_cursor += _align_up(sz, 0x10)
+            aligned_sz = _align_up(sz, 0x10)
+            if self.heap_cursor + aligned_sz > self.heap_base + 0x04000000:
+                rax = self.vm_alloc(0, sz, track_dynamic=False)
+            else:
+                rax = self.heap_cursor
+                self.heap_cursor += aligned_sz
             if rdx & 8:
-                mu.mem_write(rax, b"\x00" * min(sz, 0x100000))
+                mu.mem_write(rax, b"\x00" * min(sz, 0x400000))
         elif fn in ("HeapFree", "RtlFreeHeap", "HeapSetInformation", "VirtualFree", "CloseHandle", "RegCloseKey"):
             if fn == "CloseHandle":
                 self.debug_handles.discard(rcx)
@@ -1617,6 +1736,17 @@ class _Sandbox:
                     ret = 0x80000005
                 elif a4 >= 0x10000:
                     mu.mem_write(a4, struct.pack("<III", 0, rtype, len(raw)) + raw)
+        elif name == "NtCreateSection":
+            h = self.next_handle
+            self.next_handle += 4
+            file_h = struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x38, 8)))[0]
+            finfo = self.file_handles.get(file_h)
+            if finfo is not None:
+                self.section_handles[h] = ("file", finfo["data"])
+            else:
+                self.section_handles[h] = ("dll", "ntdll.dll")
+            if a1 >= 0x10000:
+                mu.mem_write(a1, struct.pack("<Q", h))
         elif name == "NtOpenSection":
             h = self.next_handle
             self.next_handle += 4
@@ -1627,21 +1757,31 @@ class _Sandbox:
                     ln, _, _, buf = struct.unpack("<HH4sQ", bytes(mu.mem_read(oname_ptr, 16)))
                     s = bytes(mu.mem_read(buf, min(ln, 256))).decode("utf-16le", "replace")
                     dll_key = s.rsplit("\\", 1)[-1].lower() or "ntdll.dll"
-            self.section_handles[h] = dll_key
+            self.section_handles[h] = ("dll", dll_key)
             if a1 >= 0x10000:
                 mu.mem_write(a1, struct.pack("<Q", h))
         elif name == "NtMapViewOfSection":
-            dll_key = self.section_handles.get(a1, "ntdll.dll")
-            if dll_key not in self.dll_modules:
-                self._load_or_build_dll(dll_key, BASE_DLL_EXPORTS.get(dll_key, ()))
-            mod = self.dll_modules[dll_key]
-            view = self.vm_alloc(0, mod["size"])
-            mu.mem_write(view, bytes(mu.mem_read(mod["base"], mod["size"])))
+            sec_entry = self.section_handles.get(a1, ("dll", "ntdll.dll"))
+            if sec_entry[0] == "file":
+                fblob = sec_entry[1]
+                view = self.vm_alloc(0, len(fblob), track_dynamic=False)
+                mu.mem_write(view, fblob)
+                vsz = _align_up(len(fblob))
+            else:
+                dll_key = sec_entry[1]
+                if dll_key not in self.dll_modules:
+                    self._load_or_build_dll(dll_key, BASE_DLL_EXPORTS.get(dll_key, ()))
+                mod = self.dll_modules[dll_key]
+                view = self.vm_alloc(0, mod["size"], track_dynamic=False)
+                mu.mem_write(view, bytes(mu.mem_read(mod["base"], mod["size"])))
+                vsz = mod["size"]
             if a3 >= 0x10000:
                 mu.mem_write(a3, struct.pack("<Q", view))
             arg7 = struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x38, 8)))[0]
             if arg7 >= 0x10000:
-                mu.mem_write(arg7, struct.pack("<Q", mod["size"]))
+                mu.mem_write(arg7, struct.pack("<Q", vsz))
+        elif name == "NtUnmapViewOfSection":
+            pass
         elif name == "NtCreateThreadEx":
             start_va = struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x28, 8)))[0]
             param = struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x30, 8)))[0]
@@ -1660,7 +1800,18 @@ class _Sandbox:
             if t:
                 t["suspended"] = False
         elif name in ("NtTerminateProcess", "NtRaiseHardError"):
-            self.log.append(f"STOP via Syscall:{name} (a1={a1:#x})")
+            msg_detail = ""
+            if name == "NtRaiseHardError" and a4 >= 0x10000:
+                try:
+                    p0 = struct.unpack("<Q", bytes(mu.mem_read(a4, 8)))[0]
+                    if p0 >= 0x10000:
+                        ln, _, _, buf = struct.unpack("<HH4sQ", bytes(mu.mem_read(p0, 16)))
+                        if buf >= 0x10000 and ln:
+                            txt = bytes(mu.mem_read(buf, min(ln, 256))).decode("utf-16le", "replace").replace("\n", " ")
+                            msg_detail = f" msg={txt!r}"
+                except Exception:
+                    pass
+            self.log.append(f"STOP via Syscall:{name} (a1={a1:#x}{msg_detail})")
             self.stopped = True
             mu.emu_stop()
             return

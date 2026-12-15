@@ -203,63 +203,125 @@ def dump_regions(data, pe, original, packed_data, mapped):
 
 
 def lzma_descriptor_recovery(data, pe):
-    """Recover the raw LZMA1 section descriptor layout observed in Runner-A."""
-    missing = {s.rva: s for s in pe.sections if s.missing_file_data}
-    if not pe.cli_rva or not missing:
+    """Recover raw LZMA1-packed PE sections (both .NET and native VMProtect 3.x descriptor layouts)."""
+    missing_list = [s for s in pe.sections if s.missing_file_data]
+    missing = {s.rva: s for s in missing_list}
+    if not missing:
         return []
 
     recovered = {}
-    for region in file_regions(data, pe):
-        for match in re.finditer(rb"\x05\x00\x00\x00", region.data):
-            entry = match.start() - 4
-            if entry < 0 or entry + 16 > len(region.data):
-                continue
-            props_rva, _, _, dst = struct.unpack_from("<IIII", region.data, entry)
-            if dst not in missing:
-                continue
-            props_at = pe.file_offset(props_rva, 5)
-            if props_at != region.offset + entry - 5:
-                continue
-            prop, dictionary = struct.unpack_from("<BI", data, props_at)
-            pb, rest = divmod(prop, 45)
-            lp, lc = divmod(rest, 9)
-            if pb > 4 or lc + lp > 4 or not 4096 <= dictionary <= MAX_DICTIONARY:
-                continue
+    regions = file_regions(data, pe)
+    if pe.cli_rva:
+        for region in regions:
+            for match in re.finditer(rb"\x05\x00\x00\x00", region.data):
+                entry = match.start() - 4
+                if entry < 0 or entry + 16 > len(region.data):
+                    continue
+                props_rva, _, _, dst = struct.unpack_from("<IIII", region.data, entry)
+                if dst not in missing:
+                    continue
+                props_at = pe.file_offset(props_rva, 5)
+                if props_at != region.offset + entry - 5:
+                    continue
+                prop, dictionary = struct.unpack_from("<BI", data, props_at)
+                pb, rest = divmod(prop, 45)
+                lp, lc = divmod(rest, 9)
+                if pb > 4 or lc + lp > 4 or not 4096 <= dictionary <= MAX_DICTIONARY:
+                    continue
 
-            streams = []
-            seen = set()
-            for cursor in range(entry + 8, len(region.data) - 7, 8):
-                src, dst = struct.unpack_from("<II", region.data, cursor)
-                start = pe.file_offset(src)
-                if (dst not in missing or dst in seen or start is None or
-                        not region.offset <= start < props_at):
-                    break
-                seen.add(dst)
-                streams.append((start, missing[dst]))
-                if seen == missing.keys():
-                    break
+                streams = []
+                seen = set()
+                for cursor in range(entry + 8, len(region.data) - 7, 8):
+                    src, dst = struct.unpack_from("<II", region.data, cursor)
+                    start = pe.file_offset(src)
+                    if (dst not in missing or dst in seen or start is None or
+                            not region.offset <= start < props_at):
+                        break
+                    seen.add(dst)
+                    streams.append((start, missing[dst]))
+                    if seen == missing.keys():
+                        break
 
-            streams.sort(key=lambda item: item[0])
-            for i, (start, section) in enumerate(streams):
-                if section.rva in recovered:
-                    continue
-                end = streams[i + 1][0] if i + 1 < len(streams) else props_at
-                maximum = ((section.virtual_size + pe.file_alignment - 1)
-                           // pe.file_alignment * pe.file_alignment)
-                if start >= end or maximum > MAX_REGION:
-                    continue
-                try:
-                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[{
-                        "id": lzma.FILTER_LZMA1, "dict_size": dictionary,
-                        "lc": lc, "lp": lp, "pb": pb,
-                    }])
-                    decoded = decoder.decompress(data[start:end], max_length=maximum + 1)
-                except lzma.LZMAError:
-                    continue
-                if not decoder.eof or not section.virtual_size <= len(decoded) <= maximum:
-                    continue
-                recovered[section.rva] = Region(section.name, section.rva, decoded, "lzma1", start)
-    return [recovered[rva] for rva in sorted(recovered)]
+                streams.sort(key=lambda item: item[0])
+                for i, (start, section) in enumerate(streams):
+                    if section.rva in recovered:
+                        continue
+                    end = streams[i + 1][0] if i + 1 < len(streams) else props_at
+                    maximum = ((section.virtual_size + pe.file_alignment - 1)
+                               // pe.file_alignment * pe.file_alignment)
+                    if start >= end or maximum > MAX_REGION:
+                        continue
+                    try:
+                        decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[{
+                            "id": lzma.FILTER_LZMA1, "dict_size": dictionary,
+                            "lc": lc, "lp": lp, "pb": pb,
+                        }])
+                        decoded = decoder.decompress(data[start:end], max_length=maximum + 1)
+                    except lzma.LZMAError:
+                        continue
+                    if not decoder.eof or not section.virtual_size <= len(decoded) <= maximum:
+                        continue
+                    recovered[section.rva] = Region(section.name, section.rva, decoded, "lzma1", start)
+        if recovered:
+            return [recovered[rva] for rva in sorted(recovered)]
+
+    # Pattern 2: Native VMProtect 3.x LZMA1 packing descriptor
+    # Locate 5-byte LZMA1 properties (prop=0x5D + power-of-2 dict_size), then xref props_rva ->
+    # table of [props_rva, (src_rva_i, tag_i) * len(missing_list)].
+    dict_sizes = (0x10000, 0x40000, 0x100000, 0x200000, 0x400000, 0x800000, 0x1000000, 0x2000000)
+    props_candidates = []
+    for region in regions:
+        for dct in dict_sizes:
+            pat = struct.pack("<BI", 0x5D, dct)
+            pos = region.data.find(pat)
+            while pos != -1 and len(props_candidates) < 32:
+                props_candidates.append((region.rva + pos, 0x5D, dct))
+                pos = region.data.find(pat, pos + 1)
+
+    for props_rva, prop, dictionary in props_candidates:
+        pb, rest = divmod(prop, 45)
+        lp, lc = divmod(rest, 9)
+        needle = struct.pack("<I", props_rva)
+        for region in regions:
+            pos = region.data.find(needle)
+            while pos != -1:
+                tbl = pos + 4
+                if tbl + len(missing_list) * 8 <= len(region.data):
+                    stream_offs = []
+                    valid = True
+                    for idx, sec in enumerate(missing_list):
+                        src_rva = struct.unpack_from("<I", region.data, tbl + idx * 8)[0]
+                        src_off = pe.file_offset(src_rva, 6)
+                        if src_off is None or data[src_off] != 0x00:
+                            valid = False
+                            break
+                        stream_offs.append((src_off, sec))
+                    if valid:
+                        trial = {}
+                        all_ok = True
+                        for src_off, sec in stream_offs:
+                            maximum = ((sec.virtual_size + pe.file_alignment - 1)
+                                       // pe.file_alignment * pe.file_alignment)
+                            if maximum > MAX_REGION:
+                                all_ok = False
+                                break
+                            try:
+                                decoder = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[{
+                                    "id": lzma.FILTER_LZMA1, "dict_size": dictionary,
+                                    "lc": lc, "lp": lp, "pb": pb,
+                                }])
+                                decoded = decoder.decompress(data[src_off:], max_length=maximum + 1)
+                            except lzma.LZMAError:
+                                all_ok = False
+                                break
+                            if not decoder.eof or not (0 < len(decoded) <= maximum):
+                                all_ok = False
+                                break
+                            trial[sec.rva] = Region(sec.name, sec.rva, decoded, "lzma1", src_off)
+                        if all_ok and len(trial) == len(missing_list):
+                            return [trial[rva] for rva in sorted(trial)]
+                pos = region.data.find(needle, pos + 1)
+    return []
 
 
 def pe_candidates(regions, xor_keys):
@@ -564,9 +626,17 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
             vmp_record["status"] = "completed"
     vmp_recovered = lifted_image is not None
 
+    # Fast static offline VMProtect raw LZMA1 section recovery before falling back to live emulation
+    static_lzma = []
+    if opts.dump is None and not vmp_recovered and has_zero_raw_exec:
+        static_lzma = lzma_descriptor_recovery(data, original)
+    static_lzma_complete = bool(static_lzma) and all(
+        s.rva in {r.rva for r in static_lzma} for s in original.sections if s.missing_file_data
+    )
+
     # Automatic offline Unicorn x64/x86 section-recovery fallback for packed native PEs
     if ((auto_native or auto_x86) and not nested and opts.dump is None and not vmp_recovered and
-            has_zero_raw_exec and protected_entry and "unicorn" not in backend_records):
+            not static_lzma_complete and has_zero_raw_exec and protected_entry and "unicorn" not in backend_records):
         u_prob = unpack_unicorn.unicorn_problem()
         if u_prob:
             backend_records["unicorn"] = {"backend": "unicorn", "status": "skipped", "reason": u_prob}
@@ -639,9 +709,26 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
         if lifted_image is None and (auto_native or any(name in backend_records for name in ("mergen", "novmp"))):
             lifted_image = mapped_file_view(dump_data, pe) if mapped else dump_data
     else:
-        decoded = lzma_descriptor_recovery(data, original)
+        decoded = static_lzma if static_lzma else lzma_descriptor_recovery(data, original)
         regions = file_regions(data, original) + decoded
         recovered = [(r, "raw-lzma1", r.data) for r in decoded]
+        if decoded:
+            try:
+                mapped_img = bytearray(original.image_size)
+                mapped_img[:original.headers_size] = data[:original.headers_size]
+                for s in original.sections:
+                    if s.raw_size and s.raw_offset + s.raw_size <= len(data):
+                        end = min(s.raw_size, original.image_size - s.rva)
+                        mapped_img[s.rva:s.rva + end] = data[s.raw_offset:s.raw_offset + end]
+                for r in decoded:
+                    end = min(len(r.data), original.image_size - r.rva)
+                    mapped_img[r.rva:r.rva + end] = r.data[:end]
+                rebuilt_bytes = unpack_triage.rebuild_pe_image(bytes(mapped_img), original)
+                report["rebuilt_pe"] = write_artifact(stage, "images/rebuilt.exe", rebuilt_bytes)
+                if lifted_image is None:
+                    lifted_image = rebuilt_bytes
+            except (FormatError, ValueError) as exc:
+                warnings.append(f"Could not build LZMA rebuilt PE: {exc}")
 
     # Automatic .NET ilspycmd decompilation if available on PATH and assembly is not missing code sections
     if automatic and original.cli_rva and not has_zero_raw_exec and "ilspy" not in backend_records:
@@ -874,7 +961,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
             report["child_reports"] = child_reports
 
     report["annotations"] = unpack_triage.export_re_scripts(stage, report)
-    unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None
+    unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None and not restored
     report["status"] = ("partial" if report["sections_without_file_data"] or unrecovered else
                         "sections-recovered" if restored else "inspected")
     return report
