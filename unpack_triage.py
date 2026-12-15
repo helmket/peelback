@@ -1,7 +1,7 @@
 """Static triage, IOC extraction, BYOVD driver fingerprinting, PE rebuilding, and RE script export."""
 
 import datetime
-from hashlib import sha256
+from hashlib import md5, sha256
 import json
 import math
 from pathlib import Path
@@ -283,6 +283,243 @@ def parse_pe_imports(data, pe):
             t_off += thunk_size
             idx += 1
     return imports
+
+
+def parse_delay_imports(data, pe):
+    """Parse IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13) for PE32 and PE32+."""
+    d_rva, d_size = _pe_data_directory(data, pe, 13)
+    if not d_rva or d_size < 32:
+        return {}
+    d_off = pe.file_offset(d_rva, 32)
+    if d_off is None:
+        return {}
+    nt = struct.unpack_from("<I", data, 0x3C)[0]
+    is_64 = struct.unpack_from("<H", data, nt + 24)[0] == 0x20B
+    thunk_size = 8 if is_64 else 4
+    thunk_fmt = "<Q" if is_64 else "<I"
+    ord_flag = (1 << 63) if is_64 else (1 << 31)
+
+    imports = {}
+    pos = d_off
+    count = 0
+    while pos + 32 <= len(data) and count < 128:
+        attrs, name_v, _, _, name_tbl_v, _, _, _ = struct.unpack_from("<IIIIIIII", data, pos)
+        pos += 32
+        if not name_v and not name_tbl_v:
+            break
+        # attrs & 1 == 1 means RVAs; 0 means VAs (subtract image_base)
+        name_rva = name_v if (attrs & 1) else (name_v - pe.image_base)
+        tbl_rva = name_tbl_v if (attrs & 1) else (name_tbl_v - pe.image_base)
+        if name_rva < 0 or tbl_rva < 0:
+            continue
+        name_off = pe.file_offset(name_rva, 1)
+        if name_off is None:
+            continue
+        dll = data[name_off:name_off + 128].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        if not dll:
+            continue
+        count += 1
+        funcs = imports.setdefault(dll, [])
+        seen = set(funcs)
+        t_off = pe.file_offset(tbl_rva, thunk_size)
+        idx = 0
+        while t_off is not None and t_off + thunk_size <= len(data) and idx < 512:
+            val = struct.unpack_from(thunk_fmt, data, t_off)[0]
+            if not val:
+                break
+            if val & ord_flag:
+                fn = f"Ordinal#{val & 0xFFFF}"
+            else:
+                hint_rva = (val & 0x7FFFFFFF) if (attrs & 1) else (val - pe.image_base)
+                h_off = pe.file_offset(hint_rva, 3) if hint_rva >= 0 else None
+                fn = data[h_off + 2:h_off + 130].split(b"\x00", 1)[0].decode("ascii", "ignore") if h_off is not None else ""
+            if fn and fn not in seen:
+                seen.add(fn)
+                funcs.append(fn)
+            t_off += thunk_size
+            idx += 1
+    return imports
+
+
+def parse_pe_exports(data, pe, max_exports=1024):
+    """Parse IMAGE_DIRECTORY_ENTRY_EXPORT (index 0)."""
+    exp_rva, exp_size = _pe_data_directory(data, pe, 0)
+    if not exp_rva or exp_size < 40:
+        return None
+    exp_off = pe.file_offset(exp_rva, 40)
+    if exp_off is None:
+        return None
+    _, _, _, _, name_rva, ord_base, n_funcs, n_names, fn_rva, nm_rva, ord_rva = struct.unpack_from(
+        "<IIHHIIIIIII", data, exp_off
+    )
+    dll_name = ""
+    if name_rva:
+        no = pe.file_offset(name_rva, 1)
+        if no is not None:
+            dll_name = data[no:no + 128].split(b"\x00", 1)[0].decode("ascii", "ignore")
+
+    fn_off = pe.file_offset(fn_rva, 4) if fn_rva and n_funcs else None
+    nm_off = pe.file_offset(nm_rva, 4) if nm_rva and n_names else None
+    ord_off = pe.file_offset(ord_rva, 2) if ord_rva and n_names else None
+    exports = []
+    if fn_off is not None and nm_off is not None and ord_off is not None:
+        for i in range(min(n_names, max_exports)):
+            if nm_off + (i + 1) * 4 > len(data) or ord_off + (i + 1) * 2 > len(data):
+                break
+            nr = struct.unpack_from("<I", data, nm_off + i * 4)[0]
+            oi = struct.unpack_from("<H", data, ord_off + i * 2)[0]
+            if oi >= n_funcs or fn_off + (oi + 1) * 4 > len(data):
+                continue
+            fr = struct.unpack_from("<I", data, fn_off + oi * 4)[0]
+            s_off = pe.file_offset(nr, 1)
+            nm = data[s_off:s_off + 160].split(b"\x00", 1)[0].decode("ascii", "ignore") if s_off is not None else ""
+            if nm:
+                exports.append({"name": nm, "ordinal": ord_base + oi, "rva": fr})
+    if not dll_name and not exports:
+        return None
+    return {"dll_name": dll_name, "ordinal_base": ord_base, "total_functions": n_funcs, "exports": exports}
+
+
+def parse_tls_callbacks(data, pe):
+    """Parse IMAGE_DIRECTORY_ENTRY_TLS (index 9) callback RVAs for PE32 and PE32+."""
+    tls_rva, tls_size = _pe_data_directory(data, pe, 9)
+    if not tls_rva or tls_size < 24:
+        return []
+    nt = struct.unpack_from("<I", data, 0x3C)[0]
+    is_64 = struct.unpack_from("<H", data, nt + 24)[0] == 0x20B
+    tls_off = pe.file_offset(tls_rva, 40 if is_64 else 24)
+    if tls_off is None:
+        return []
+    cb_va = struct.unpack_from("<Q", data, tls_off + 24)[0] if is_64 else struct.unpack_from("<I", data, tls_off + 12)[0]
+    if not cb_va or cb_va < pe.image_base:
+        return []
+    ptr_sz = 8 if is_64 else 4
+    ptr_fmt = "<Q" if is_64 else "<I"
+    cb_off = pe.file_offset(cb_va - pe.image_base, ptr_sz)
+    if cb_off is None:
+        return []
+    out = []
+    for i in range(32):
+        if cb_off + (i + 1) * ptr_sz > len(data):
+            break
+        va = struct.unpack_from(ptr_fmt, data, cb_off + i * ptr_sz)[0]
+        if not va:
+            break
+        if va >= pe.image_base:
+            out.append(va - pe.image_base)
+    return out
+
+
+def compute_imphash(imports):
+    """Compute Mandiant/pefile-compatible MD5 imphash from parsed PE imports."""
+    if not imports:
+        return None
+    tokens = []
+    for dll, funcs in imports.items():
+        stem = dll.lower()
+        for ext in (".dll", ".ocx", ".sys"):
+            if stem.endswith(ext):
+                stem = stem[:-len(ext)]
+                break
+        for fn in funcs:
+            f_norm = fn.lower()
+            if f_norm.startswith("ordinal#"):
+                f_norm = "ord" + f_norm[8:]
+            tokens.append(f"{stem}.{f_norm}")
+    if not tokens:
+        return None
+    return md5(",".join(tokens).encode("ascii", "ignore")).hexdigest()
+
+
+RICH_PROD_NAMES = {
+    0x0001: "Import0", 0x0004: "Linker", 0x000A: "Masm", 0x005D: "Import",
+    0x0083: "VS2010", 0x0093: "VS2012", 0x009D: "VS2013", 0x00E0: "VS2015",
+    0x00FF: "VS2017", 0x0103: "VS2019-C", 0x0104: "VS2019-C++", 0x0105: "VS2019-Asm",
+    0x0102: "Linker-14.x", 0x0101: "Cvtres-14.x", 0x0109: "VS2022-C++",
+}
+
+
+def parse_rich_header(data):
+    """Decode MSVC PE Rich Header between DOS stub and PE signature."""
+    if len(data) < 0x80 or data[:2] != b"MZ":
+        return None
+    nt = struct.unpack_from("<I", data, 0x3C)[0]
+    if nt <= 0x80 or nt > min(len(data), 0x1000):
+        return None
+    stub = data[0x40:nt]
+    rich_pos = stub.rfind(b"Rich")
+    if rich_pos < 16 or rich_pos + 8 > len(stub):
+        return None
+    xor_key = struct.unpack_from("<I", stub, rich_pos + 4)[0]
+    key_b = struct.pack("<I", xor_key)
+    dans_enc = bytes(a ^ b for a, b in zip(b"DanS", key_b))
+    dans_pos = stub.find(dans_enc, 0, rich_pos)
+    if dans_pos < 0 or (rich_pos - dans_pos) % 8 != 0:
+        return None
+    clear = bytes(stub[i] ^ key_b[(i - dans_pos) & 3] for i in range(dans_pos, rich_pos))
+    entries = []
+    for off in range(16, len(clear), 8):
+        comp_id, count = struct.unpack_from("<II", clear, off)
+        if not comp_id and not count:
+            continue
+        prod_id = (comp_id >> 16) & 0xFFFF
+        build = comp_id & 0xFFFF
+        entries.append({
+            "prod_id": prod_id,
+            "tool": RICH_PROD_NAMES.get(prod_id, f"prod_{prod_id:#x}"),
+            "build": build,
+            "count": count,
+        })
+    if not entries:
+        return None
+    return {
+        "xor_key": xor_key,
+        "rich_hash": md5(clear).hexdigest(),
+        "entries": entries[:32],
+    }
+
+
+CRYPTO_SIGNATURES = (
+    ("AES-Sbox", bytes.fromhex("637c777bf26b6fc53001672bfed7ab76")),
+    ("AES-InvSbox", bytes.fromhex("52096ad53036a538bf40a39e81f3d7fb")),
+    ("ChaCha20/Salsa20", b"expand 32-byte k"),
+    ("Salsa20-128", b"expand 16-byte k"),
+    ("SHA-256-K", bytes.fromhex("982f8a4291443771cf fb c0 b5 a5 db b5 e9".replace(" ", ""))),
+    ("SHA-256-IV", bytes.fromhex("67e6096a85ae67bb72f36e3c3af54fa5")),
+    ("SHA-1-IV", bytes.fromhex("0123456789abcdeffedcba9876543210")),
+    ("MD5-T", bytes.fromhex("78a46ad756b7c7e8db702024eeeec11d")),
+    ("CRC32-IEEE", bytes.fromhex("00000000963007772c610eeeba510999")),
+    ("CRC32C-Castagnoli", bytes.fromhex("0000000003836bf20606d7e40585bc16")),
+    ("Blowfish-P", bytes.fromhex("886a3f24d308a3853198a2e03707344a")),
+    ("Zstd-Frame", bytes.fromhex("28b52ffd")),
+    ("LZ4-Frame", bytes.fromhex("04224d18")),
+)
+
+
+def scan_crypto_constants(regions, max_items=64):
+    """FindCrypt-style pure-Python scan for cryptographic & compression tables."""
+    found = []
+    seen = set()
+    scanned = 0
+    for region in regions:
+        if scanned >= 32 * 1024 * 1024 or len(found) >= max_items:
+            break
+        blob = region.data[:min(len(region.data), 32 * 1024 * 1024 - scanned)]
+        scanned += len(blob)
+        for name, sig in CRYPTO_SIGNATURES:
+            if len(found) >= max_items:
+                break
+            pos = blob.find(sig)
+            if pos >= 0:
+                key = (name, region.section)
+                if key not in seen:
+                    seen.add(key)
+                    found.append({
+                        "algorithm": name,
+                        "section": region.section,
+                        "rva": region.rva + pos,
+                    })
+    return found
 
 
 def tag_capabilities(imports):
@@ -821,6 +1058,14 @@ def export_re_scripts(stage, report):
         rva = item.get("rva")
         if rva is not None:
             comments.append((base + rva, f"[{item.get('method', 'str')}] {item.get('value', '')}"))
+    for item in report.get("crypto_constants", ())[:64]:
+        rva = item.get("rva")
+        if rva is not None:
+            comments.append((base + rva, f"[FindCrypt] {item['algorithm']}"))
+    for idx, rva in enumerate(report.get("tls_callbacks", ())[:16]):
+        comments.append((base + rva, f"TLS Callback #{idx} (RVA {rva:#x})"))
+    for exp in ((report.get("exports") or {}).get("exports") or ())[:128]:
+        comments.append((base + exp["rva"], f"Export #{exp['ordinal']}: {exp['name']}"))
 
     ida_lines = [
         "# Auto-generated by unpacker for IDA Pro (File -> Script file...)",
@@ -905,6 +1150,14 @@ def render_summary_markdown(report):
             )
         if report.get("rebuilt_pe"):
             lines.append(f"- **Rebuilt IDA/Ghidra PE:** `{report['rebuilt_pe']['path']}`")
+        if report.get("imphash"):
+            lines.append(f"- **Imphash:** `{report['imphash']}`")
+        rich = report.get("rich_header")
+        if rich:
+            tools = ", ".join(f"{e['tool']}({e['build']})" for e in rich.get("entries", ())[:6])
+            lines.append(f"- **Rich Header:** hash=`{rich['rich_hash']}` | {tools}")
+        if report.get("tls_callbacks"):
+            lines.append("- **TLS Callbacks:** " + ", ".join(f"`{r:#x}`" for r in report["tls_callbacks"][:8]))
         auth = report.get("authenticode")
         if auth and auth.get("signer_cn"):
             c0 = (auth.get("certificates") or [{}])[0]
@@ -923,6 +1176,19 @@ def render_summary_markdown(report):
             lines.extend(["", "## Behavioral Capabilities (Imports)", ""])
             for c in caps:
                 lines.append(f"- **{c['tag']}:** {', '.join(f'`{a}`' for a in c['apis'][:8])}")
+
+        exp_info = report.get("exports")
+        if exp_info and exp_info.get("exports"):
+            lines.extend(["", f"## PE Exports (`{exp_info.get('dll_name') or 'module'}`, {len(exp_info['exports'])} named)", ""])
+            sample_exp = ", ".join(f"`{e['name']}` (`{e['rva']:#x}`)" for e in exp_info["exports"][:20])
+            more = f" (+{len(exp_info['exports']) - 20} more)" if len(exp_info["exports"]) > 20 else ""
+            lines.append(f"- {sample_exp}{more}")
+
+        crypto = report.get("crypto_constants") or []
+        if crypto:
+            lines.extend(["", "## Crypto & Compression Constants (FindCrypt)", ""])
+            for c in crypto:
+                lines.append(f"- **`{c['algorithm']}`** at `{c['rva']:#x}` (`{c['section']}`)")
 
         sec_stats = report.get("section_entropies") or []
         if sec_stats:
@@ -1009,8 +1275,19 @@ def render_summary_markdown(report):
                     lines.append("  - VEH handlers" + disp + ": " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
                 if b.get("threads_executed"):
                     lines.append(f"  - Worker threads executed: {b['threads_executed']}")
+                if b.get("rebuilt_iat_entries"):
+                    lines.append(f"  - Reconstructed IAT: {b['rebuilt_iat_entries']} entries across {len(b.get('rebuilt_iat_dlls', ()))} DLL(s)")
+                if b.get("dumped_payloads"):
+                    lines.append(f"  - Dumped Stage-2 Payloads: {len(b['dumped_payloads'])} file(s)")
                 if b.get("anti_checks"):
                     lines.append("  - Anti-env checks bypassed: " + ", ".join(f"`{c}`" for c in b["anti_checks"][:12]))
+
+        children = report.get("child_reports") or []
+        if children:
+            lines.extend(["", "## Recursive Child PE Reports", ""])
+            for ch in children:
+                caps_txt = ", ".join(ch.get("capabilities", ())[:4]) or "—"
+                lines.append(f"- **`{ch['name']}`** (`{ch['origin']}`, `{ch['size']:,} B`, status=`{ch['status']}`, caps={caps_txt}) -> `{ch['report']}`")
 
     warnings = report.get("warnings") or []
     if warnings:

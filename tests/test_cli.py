@@ -570,6 +570,277 @@ class CliTest(unittest.TestCase):
         uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
         self.assertEqual(uni.get("threads_executed"), 1)
 
+    def test_unicorn_scylla_iat_rebuild_and_dynamic_stage2_dump(self):
+        import unpack_triage
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        # x64 stub resolves user32.dll!MessageBoxA & FindWindowA dynamically via LoadLibraryA+GetProcAddress,
+        # writes them into .text+0x200 (RVA 0x1200), VirtualAllocs a buffer and writes a stage-2 PE there,
+        # then writes OEP code to .text (0x140001000) and jumps to it!
+        pe = bytearray(0xA00)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        struct.pack_into("<H", pe, 0x98, 0x20B)
+        struct.pack_into("<II", pe, 0xA8, 0x2000, 0x1000)
+        struct.pack_into("<QII", pe, 0xB0, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0x104, 16)
+        struct.pack_into("<II", pe, 0x110, 0x2400, 40)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x188, b".text\0\0\0", 0x1000, 0x1000, 0, 0, 0, 0, 0, 0, 0xE0000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1B0, b".stub\0\0\0", 0x800, 0x2000, 0x800, 0x200, 0, 0, 0, 0, 0xE0000020)
+
+        struct.pack_into("<IIIII", pe, 0x600, 0x2460, 0, 0, 0x24A0, 0x2460)
+        for off, raw in (
+            (0x6A0, b"kernel32.dll\x00"),
+            (0x6C0, b"\x00\x00LoadLibraryA\x00"),
+            (0x6D8, b"\x00\x00GetProcAddress\x00"),
+            (0x6F0, b"\x00\x00VirtualAlloc\x00"),
+            (0x740, b"user32.dll\x00"),
+            (0x750, b"MessageBoxA\x00"),
+            (0x760, b"FindWindowA\x00"),
+        ):
+            pe[off:off + len(raw)] = raw
+        struct.pack_into("<QQQQ", pe, 0x660, 0x24C0, 0x24D8, 0x24F0, 0)
+
+        # Stub at VA 0x140002000:
+        code = bytearray()
+        code += bytes.fromhex("4883ec38")
+        # r12 = LoadLibraryA("user32.dll")
+        code += bytes.fromhex("48b9402500400100000048b86024004001000000ff104989c4")
+        # [0x140001200] = GetProcAddress(r12, "MessageBoxA")
+        code += bytes.fromhex("4c89e148ba502500400100000048b86824004001000000ff10")
+        code += bytes.fromhex("48bf0012004001000000488907")
+        # [0x140001208] = GetProcAddress(r12, "FindWindowA")
+        code += bytes.fromhex("4c89e148ba602500400100000048b86824004001000000ff10")
+        code += bytes.fromhex("48bf0812004001000000488907")
+        # rax = VirtualAlloc(0, 0x2000, 0x3000, 0x40) -> write valid stage-2 MZ/PE header there
+        code += bytes.fromhex("31c9ba0020000041b80030000041b94000000048b87024004001000000ff10")
+        code += bytes.fromhex("66c7004d5ac7403c80000000c7808000000050450000")
+        # Write OEP payload at 0x140001000 & jmp
+        code += bytes.fromhex("4883c43848bf001000400100000048b8b842420000c39090488907ffe7")
+        pe[0x200:0x200 + len(code)] = code
+
+        packed = self.root / "iat_stage2.exe"
+        packed.write_bytes(bytes(pe))
+        out, report = self.run_unpack(packed, "iat_stage2_out")
+        self.assertEqual(report["status"], "sections-recovered")
+        uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
+        self.assertGreaterEqual(uni.get("rebuilt_iat_entries", 0), 2)
+        self.assertIn("user32.dll", uni.get("rebuilt_iat_dlls", []))
+        self.assertEqual(len(uni.get("dumped_payloads", [])), 1)
+        self.assertEqual(uni["dumped_payloads"][0]["kind"], "pe")
+        self.assertTrue((out / "backends" / "unicorn" / uni["dumped_payloads"][0]["path"]).is_file())
+        # Verify images/rebuilt.exe actually parses the newly reconstructed .iatfix imports!
+        rebuilt_raw = (out / "images" / "rebuilt.exe").read_bytes()
+        rebuilt_pe = PE.parse(rebuilt_raw)
+        rebuilt_imps = unpack_triage.parse_pe_imports(rebuilt_raw, rebuilt_pe)
+        self.assertIn("user32.dll", rebuilt_imps)
+        self.assertEqual(rebuilt_imps["user32.dll"], ["MessageBoxA", "FindWindowA"])
+
+    def test_unicorn_x86_pe32_self_unpacking(self):
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        # Minimal 32-bit x86 (PE32) packed PE: checks FS:[0x30] PEB.BeingDebugged==0,
+        # PEB.NtGlobalFlag==0, and CPUID(1) hypervisor bit==0 before unpacking .text!
+        pe = bytearray(0x600)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        struct.pack_into("<H", pe, 0x98, 0x10B)              # PE32 magic
+        struct.pack_into("<II", pe, 0xA8, 0x2000, 0x1000)    # EP=0x2000
+        struct.pack_into("<III", pe, 0xB4, 0x00400000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0xF4, 16)
+        # Section table starts at 0x98 + 0xE0 = 0x178
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x178, b".text\0\0\0", 0x1000, 0x1000, 0, 0, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1A0, b".stub\0\0\0", 0x200, 0x2000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+
+        # 32-bit stub at VA 0x00402000:
+        code = bytearray()
+        code += bytes.fromhex("64a130000000")                # mov eax, fs:[0x30] (PEB)
+        code += bytes.fromhex("0fb648028b506809d1")          # movzx ecx, [eax+2]; mov edx, [eax+0x68]; or ecx, edx
+        code += bytes.fromhex("85c97401c3")                  # test ecx, ecx; jz +1; ret
+        code += bytes.fromhex("b8010000000fa2c1e91f85c97401c3")  # cpuid(1); shr ecx,31; jz +1; ret
+        code += bytes.fromhex("bf00104000")                  # mov edi, 0x00401000
+        code += bytes.fromhex("c707b8323200")                # mov dword [edi], 0x003232b8
+        code += bytes.fromhex("66c7470400c3")                # mov word [edi+4], 0xc300
+        code += bytes.fromhex("ffe7")                        # jmp edi
+        pe[0x200:0x200 + len(code)] = code
+
+        packed = self.root / "packed_x86.exe"
+        packed.write_bytes(bytes(pe))
+        out, report = self.run_unpack(packed, "x86_out")
+        self.assertEqual(report["status"], "sections-recovered")
+        self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
+        self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b832320000c3"))
+        uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
+        self.assertEqual(uni.get("arch"), "x86")
+
+    def test_unicorn_toolhelp_enumwindows_apiset_and_sysmodules(self):
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        pe = bytearray(0xA00)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        struct.pack_into("<H", pe, 0x98, 0x20B)
+        struct.pack_into("<II", pe, 0xA8, 0x2000, 0x1000)
+        struct.pack_into("<QII", pe, 0xB0, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0x104, 16)
+        struct.pack_into("<II", pe, 0x110, 0x2400, 60)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x188, b".text\0\0\0", 0x1000, 0x1000, 0, 0, 0, 0, 0, 0, 0xE0000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1B0, b".stub\0\0\0", 0x800, 0x2000, 0x800, 0x200, 0, 0, 0, 0, 0xE0000020)
+
+        struct.pack_into("<IIIII", pe, 0x600, 0x2460, 0, 0, 0x24A0, 0x2460)
+        struct.pack_into("<IIIII", pe, 0x614, 0x2480, 0, 0, 0x24B0, 0x2480)
+        for off, raw in (
+            (0x6A0, b"kernel32.dll\x00"),
+            (0x6B0, b"user32.dll\x00"),
+            (0x6C0, b"\x00\x00CreateToolhelp32Snapshot\x00"),
+            (0x6E0, b"\x00\x00Process32FirstW\x00"),
+            (0x6F8, b"\x00\x00EnumWindows\x00"),
+        ):
+            pe[off:off + len(raw)] = raw
+        struct.pack_into("<QQQ", pe, 0x660, 0x24C0, 0x24E0, 0)
+        struct.pack_into("<QQ", pe, 0x680, 0x24F8, 0)
+
+        # EnumWindows callback at VA 0x140002200 (file 0x400): inc dword [rdx]; mov eax, 1; ret
+        pe[0x400:0x408] = bytes.fromhex("ff02b801000000c3")
+        # Direct syscall helper for NtQuerySystemInformation (Win10 19045 SSN 0x36) at VA 0x140002240 (file 0x440)
+        pe[0x440:0x44B] = bytes.fromhex("4c8bd1b8360000000f05c3")
+
+        code = bytearray()
+        code += bytes.fromhex("4881ec00120000")                           # sub rsp, 0x1200
+        # 1) Check PEB->ApiSetMap (+0x68) version == 6
+        code += bytes.fromhex("65488b042560000000488b406883380674084881c400120000c3")
+        # 2) CreateToolhelp32Snapshot(2, 0) + Process32FirstW -> check PID == 4
+        code += bytes.fromhex("b90200000031d248b86024004001000000ff10")
+        code += bytes.fromhex("4889c1488d54244048b86824004001000000ff10")
+        code += bytes.fromhex("837c24480474084881c400120000c3")           # cmp dword [rsp+0x40+8], 4
+        # 3) EnumWindows(0x140002200, 0x140002580) -> check count == 3
+        code += bytes.fromhex("48b9002200400100000048ba8025004001000000")
+        code += bytes.fromhex("48b88024004001000000ff10")
+        code += bytes.fromhex("48b8802500400100000083380374084881c400120000c3")
+        # 4) NtQuerySystemInformation(0x0B, rsp+0x40, 0x1000, rsp+0x30) -> check NumberOfModules >= 5
+        code += bytes.fromhex("b90b000000488d54244041b8001000004c8d4c2430")
+        code += bytes.fromhex("48b84022004001000000ffd0")
+        code += bytes.fromhex("837c2440057d084881c400120000c3")
+        # Pass -> unpack .text & jmp OEP
+        code += bytes.fromhex("4881c40012000048bf001000400100000048b8b855550000c39090488907ffe7")
+        pe[0x200:0x200 + len(code)] = code
+
+        packed = self.root / "win32_apis_unpack.exe"
+        packed.write_bytes(bytes(pe))
+        out, report = self.run_unpack(packed, "win32_apis_out")
+        self.assertEqual(report["status"], "sections-recovered")
+        self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b855550000c3"))
+        uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
+        checks = set(uni.get("anti_checks", []))
+        self.assertIn("CreateToolhelp32Snapshot", checks)
+        self.assertIn("EnumWindows", checks)
+        self.assertIn("Syscall:SystemModuleInfo", checks)
+
+    def test_exports_rich_imphash_tls_findcrypt_and_recursive(self):
+        # Build an embedded child PE with 1 export ("ChildRun") and 1 import ("WriteProcessMemory")
+        child = bytearray(0x600)
+        child[:2] = b"MZ"
+        struct.pack_into("<I", child, 0x3C, 0x80)
+        child[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", child, 0x84, 0x8664, 1, 0, 0, 0, 0xF0, 0x2022)
+        struct.pack_into("<H", child, 0x98, 0x20B)
+        struct.pack_into("<II", child, 0xA8, 0x1000, 0x1000)
+        struct.pack_into("<QII", child, 0xB0, 0x180000000, 0x1000, 0x200)
+        struct.pack_into("<II", child, 0xD0, 0x2000, 0x200)
+        struct.pack_into("<H", child, 0xDC, 3)
+        struct.pack_into("<I", child, 0x104, 16)
+        struct.pack_into("<II", child, 0x108, 0x1100, 0x80)  # Export dir
+        struct.pack_into("<II", child, 0x110, 0x1200, 40)    # Import dir
+        struct.pack_into("<8sIIIIIIHHI", child, 0x188, b".text\0\0\0", 0x400, 0x1000, 0x400, 0x200, 0, 0, 0, 0, 0x60000020)
+        child[0x200:0x206] = bytes.fromhex("b801000000c3")
+        # Child export dir at file 0x300 (RVA 0x1100)
+        struct.pack_into("<IIHHIIIIIII", child, 0x300, 0, 0, 0, 0, 0x1140, 1, 1, 1, 0x1130, 0x1134, 0x1138)
+        struct.pack_into("<IIH", child, 0x330, 0x1000, 0x1150, 0)
+        child[0x340:0x34A] = b"child.dll\x00"
+        child[0x350:0x359] = b"ChildRun\x00"
+        # Child import dir at file 0x400 (RVA 0x1200)
+        struct.pack_into("<IIIII", child, 0x400, 0x1240, 0, 0, 0x1260, 0x1240)
+        struct.pack_into("<QQ", child, 0x440, 0x1270, 0)
+        child[0x460:0x46D] = b"kernel32.dll\x00"
+        child[0x470:0x485] = b"\x00\x00WriteProcessMemory\x00"
+
+        # Build parent PE with Rich header, Exports, TLS callback, FindCrypt tables, and embedded child PE
+        pe = bytearray(0xE00)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0xC0)
+        # Rich header at 0x80..0xA8 (XOR key 0x12345678, VS2022-C++ build 32000 count 5)
+        rkey = 0x12345678
+        clear_rich = b"DanS" + b"\x00" * 12 + struct.pack("<II", (0x0109 << 16) | 32000, 5)
+        kb = struct.pack("<I", rkey)
+        enc_rich = bytes(b ^ kb[i & 3] for i, b in enumerate(clear_rich))
+        pe[0x80:0x80 + len(enc_rich)] = enc_rich
+        pe[0x80 + len(enc_rich):0x80 + len(enc_rich) + 8] = b"Rich" + kb
+
+        pe[0xC0:0xC4] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0xC4, 0x8664, 1, 0, 0, 0, 0xF0, 0x2022)
+        opt = 0xD8
+        struct.pack_into("<H", pe, opt, 0x20B)
+        struct.pack_into("<II", pe, opt + 16, 0x1000, 0x1000)
+        struct.pack_into("<QII", pe, opt + 24, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, opt + 56, 0x2000, 0x200)
+        struct.pack_into("<H", pe, opt + 68, 3)
+        struct.pack_into("<I", pe, opt + 108, 16)
+        struct.pack_into("<II", pe, opt + 112 + 0 * 8, 0x1100, 0x80)  # Exports
+        struct.pack_into("<II", pe, opt + 112 + 9 * 8, 0x1200, 40)    # TLS dir
+        struct.pack_into("<8sIIIIIIHHI", pe, opt + 0xF0, b".text\0\0\0", 0xC00, 0x1000, 0xC00, 0x200, 0, 0, 0, 0, 0x60000020)
+        pe[0x200:0x206] = bytes.fromhex("b82a000000c3")
+        # Exports at file 0x300 (RVA 0x1100)
+        struct.pack_into("<IIHHIIIIIII", pe, 0x300, 0, 0, 0, 0, 0x1150, 1, 2, 2, 0x1130, 0x1138, 0x1140)
+        struct.pack_into("<II", pe, 0x330, 0x1000, 0x1004)
+        struct.pack_into("<II", pe, 0x338, 0x1160, 0x1170)
+        struct.pack_into("<HH", pe, 0x340, 0, 1)
+        for off, raw in ((0x350, b"my_dll.dll\x00"), (0x360, b"InitHook\x00"), (0x370, b"UnloadHook\x00")):
+            pe[off:off + len(raw)] = raw
+        # TLS dir at file 0x400 (RVA 0x1200) -> callback array at RVA 0x1240 -> callback VA 0x140001000
+        struct.pack_into("<Q", pe, 0x418, 0x140001240)
+        struct.pack_into("<QQ", pe, 0x440, 0x140001000, 0)
+        # FindCrypt constants at file 0x480..0x4E0
+        pe[0x480:0x490] = bytes.fromhex("637c777bf26b6fc53001672bfed7ab76")  # AES-Sbox
+        pe[0x4A0:0x4B0] = b"expand 32-byte k"                                # ChaCha20
+        pe[0x4C0:0x4D0] = bytes.fromhex("00000000963007772c610eeeba510999")  # CRC32-IEEE
+        # Embedded child PE at file 0x600 (RVA 0x1400)
+        pe[0x600:0x600 + len(child)] = child
+
+        sample = self.root / "deep_parent.dll"
+        sample.write_bytes(bytes(pe))
+        out, report = self.run_unpack(sample, "deep_out", "--recursive", "--no-backends")
+        self.assertEqual(report["rich_header"]["xor_key"], 0x12345678)
+        self.assertEqual(report["rich_header"]["entries"][0]["tool"], "VS2022-C++")
+        self.assertEqual(report["exports"]["dll_name"], "my_dll.dll")
+        self.assertEqual([e["name"] for e in report["exports"]["exports"]], ["InitHook", "UnloadHook"])
+        self.assertEqual(report["tls_callbacks"], [0x1000])
+        algos = {c["algorithm"] for c in report["crypto_constants"]}
+        self.assertTrue({"AES-Sbox", "ChaCha20/Salsa20", "CRC32-IEEE"}.issubset(algos))
+        self.assertEqual(len(report["child_reports"]), 1)
+        ch = report["child_reports"][0]
+        self.assertEqual(ch["exports_count"], 1)
+        self.assertIn("Process Injection", ch["capabilities"])
+        self.assertTrue((out / ch["report"]).is_file())
+        ida_txt = (out / "annotations" / "apply_ida.py").read_text(encoding="utf-8")
+        self.assertIn("[FindCrypt] AES-Sbox", ida_txt)
+        self.assertIn("Export #1: InitHook", ida_txt)
+        self.assertIn("TLS Callback #0", ida_txt)
+
     def test_imports_capabilities_and_rsrc_manifest_rcdata(self):
         # Build a 2-section x64 PE: .text (RVA 0x1000, with import table) and .rsrc (RVA 0x2000)
         pe = bytearray(0xA00)

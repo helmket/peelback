@@ -7,6 +7,7 @@ import time
 
 from unpack_formats import FormatError
 from unpack_triage import rebuild_pe_image
+import unpack_unicorn_ext
 
 
 MAX_EMU_IMAGE = 256 * 1024 * 1024
@@ -103,7 +104,7 @@ KERNEL32_EXPORTS = sorted({
     "InitializeSListHead", "IsDebuggerPresent", "IsProcessorFeaturePresent",
     "IsWow64Process", "LeaveCriticalSection", "LoadLibraryA", "LoadLibraryExA",
     "LoadLibraryExW", "LoadLibraryW", "LocalAlloc", "LocalFree",
-    "MultiByteToWideChar", "OpenProcess", "OutputDebugStringA",
+    "MultiByteToWideChar", "Module32FirstW", "Module32NextW", "OpenProcess", "OutputDebugStringA",
     "OutputDebugStringW", "Process32FirstW", "Process32NextW",
     "QueryPerformanceCounter", "QueryPerformanceFrequency", "RaiseException",
     "ReadFile", "RemoveVectoredExceptionHandler", "ResumeThread",
@@ -118,10 +119,27 @@ KERNEL32_EXPORTS = sorted({
 
 USER32_EXPORTS = sorted({
     "EnumWindows", "FindWindowA", "FindWindowExA", "FindWindowExW",
-    "FindWindowW", "GetAsyncKeyState", "GetDesktopWindow", "GetForegroundWindow",
+    "FindWindowW", "GetAsyncKeyState", "GetClassNameA", "GetClassNameW",
+    "GetDesktopWindow", "GetForegroundWindow",
     "GetSystemMetrics", "GetWindowTextA", "GetWindowTextW",
     "GetWindowThreadProcessId", "IsWindowVisible", "MessageBoxA", "MessageBoxW",
 })
+
+BENIGN_WINDOWS = (
+    (0x00010010, "Shell_TrayWnd", ""),
+    (0x00010020, "Progman", "Program Manager"),
+    (0x00010030, "ApplicationFrameWindow", "Settings"),
+)
+
+BENIGN_KERNEL_MODULES = (
+    (0xFFFFF8004A000000, 0x01046000, "\\SystemRoot\\system32\\ntoskrnl.exe"),
+    (0xFFFFF8004B100000, 0x00006000, "\\SystemRoot\\system32\\hal.dll"),
+    (0xFFFFF8004B200000, 0x0000B000, "\\SystemRoot\\system32\\kdcom.dll"),
+    (0xFFFFF8004B400000, 0x000E4000, "\\SystemRoot\\system32\\CI.dll"),
+    (0xFFFFF8004C000000, 0x002E0000, "\\SystemRoot\\System32\\Drivers\\NTFS.sys"),
+    (0xFFFFF8004C400000, 0x0016F000, "\\SystemRoot\\system32\\drivers\\ndis.sys"),
+    (0xFFFFF8004C600000, 0x00310000, "\\SystemRoot\\System32\\drivers\\tcpip.sys"),
+)
 
 ADVAPI32_EXPORTS = sorted({
     "AdjustTokenPrivileges", "CloseServiceHandle", "GetUserNameA", "GetUserNameW",
@@ -441,6 +459,7 @@ class _Sandbox:
         self.proc_params = 0x0000007F00009000
         self.env_block_addr = 0x0000007F0000B000
         self.heaps_array_addr = 0x0000007F0000E000
+        self.apiset_addr = 0x0000007F0000F000
         self.stack_base = 0x00100000
         self.stack_size = 0x00100000
         self.thread_stack_cursor = 0x00300000
@@ -453,15 +472,21 @@ class _Sandbox:
         self.return_sentinel = self.trap_base + self.trap_size - 0x10
         self.veh_return_sentinel = self.trap_base + self.trap_size - 0x20
         self.thread_return_sentinel = self.trap_base + self.trap_size - 0x30
+        self.enum_return_sentinel = self.trap_base + self.trap_size - 0x40
 
         self.trap_to_api = {}
+        self.all_exports_va = {}
         self.dll_modules = {}
         self.ldr_entries = []
         self.mem_regions = []
+        self.dynamic_allocs = []
+        self.dyn_exec_hits = []
+        self.on_dynamic_alloc = None
         self.guard_pages = {}
         self.section_handles = {}
         self.file_handles = {}
         self.reg_handles = {}
+        self.snap_handles = {}
         self.debug_handles = set()
         self.threads = {}
         self.next_handle = 0x100
@@ -477,6 +502,7 @@ class _Sandbox:
         self.veh_dispatches = 0
         self.pending_exception = None
         self.pending_thread_wait = None
+        self.pending_enum_windows = None
         self.anti_checks = []
         self.stopped = False
         self.ssn_to_name = {}
@@ -506,7 +532,7 @@ class _Sandbox:
         mu.mem_map(self.heap_base, 0x04000000, UC_PROT_ALL)
         self._track_region(self.heap_base, 0x04000000, self.heap_base, 0x04, 0x20000)
         mu.mem_map(self.trap_base, self.trap_size, UC_PROT_ALL)
-        mu.mem_write(self.trap_base + self.trap_size - 0x40, b"\x90" * 0x40)
+        mu.mem_write(self.trap_base + self.trap_size - 0x50, b"\x90" * 0x50)
 
         # Clean HEAP header at heap_base: Flags = HEAP_GROWABLE (0x2), ForceFlags = 0
         heap_hdr = bytearray(0x100)
@@ -514,6 +540,8 @@ class _Sandbox:
         struct.pack_into("<I", heap_hdr, 0x74, 0x00000000)
         mu.mem_write(self.heap_base, bytes(heap_hdr))
         mu.mem_write(self.heaps_array_addr, struct.pack("<Q", self.heap_base))
+        # Valid Windows 10 v6 API_SET_NAMESPACE header at PEB->ApiSetMap (+0x68)
+        mu.mem_write(self.apiset_addr, struct.pack("<IIIIIII", 6, 0x1C, 0, 0, 0x1C, 0x1C, 31))
 
         # Realistic KUSER_SHARED_DATA (Win10 22H2 19045, KdDebuggerEnabled=0, live TickCountQuad)
         kbuf = bytearray(0x400)
@@ -541,6 +569,7 @@ class _Sandbox:
         mu.mem_write(self.peb_addr + 0x18, struct.pack("<Q", self.ldr_addr))
         mu.mem_write(self.peb_addr + 0x20, struct.pack("<Q", self.proc_params))
         mu.mem_write(self.peb_addr + 0x30, struct.pack("<Q", self.heap_base))
+        mu.mem_write(self.peb_addr + 0x68, struct.pack("<Q", self.apiset_addr))
         mu.mem_write(self.peb_addr + 0xB8, struct.pack("<I", 8))
         mu.mem_write(self.peb_addr + 0xBC, struct.pack("<I", 0))
         mu.mem_write(self.peb_addr + 0xE8, struct.pack("<I", 1))
@@ -711,6 +740,7 @@ class _Sandbox:
                         continue
                     va = base + fr
                     exports_map[nm] = va
+                    self.all_exports_va[va] = (dll_name, nm)
                     if is_ntdll and (nm.startswith("Nt") or nm.startswith("Zw")):
                         prologue = bytes(self.mu.mem_read(va, 8))
                         if prologue[:4] == b"\x4c\x8b\xd1\xb8":
@@ -769,6 +799,7 @@ class _Sandbox:
             struct.pack_into("<I", edata, nm_table_off + idx * 4, name_rvas[idx])
             struct.pack_into("<H", edata, ord_table_off + idx * 2, idx)
             exports_map[nm] = stub_va
+            self.all_exports_va[stub_va] = (dll_name, nm)
             if is_ntdll and (nm.startswith("Nt") or nm.startswith("Zw")):
                 base_sys = nm[2:]
                 if base_sys in WIN10_19045_SSNS:
@@ -843,29 +874,32 @@ class _Sandbox:
         mod["next_dyn"] += 16
         mod["exports"][name] = va
         self.trap_to_api[va] = (mod["name"], name)
+        self.all_exports_va[va] = (mod["name"], name)
         return va
 
-    def vm_alloc(self, req_base, size, protect=0x40):
+    def vm_alloc(self, req_base, size, protect=0x40, track_dynamic=True):
         sz = _align_up(max(size, 0x1000))
         uc_prot = _win_prot_to_uc(protect)
+        chosen = None
         if req_base and (req_base & 0xFFF) == 0:
             try:
                 self.mu.mem_map(req_base, sz, uc_prot)
-                self._track_region(req_base, sz, req_base, protect, 0x20000)
-                if protect & 0x100:
-                    for pg in range(req_base, req_base + sz, 0x1000):
-                        self.guard_pages[pg] = protect & ~0x100
-                return req_base
+                chosen = req_base
             except Exception:
                 pass
-        base = self.vm_cursor
-        self.vm_cursor += _align_up(sz, 0x10000)
-        self.mu.mem_map(base, sz, uc_prot)
-        self._track_region(base, sz, base, protect, 0x20000)
+        if chosen is None:
+            chosen = self.vm_cursor
+            self.vm_cursor += _align_up(sz, 0x10000)
+            self.mu.mem_map(chosen, sz, uc_prot)
+        self._track_region(chosen, sz, chosen, protect, 0x20000)
         if protect & 0x100:
-            for pg in range(base, base + sz, 0x1000):
+            for pg in range(chosen, chosen + sz, 0x1000):
                 self.guard_pages[pg] = protect & ~0x100
-        return base
+        if track_dynamic:
+            self.dynamic_allocs.append((chosen, sz))
+            if self.on_dynamic_alloc is not None:
+                self.on_dynamic_alloc(chosen, sz)
+        return chosen
 
     def _note_check(self, label):
         if label not in self.anti_checks and len(self.anti_checks) < 64:
@@ -941,6 +975,7 @@ class _Sandbox:
                 self.debug_handles.discard(rcx)
                 self.file_handles.pop(rcx, None)
                 self.reg_handles.pop(rcx, None)
+                self.snap_handles.pop(rcx, None)
             elif fn == "RegCloseKey":
                 self.reg_handles.pop(rcx, None)
             rax = 0 if fn == "RegCloseKey" else 1
@@ -1118,9 +1153,81 @@ class _Sandbox:
         elif fn in ("FindWindowA", "FindWindowW", "FindWindowExA", "FindWindowExW"):
             self._note_check(fn)
             rax = 0
+        elif fn in ("GetClassNameA", "GetClassNameW", "GetWindowTextA", "GetWindowTextW"):
+            win = next((w for w in BENIGN_WINDOWS if w[0] == rcx), None)
+            if win and rdx >= 0x10000 and r8 > 0:
+                txt = win[1] if fn.startswith("GetClassName") else win[2]
+                enc = (txt[:max(0, r8 - 1)].encode("utf-16le") + b"\x00\x00") if fn.endswith("W") else (txt[:max(0, r8 - 1)].encode("ascii") + b"\x00")
+                mu.mem_write(rdx, enc)
+                rax = len(txt)
         elif fn == "EnumWindows":
             self._note_check("EnumWindows")
+            if rcx >= 0x10000:
+                self.pending_enum_windows = (rcx, rdx)
+                mu.reg_write(UC_X86_REG_RAX, 1)
+                mu.reg_write(UC_X86_REG_RSP, rsp + 8)
+                mu.reg_write(UC_X86_REG_RIP, ret_addr)
+                mu.emu_stop()
+                return
             rax = 1
+        elif fn == "CreateToolhelp32Snapshot":
+            self._note_check("CreateToolhelp32Snapshot")
+            h = self.next_handle
+            self.next_handle += 4
+            procs = [
+                (4, 0, "System"), (412, 4, "smss.exe"), (580, 412, "csrss.exe"),
+                (652, 580, "wininit.exe"), (748, 652, "services.exe"), (764, 652, "lsass.exe"),
+                (912, 748, "svchost.exe"), (2576, 2500, "explorer.exe"), (4660, 2576, self.filename),
+            ]
+            mods = [(self.image_base, self.image_size, self.filename, f"C:\\Users\\Alex\\Desktop\\{self.filename}")] + [
+                (m["base"], m["size"], m["name"], f"C:\\Windows\\System32\\{m['name']}") for m in self.dll_modules.values()
+            ]
+            self.snap_handles[h] = {"procs": procs, "pidx": 0, "mods": mods, "midx": 0}
+            rax = h
+        elif fn in ("Process32FirstW", "Process32NextW"):
+            snap = self.snap_handles.get(rcx)
+            if snap and rdx >= 0x10000:
+                if fn == "Process32FirstW":
+                    snap["pidx"] = 0
+                if snap["pidx"] < len(snap["procs"]):
+                    pid, ppid, pname = snap["procs"][snap["pidx"]]
+                    snap["pidx"] += 1
+                    ent = bytearray(568)
+                    struct.pack_into("<IIIIIIII", ent, 0, 568, 0, pid, 0, 0, 0, 4, ppid)
+                    nb = pname.encode("utf-16le") + b"\x00\x00"
+                    ent[44:44 + len(nb)] = nb
+                    mu.mem_write(rdx, bytes(ent))
+                    rax = 1
+        elif fn in ("Module32FirstW", "Module32NextW"):
+            snap = self.snap_handles.get(rcx)
+            if snap and rdx >= 0x10000:
+                if fn == "Module32FirstW":
+                    snap["midx"] = 0
+                if snap["midx"] < len(snap["mods"]):
+                    mbase, msz, mname, mpath = snap["mods"][snap["midx"]]
+                    snap["midx"] += 1
+                    ent = bytearray(1080)
+                    struct.pack_into("<IIIIQQIQ", ent, 0, 1080, 1, 4660, 0xFFFF, 0xFFFF, mbase, msz, mbase)
+                    nb = mname.encode("utf-16le") + b"\x00\x00"
+                    pb = mpath.encode("utf-16le") + b"\x00\x00"
+                    ent[48:48 + len(nb)] = nb
+                    ent[560:560 + len(pb)] = pb
+                    mu.mem_write(rdx, bytes(ent))
+                    rax = 1
+        elif fn == "RtlLookupFunctionEntry":
+            if self.image_base <= rcx < self.image_base + self.image_size:
+                if rdx >= 0x10000:
+                    mu.mem_write(rdx, struct.pack("<Q", self.image_base))
+                nt_off = struct.unpack("<I", bytes(mu.mem_read(self.image_base + 0x3C, 4)))[0]
+                exc_rva, exc_sz = struct.unpack("<II", bytes(mu.mem_read(self.image_base + nt_off + 24 + 112 + 24, 8)))
+                if exc_rva and exc_sz >= 12:
+                    pc_rva = rcx - self.image_base
+                    for idx in range(min(exc_sz // 12, 4096)):
+                        rf_va = self.image_base + exc_rva + idx * 12
+                        b_rva, e_rva, _ = struct.unpack("<III", bytes(mu.mem_read(rf_va, 12)))
+                        if b_rva <= pc_rva < e_rva:
+                            rax = rf_va
+                            break
         elif fn in ("Sleep", "SleepEx"):
             self.tick_ms += min(rcx & 0xFFFFFFFF, 60000)
             self._sync_kuser_time()
@@ -1453,6 +1560,24 @@ class _Sandbox:
                     ret = 0xC0000004
                 elif a2 >= 0x10000:
                     mu.mem_write(a2, blob)
+            elif cls == 0x0B:  # SystemModuleInformation (clean bare-metal Windows kernel modules)
+                self._note_check("Syscall:SystemModuleInfo")
+                need = 8 + len(BENIGN_KERNEL_MODULES) * 296
+                if a4 >= 0x10000:
+                    mu.mem_write(a4, struct.pack("<I", need))
+                if a3 < need:
+                    ret = 0xC0000004
+                elif a2 >= 0x10000:
+                    out = bytearray(need)
+                    struct.pack_into("<I", out, 0, len(BENIGN_KERNEL_MODULES))
+                    for idx, (mbase, msz, mpath) in enumerate(BENIGN_KERNEL_MODULES):
+                        off = 8 + idx * 296
+                        name_off = mpath.rfind("\\") + 1
+                        struct.pack_into("<QQQIIHHH", out, off, 0, 0, mbase, msz, 0, idx, idx, 1)
+                        struct.pack_into("<H", out, off + 38, name_off)
+                        pb = mpath.encode("ascii")[:255] + b"\x00"
+                        out[off + 40:off + 40 + len(pb)] = pb
+                    mu.mem_write(a2, bytes(out))
         elif name == "NtOpenKey":
             path = ""
             if a3 >= 0x10000:
@@ -1642,12 +1767,14 @@ def _apply_x64_context(mu, ctx_bytes):
 
 
 def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=None):
-    """Run bounded x86-64 offline emulation to recover missing sections and OEP."""
+    """Run bounded x86-64 or x86 offline emulation to recover missing sections, IAT, OEP, and stage-2 payloads."""
     prob = unicorn_problem()
     if prob:
         raise FormatError(prob)
+    if pe.machine == 0x14C:
+        return unpack_unicorn_ext.run_unicorn_x86(data, pe, filename, destination, timeout=timeout)
     if pe.machine != 0x8664:
-        raise FormatError("Unicorn backend expects an x64 PE")
+        raise FormatError("Unicorn backend expects an x86 or x64 PE")
 
     from unicorn import (
         Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE, UC_HOOK_INSN,
@@ -1671,11 +1798,18 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
     in_veh = [False]
 
     def hook_api(uc, addr, sz, ud):
-        if addr in (env.return_sentinel, env.veh_return_sentinel, env.thread_return_sentinel):
+        if addr in (env.return_sentinel, env.veh_return_sentinel, env.thread_return_sentinel, env.enum_return_sentinel):
             uc.emu_stop()
             return
         if addr in env.trap_to_api:
             env.handle_api(*env.trap_to_api[addr])
+
+    def hook_dyn_exec(uc, addr, sz, ud):
+        if addr not in env.dyn_exec_hits and len(env.dyn_exec_hits) < 16:
+            env.dyn_exec_hits.append(addr)
+            env.log.append(f"Dynamic exec @ {addr:#x}")
+
+    env.on_dynamic_alloc = lambda base, size: mu.hook_add(UC_HOOK_CODE, hook_dyn_exec, begin=base, end=base + size - 1)
 
     def hook_oep(uc, addr, sz, ud):
         if not watch_oep[0] or in_veh[0]:
@@ -1875,6 +2009,35 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
             watch_oep[0] = saved_watch
             _restore_gp_state(mu, saved)
 
+    def run_enum_windows_callbacks(cb_va, lparam):
+        saved = _save_gp_state(mu)
+        saved_stop = env.stopped
+        saved_watch = watch_oep[0]
+        watch_oep[0] = False
+        env.stopped = False
+        try:
+            for hwnd, _, _ in BENIGN_WINDOWS:
+                cb_sp = (saved[UC_X86_REG_RSP] - 0x80) & ~0xF
+                mu.mem_write(cb_sp, struct.pack("<Q", env.enum_return_sentinel))
+                mu.reg_write(UC_X86_REG_RSP, cb_sp)
+                mu.reg_write(UC_X86_REG_RCX, hwnd)
+                mu.reg_write(UC_X86_REG_RDX, lparam)
+                cur = cb_va
+                while time.monotonic() < deadline and not env.stopped:
+                    try:
+                        mu.emu_start(cur, 0, timeout=2_000_000)
+                    except Exception:
+                        break
+                    cur = mu.reg_read(UC_X86_REG_RIP)
+                    if cur == env.enum_return_sentinel:
+                        break
+                if (mu.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF) == 0:
+                    break
+        finally:
+            env.stopped = saved_stop
+            watch_oep[0] = saved_watch
+            _restore_gp_state(mu, saved)
+
     def run_from(start_va, rcx=0, rdx=0, r8=0, catch_oep=False):
         watch_oep[0] = catch_oep
         env.stopped = False
@@ -1890,6 +2053,7 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
         while time.monotonic() < deadline and not env.stopped:
             env.pending_exception = None
             env.pending_thread_wait = None
+            env.pending_enum_windows = None
             rem_us = max(250_000, int((deadline - time.monotonic()) * 1_000_000))
             try:
                 mu.emu_start(cur, 0, timeout=min(rem_us, 15_000_000))
@@ -1904,6 +2068,13 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
                     else:
                         env.log.append(f"Emulation exception at {mu.reg_read(UC_X86_REG_RIP):#x}: {exc}")
                         break
+
+            if env.pending_enum_windows is not None:
+                cb_va, lparam = env.pending_enum_windows
+                env.pending_enum_windows = None
+                run_enum_windows_callbacks(cb_va, lparam)
+                cur = mu.reg_read(UC_X86_REG_RIP)
+                continue
 
             if env.pending_thread_wait is not None:
                 th = env.pending_thread_wait
@@ -1948,19 +2119,24 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
     )
 
     destination.mkdir(parents=True, exist_ok=True)
+    dumped = unpack_unicorn_ext.carve_dynamic_payloads(mu, env.dynamic_allocs, env.dyn_exec_hits, destination)
     veh_vas = [va for _, va in env.veh_handlers]
     if veh_vas:
         env.log.append("VEH handlers registered: " + ", ".join(hex(h) for h in veh_vas))
     if env.anti_checks:
         env.log.append("Anti-env checks satisfied: " + ", ".join(env.anti_checks))
+    if dumped:
+        env.log.append(f"Carved {len(dumped)} dynamic stage-2 payload(s)")
     (destination / "backend.log").write_bytes(("\n".join(env.log) + "\n").encode("utf-8"))
 
-    if not recovered_any and oep_va[0] is None:
-        raise FormatError("Unicorn emulation did not unpack missing sections or reach OEP within the budget")
+    if not recovered_any and oep_va[0] is None and not dumped:
+        raise FormatError("Unicorn emulation did not unpack missing sections, reach OEP, or dump stage-2 payloads")
 
     oep_rva = (oep_va[0] - pe.image_base) if oep_va[0] is not None else pe.entry_rva
     rebuilt = rebuild_pe_image(mapped, pe, oep_rva=oep_rva)
+    rebuilt, iat_info = unpack_unicorn_ext.reconstruct_iat_pe(rebuilt, env.all_exports_va, is_64=True)
     meta = (
+        f"arch=x64\n"
         f"base={pe.image_base:#x}\n"
         f"size_of_image={env.image_size:#x}\n"
         f"entry_rva={pe.entry_rva:#x}\n"
@@ -1968,6 +2144,8 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
         f"elapsed_sec={time.monotonic() - t0:.2f}\n"
         f"api_calls={env.api_calls}\n"
         f"veh_dispatches={env.veh_dispatches}\n"
+        f"rebuilt_iat_entries={iat_info['entries']}\n"
+        f"dumped_payloads={len(dumped)}\n"
         f"veh_handlers={','.join(hex(h) for h in veh_vas)}\n"
         f"anti_checks={','.join(env.anti_checks)}\n"
     ).encode("ascii")
@@ -1978,9 +2156,13 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
         artifacts.append({"name": name, "size": len(blob), "sha256": sha256(blob).hexdigest()})
 
     extra = {
+        "arch": "x64",
         "veh_handlers": veh_vas,
         "veh_dispatches": env.veh_dispatches,
         "anti_checks": env.anti_checks,
         "threads_executed": sum(1 for t in env.threads.values() if t["done"]),
+        "rebuilt_iat_entries": iat_info["entries"],
+        "rebuilt_iat_dlls": iat_info["dlls"],
+        "dumped_payloads": dumped,
     }
     return mapped, rebuilt, oep_rva, artifacts, extra

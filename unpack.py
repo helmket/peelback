@@ -505,7 +505,7 @@ def automatic_mergen(pe, allow_lift, packed_entry=False):
     return {"status": "pending", "reason": "File-backed native x64 entry point"}
 
 
-def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
+def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_depth=0):
     original = PE.parse(data)
     digest = sha256(data).hexdigest()
     warnings = []
@@ -537,6 +537,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     )
     automatic = not opts.backend and not opts.no_backends
     auto_native = automatic and original.machine == 0x8664 and not original.cli_rva
+    auto_x86 = automatic and original.machine == 0x14C and not original.cli_rva
     report["backend_mode"] = "auto" if automatic else "off" if opts.no_backends else "manual"
 
     backend_order = sorted(opts.backend, key=lambda name: (0 if name == "vmpunpack" else 1 if name == "unicorn" else 2))
@@ -563,8 +564,8 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
             vmp_record["status"] = "completed"
     vmp_recovered = lifted_image is not None
 
-    # Automatic offline Unicorn x64 section-recovery fallback for packed native PEs
-    if (auto_native and not nested and opts.dump is None and not vmp_recovered and
+    # Automatic offline Unicorn x64/x86 section-recovery fallback for packed native PEs
+    if ((auto_native or auto_x86) and not nested and opts.dump is None and not vmp_recovered and
             has_zero_raw_exec and protected_entry and "unicorn" not in backend_records):
         u_prob = unpack_unicorn.unicorn_problem()
         if u_prob:
@@ -572,10 +573,12 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
         else:
             backend_records["unicorn"] = {
                 "backend": "unicorn", "status": "pending",
-                "reason": "Packed x64 PE with missing executable section data",
+                "reason": "Packed native PE with missing executable section data",
             }
 
     unicorn_recovered = False
+    u_rebuilt = None
+    uni_dumped_payloads = []
     uni_record = backend_records.get("unicorn")
     if uni_record is not None and uni_record["status"] == "pending":
         uni_record["input_sha256"] = digest
@@ -592,9 +595,11 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
                 uni_record.update(status="failed", error=str(exc))
         else:
             uni_record.update(status="completed", oep_rva=u_oep, artifacts=u_artifacts)
-            for k in ("veh_handlers", "veh_dispatches", "anti_checks", "threads_executed"):
+            for k in ("arch", "veh_handlers", "veh_dispatches", "anti_checks", "threads_executed",
+                      "rebuilt_iat_entries", "rebuilt_iat_dlls", "dumped_payloads"):
                 if u_extra.get(k):
                     uni_record[k] = u_extra[k]
+            uni_dumped_payloads = u_extra.get("dumped_payloads") or []
             dump = uni_dir / "rebuilt.exe"
             dump_data = u_mapped
             lifted_image = u_rebuilt
@@ -626,7 +631,8 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
         }
         if mapped:
             try:
-                rebuilt_bytes = unpack_triage.rebuild_pe_image(dump_data, pe, oep_rva=entry_val)
+                rebuilt_bytes = (u_rebuilt if unicorn_recovered and u_rebuilt is not None
+                                 else unpack_triage.rebuild_pe_image(dump_data, pe, oep_rva=entry_val))
                 report["rebuilt_pe"] = write_artifact(stage, "images/rebuilt.exe", rebuilt_bytes)
             except (FormatError, ValueError) as exc:
                 warnings.append(f"Could not write rebuilt PE: {exc}")
@@ -697,7 +703,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
             "source_offset": region.offset, **write_artifact(stage, filename, blob),
         })
 
-    # Triage: section entropies, fingerprints, imports/capabilities, .rsrc, Authenticode, wrappers, .NET
+    # Triage: section entropies, fingerprints, imports/exports/imphash/Rich/TLS, .rsrc, Authenticode, wrappers, .NET
     sec_stats = unpack_triage.section_entropies(data, original)
     report["section_entropies"] = sec_stats
     report["fingerprints"] = unpack_triage.fingerprint_pe(data, original, regions, sec_stats)
@@ -707,11 +713,33 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     except FormatError:
         imp_pe, imp_blob = original, data
     imports = unpack_triage.parse_pe_imports(imp_blob, imp_pe)
+    delay_imports = unpack_triage.parse_delay_imports(imp_blob, imp_pe)
+    merged_imports = {k: list(v) for k, v in imports.items()}
+    for dll, fns in delay_imports.items():
+        merged_imports.setdefault(dll, [])
+        for fn in fns:
+            if fn not in merged_imports[dll]:
+                merged_imports[dll].append(fn)
     if imports:
         report["imports"] = imports
-        caps = unpack_triage.tag_capabilities(imports)
+        imphash = unpack_triage.compute_imphash(imports)
+        if imphash:
+            report["imphash"] = imphash
+    if delay_imports:
+        report["delay_imports"] = delay_imports
+    if merged_imports:
+        caps = unpack_triage.tag_capabilities(merged_imports)
         if caps:
             report["capabilities"] = caps
+    exports = unpack_triage.parse_pe_exports(imp_blob, imp_pe)
+    if exports:
+        report["exports"] = exports
+    tls_cbs = unpack_triage.parse_tls_callbacks(data, original)
+    if tls_cbs:
+        report["tls_callbacks"] = tls_cbs
+    rich_hdr = unpack_triage.parse_rich_header(data)
+    if rich_hdr:
+        report["rich_header"] = rich_hdr
     pe_res = unpack_triage.parse_pe_resources(data, original, stage=stage, warnings=warnings)
     if pe_res:
         report["resources"] = pe_res
@@ -730,6 +758,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     keys = dict.fromkeys([0, 0xA7] + opts.xor_key)
     managed_images = [(original, data, None)]
     drivers = []
+    recursive_candidates = []
     yara_targets = [(path.name, data)] + [(f"section:{r.section}", blob) for r, _, blob in recovered]
     if original.subsystem == 1:
         drivers.append({"origin": "input", **unpack_triage.inspect_driver_pe(data, original, digest)})
@@ -746,6 +775,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
                 "origin": "embedded", "rva": item["rva"], "xor_key": item["xor_key"],
                 "path": art["path"], **unpack_triage.inspect_driver_pe(blob, embedded, item["sha256"]),
             })
+        recursive_candidates.append((f"embedded-{item['rva']:08x}.bin", "embedded-pe", bytes(blob), item["sha256"]))
         report["embedded_pe"].append(item)
         if embedded.cli_rva:
             managed_images.append((embedded, blob, item))
@@ -796,6 +826,9 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     rec_strings = unpack_triage.recover_stack_and_xorstr_strings(regions)
     if rec_strings:
         report["recovered_strings"] = rec_strings
+    crypto_hits = unpack_triage.scan_crypto_constants(regions)
+    if crypto_hits:
+        report["crypto_constants"] = crypto_hits
     yara_res = unpack_yara.scan_targets(yara_targets, explicit_path=opts.yara)
     if yara_res is not None:
         report["yara"] = yara_res
@@ -803,6 +836,43 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
             report["yara_matches"] = yara_res["matches"]
         if yara_res.get("status") == "skipped" and opts.yara:
             warnings.append(yara_res["reason"])
+
+    if getattr(opts, "recursive", False) and rec_depth < 2:
+        for rc in (pe_res.get("rcdata") or ()):
+            if rc.get("format") == "pe" and rc.get("path"):
+                rb = (stage / rc["path"]).read_bytes()
+                recursive_candidates.append((Path(rc["path"]).name, "rcdata-pe", rb, rc["sha256"]))
+        for dp in uni_dumped_payloads:
+            if dp.get("kind") == "pe" and dp.get("path"):
+                dp_file = stage / "backends" / "unicorn" / dp["path"]
+                if dp_file.is_file():
+                    db = dp_file.read_bytes()
+                    recursive_candidates.append((dp_file.name, "unicorn-dumped", db, dp["sha256"]))
+        seen_child = {digest}
+        child_reports = []
+        for c_name, c_origin, c_blob, c_sha in recursive_candidates:
+            if len(child_reports) >= 16 or c_sha in seen_child:
+                continue
+            seen_child.add(c_sha)
+            c_rel = f"children/{len(child_reports):02d}-{re.sub(r'[^A-Za-z0-9._-]', '_', c_name)[:48]}"
+            c_dir = stage / c_rel
+            c_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                c_rep = recover_pe(c_blob, Path(c_name), opts, c_dir, nested=True, allow_lift=False, rec_depth=rec_depth + 1)
+            except FormatError:
+                continue
+            (c_dir / "report.json").write_text(json.dumps(c_rep, indent=2) + "\n", encoding="utf-8")
+            (c_dir / "summary.md").write_text(unpack_triage.render_summary_markdown(c_rep), encoding="utf-8")
+            child_reports.append({
+                "name": c_name, "origin": c_origin, "sha256": c_sha, "size": len(c_blob),
+                "status": c_rep.get("status", "?"),
+                "capabilities": [c["tag"] for c in c_rep.get("capabilities") or ()],
+                "exports_count": len(((c_rep.get("exports") or {}).get("exports")) or ()),
+                "report": f"{c_rel}/report.json",
+            })
+        if child_reports:
+            report["child_reports"] = child_reports
+
     report["annotations"] = unpack_triage.export_re_scripts(stage, report)
     unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None
     report["status"] = ("partial" if report["sections_without_file_data"] or unrecovered else
@@ -957,6 +1027,8 @@ def main():
     parser.add_argument("--diff", nargs=2, type=Path, metavar=("OLD", "NEW"),
                         help="compare two existing report.json files or unpacker output directories")
     parser.add_argument("--yara", type=Path, help="YARA rule file or directory of .yar/.yara rules")
+    parser.add_argument("--recursive", action="store_true",
+                        help="recursively triage carved embedded PEs, RT_RCDATA PEs, and Unicorn-dumped stage-2 payloads")
     parser.add_argument("--dump", type=Path, help="existing analysis image for this PE")
     parser.add_argument("--dump-layout", choices=("file", "mapped"), default="file",
                         help="section data indexed by file offsets or RVAs")
