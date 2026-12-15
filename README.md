@@ -18,11 +18,16 @@ python3 unpack.py sample.zip -o recovery/archive
 python3 unpack.py sample.exe -o recovery/pe
 ```
 
-Each run writes to a new output directory. `report.json` records detected formats, source SHA-256 digests, artifacts, and incomplete stages. The core automatically detects and unpacks ZIP, TAR, GZip, bzip2, XZ, zlib, LZMA, Base64, hex, UPX (when `upx` is on `PATH`), and PE structures. Zstandard requires Python 3.14 or newer. Use `--upx` to specify a UPX executable explicitly and `--libarchive` for a local libarchive DLL or dylib when decoding RAR and 7z (standard system and Homebrew libarchive paths are checked automatically). The library must match Python's process architecture. [UPX](https://upx.github.io/), [libarchive](https://libarchive.org/)
+Each run writes to a new output directory with both `report.json` and a human-readable `summary.md`. Pass a directory instead of a file to run batch mode across all files inside it.
+
+The core automatically detects and unpacks:
+- **Archives & bundlers:** ZIP, TAR, GZip, bzip2, XZ, zlib, LZMA, Electron `.asar` (standalone or PE overlay), PyInstaller `MEI` overlays, RAR, and 7z (`libarchive` checked automatically on system and Homebrew paths, or pass `--libarchive`).
+- **Encodings & packers:** Base64, hex, UPX (auto-detected via `PATH` or `--upx`), PE overlays, and single-byte XOR (`--decode-xor` / `--xor-key`).
+- **PE triage & .NET:** Section entropies, compiler/packer fingerprints, IOCs (URLs, IPv4s, Windows devices/pipes, registry keys, PDBs), embedded kernel driver (`.sys`) carving with BYOVD/LOLDrivers flagging, ECMA-335 `.NET` metadata & `Costura.Fody` compressed assembly extraction, IDA/Ghidra annotation scripts (`annotations/apply_ida.py`, `annotations/apply_ghidra.py`), and aligned `images/rebuilt.exe` exports from mapped dumps.
 
 ## Optional PE backends
 
-The default run detects the format and selects compatible analysis automatically. For an x64 PE with a file-backed native entry point, it tries Mergen when installed. It imports matching vmpunpack output from a sibling `<input-stem>_unpacked` directory when present. On Windows it can also use a configured vmpunpack engine when VMProtect section names, SDK markers, or a zero-raw-size executable section layout suggest the file is still packed. The report records the evidence behind each selection and explains skipped backends. These checks are heuristic and can still miss custom packers that obscure both section names and layout.
+The default run detects the format and selects compatible analysis automatically. For an x64 PE with a file-backed native entry point, it tries Mergen when installed. It imports matching vmpunpack output from a sibling `<input-stem>_unpacked` directory when present. On Windows it can also use a configured vmpunpack engine when VMProtect section names, SDK markers, or a zero-raw-size executable section layout suggest the file is still packed. On both macOS and Windows, when a packed native x64 PE has missing executable section data and `unicorn` is installed (`pip install unicorn`), the built-in offline Unicorn backend runs automatically to recover missing sections, catch OEP, and rebuild an IDA/Ghidra-loadable PE. For non-packed `.NET` assemblies, `ilspycmd` is used automatically when present on `PATH` (or via `--ilspy`). The report records the evidence behind each selection and explains skipped backends.
 
 NoVmp evaluates VM-handler code in its own process. When automatic analysis finds VMProtect indicators, it reports NoVmp as an option for an unpacked image. Request a NoVmp run with `--backend novmp`. Use `--backend` to override automatic selection and `--no-backends` to skip optional PE tools. You can pass an existing analysis image with `--dump` and use `--dump-layout mapped` for an RVA-indexed dump.
 
@@ -31,6 +36,8 @@ NoVmp evaluates VM-handler code in its own process. When automatic analysis find
 | [Mergen](https://github.com/NaC-L/Mergen) | `tools/mergen/lifter.exe` | `tools/mergen/lifter` | LLVM IR for a native function. Use `--lift-va` for an absolute address. |
 | [NoVmp](https://github.com/can1357/NoVmp#usage) | `tools/novmp/NoVmp.exe` | `tools/novmp/NoVmp` | VTIL for supported VMProtect x64 3.0–3.5 routines in an unpacked image. Use `--novmp-rva` to select a VM entry. |
 | [vmpunpack](https://github.com/milk-analyzer/vmpunpack) | Native engine after setup | Import Windows output | Rebuilt PE and memory dump at the original entry point. |
+| Unicorn (`--backend unicorn`) | `pip install unicorn` | `pip install unicorn` | Cross-platform offline x64 section recovery, OEP detection, and `images/rebuilt.exe`. |
+| ILSpy (`--backend ilspy`) | `ilspycmd` on `PATH` / `--ilspy` | `ilspycmd` on `PATH` / `--ilspy` | Decompiled C# project under `backends/ilspy/project/`. |
 
 Set `--mergen` or `--novmp` to select an executable explicitly. The CLI then checks the local tool paths in the table, followed by `PATH`. Mergen and NoVmp expect x64 PE inputs, even when the analysis host uses Apple Silicon.
 

@@ -14,14 +14,19 @@ import tempfile
 import zlib
 
 import unpack_backends
+import unpack_dotnet
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
     FormatError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
     detect_format, upx_decode,
 )
+import unpack_triage
+import unpack_unicorn
+import unpack_wrappers
 
 
 MAX_INPUT = 512 * 1024 * 1024
+MAX_BATCH_FILES = 128
 MAX_LAYER_FILES = 256
 MAX_NESTED_LIFTS = 4
 MAX_REGION = 128 * 1024 * 1024
@@ -532,7 +537,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     auto_native = automatic and original.machine == 0x8664 and not original.cli_rva
     report["backend_mode"] = "auto" if automatic else "off" if opts.no_backends else "manual"
 
-    backend_order = sorted(opts.backend, key=lambda name: name != "vmpunpack")
+    backend_order = sorted(opts.backend, key=lambda name: (0 if name == "vmpunpack" else 1 if name == "unicorn" else 2))
     backend_records = {name: {"backend": name, "status": "pending"} for name in backend_order}
     import_dir = opts.vmpunpack_output
     if auto_native:
@@ -555,32 +560,86 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
         else:
             vmp_record["status"] = "completed"
     vmp_recovered = lifted_image is not None
+
+    # Automatic offline Unicorn x64 section-recovery fallback for packed native PEs
+    if (auto_native and not nested and opts.dump is None and not vmp_recovered and
+            has_zero_raw_exec and protected_entry and "unicorn" not in backend_records):
+        u_prob = unpack_unicorn.unicorn_problem()
+        if u_prob:
+            backend_records["unicorn"] = {"backend": "unicorn", "status": "skipped", "reason": u_prob}
+        else:
+            backend_records["unicorn"] = {
+                "backend": "unicorn", "status": "pending",
+                "reason": "Packed x64 PE with missing executable section data",
+            }
+
+    unicorn_recovered = False
+    uni_record = backend_records.get("unicorn")
+    if uni_record is not None and uni_record["status"] == "pending":
+        uni_record["input_sha256"] = digest
+        try:
+            uni_timeout = min(opts.backend_timeout, 45) if automatic else opts.backend_timeout
+            uni_dir = stage / "backends" / "unicorn"
+            u_mapped, u_rebuilt, u_oep, u_artifacts = unpack_unicorn.run_unicorn_unpack(
+                data, original, path.name, uni_dir, timeout=uni_timeout
+            )
+        except (FormatError, OSError) as exc:
+            if automatic:
+                uni_record.update(status="no-results", reason=str(exc))
+            else:
+                uni_record.update(status="failed", error=str(exc))
+        else:
+            uni_record.update(status="completed", oep_rva=u_oep, artifacts=u_artifacts)
+            dump = uni_dir / "rebuilt.exe"
+            dump_data = u_mapped
+            lifted_image = u_rebuilt
+            unicorn_recovered = True
+
     if opts.dump:
         dump, dump_data = opts.dump, read_input(opts.dump)
     if dump_data is not None:
-        mapped = vmp_recovered or opts.dump_layout == "mapped"
-        pe = original if vmp_recovered else PE.parse(dump_data, mapped=mapped)
+        emu_recovered = vmp_recovered or unicorn_recovered
+        emu_origin = "vmpunpack" if vmp_recovered else "unicorn" if unicorn_recovered else "supplied"
+        mapped = emu_recovered or opts.dump_layout == "mapped"
+        pe = original if emu_recovered else PE.parse(dump_data, mapped=mapped)
         if pe.layout() != original.layout():
             raise FormatError("Analysis image does not match the source PE's section layout")
         regions, recovered = dump_regions(dump_data, pe, original, data, mapped)
-        if vmp_recovered:
-            recovered = [(region, "vmpunpack", blob) for region, _, blob in recovered]
-            image_record = {"sha256": sha256(dump_data).hexdigest(), "path": "backends/vmpunpack/unpacked.bin"}
+        if emu_recovered:
+            recovered = [(region, emu_origin, blob) for region, _, blob in recovered]
+            image_record = {"sha256": sha256(dump_data).hexdigest(), "path": f"backends/{emu_origin}/unpacked.bin"}
         else:
             image_record = {"sha256": sha256(dump_data).hexdigest()}
+        entry_val = (vmp_record["oep_rva"] if vmp_recovered else
+                     uni_record["oep_rva"] if unicorn_recovered else pe.entry_rva)
         report["analysis_image"] = {
-            "name": "unpacked.bin" if vmp_recovered else dump.name,
+            "name": "unpacked.bin" if emu_recovered else dump.name,
             "layout": "mapped" if mapped else "file",
-            "origin": "vmpunpack" if vmp_recovered else "supplied",
-            "entry_rva": vmp_record["oep_rva"] if vmp_recovered else pe.entry_rva,
+            "origin": emu_origin,
+            "entry_rva": entry_val,
             **image_record,
         }
+        if mapped:
+            try:
+                rebuilt_bytes = unpack_triage.rebuild_pe_image(dump_data, pe, oep_rva=entry_val)
+                report["rebuilt_pe"] = write_artifact(stage, "images/rebuilt.exe", rebuilt_bytes)
+            except (FormatError, ValueError) as exc:
+                warnings.append(f"Could not write rebuilt PE: {exc}")
         if lifted_image is None and (auto_native or any(name in backend_records for name in ("mergen", "novmp"))):
             lifted_image = mapped_file_view(dump_data, pe) if mapped else dump_data
     else:
         decoded = lzma_descriptor_recovery(data, original)
         regions = file_regions(data, original) + decoded
         recovered = [(r, "raw-lzma1", r.data) for r in decoded]
+
+    # Automatic .NET ilspycmd decompilation if available on PATH and assembly is not missing code sections
+    if automatic and original.cli_rva and not has_zero_raw_exec and "ilspy" not in backend_records:
+        ilspy_bin = unpack_dotnet.find_ilspy(None)
+        if ilspy_bin:
+            backend_records["ilspy"] = {
+                "backend": "ilspy", "status": "pending",
+                "reason": "Managed .NET assembly with ilspycmd installed",
+            }
 
     if auto_native:
         if lifted_image is not None or not needs_vmp_recovery:
@@ -602,9 +661,24 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
         report["backends"] = list(backend_records.values())
 
     for name, record in backend_records.items():
-        if name == "vmpunpack" or record["status"] != "pending":
+        if name in ("vmpunpack", "unicorn") or record["status"] != "pending":
             continue
         try:
+            if name == "ilspy":
+                if not original.cli_rva:
+                    raise FormatError("ilspy expects a managed .NET PE")
+                ilspy_bin = unpack_dotnet.find_ilspy(opts.ilspy)
+                if not ilspy_bin:
+                    raise FormatError("ilspycmd not found on PATH; pass --ilspy to set its path")
+                out_dir = stage / "backends" / "ilspy"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix="unpack-ilspy-") as tmp_dir:
+                    src_pe = Path(tmp_dir) / path.name
+                    src_pe.write_bytes(lifted_image if lifted_image is not None else data)
+                    record["input_sha256"] = sha256(src_pe.read_bytes()).hexdigest()
+                    record["artifacts"] = unpack_dotnet.run_ilspy(ilspy_bin, src_pe, out_dir, opts.backend_timeout)
+                record["status"] = "completed" if record["artifacts"] else "no-results"
+                continue
             if original.machine != 0x8664:
                 raise FormatError(f"{name} expects a native x64 PE")
             lift_backend(name, opts, lifted_image if lifted_image is not None else data, stage, record)
@@ -618,15 +692,40 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
             "source_offset": region.offset, **write_artifact(stage, filename, blob),
         })
 
+    # Triage: section entropies, runtime/packer fingerprints, overlay/PyInstaller/ASAR wrappers, .NET metadata
+    sec_stats = unpack_triage.section_entropies(data, original)
+    report["section_entropies"] = sec_stats
+    report["fingerprints"] = unpack_triage.fingerprint_pe(data, original, regions, sec_stats)
+    wrappers = unpack_wrappers.inspect_pe_overlay(data, original, stage, warnings)
+    if wrappers:
+        report["wrappers"] = wrappers
+    if original.cli_rva:
+        dn_info = unpack_dotnet.inspect_dotnet(data, original, stage=stage, warnings=warnings)
+        if dn_info:
+            report["dotnet"] = dn_info
+
     keys = dict.fromkeys([0, 0xA7] + opts.xor_key)
     managed_images = [(original, data, None)]
+    drivers = []
+    if original.subsystem == 1:
+        drivers.append({"origin": "input", **unpack_triage.inspect_driver_pe(data, original, digest)})
     for embedded, blob, item in pe_candidates(regions, keys):
         if len(report["embedded_pe"]) >= MAX_CANDIDATES:
             warnings.append("Embedded PE candidate limit reached")
             break
+        if embedded.subsystem == 1:
+            drv_path = f"drivers/rva-{item['rva']:08x}.sys"
+            art = write_artifact(stage, drv_path, blob)
+            item["extracted_path"] = art["path"]
+            drivers.append({
+                "origin": "embedded", "rva": item["rva"], "xor_key": item["xor_key"],
+                "path": art["path"], **unpack_triage.inspect_driver_pe(blob, embedded, item["sha256"]),
+            })
         report["embedded_pe"].append(item)
         if embedded.cli_rva:
             managed_images.append((embedded, blob, item))
+    if drivers:
+        report["drivers"] = drivers
 
     resource_bytes = 0
     resource_limit = False
@@ -668,6 +767,8 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
         for s in original.sections if s.missing_file_data and s.rva not in restored
     ]
     report["packer_section_indicators"] = indicators
+    report["iocs"] = unpack_triage.extract_iocs(regions, xor_keys=tuple(k for k in keys if k))
+    report["annotations"] = unpack_triage.export_re_scripts(stage, report)
     unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None
     report["status"] = ("partial" if report["sections_without_file_data"] or unrecovered else
                         "sections-recovered" if restored else "inspected")
@@ -843,6 +944,7 @@ def main():
     parser.add_argument("--vmpunpack", type=Path, help="configured vmpunpack checkout or Python entry point")
     parser.add_argument("--vmpunpack-oep", type=address, help="vmpunpack original entry point RVA override")
     parser.add_argument("--vmpunpack-output", type=Path, help="import vmpunpack's output from Windows")
+    parser.add_argument("--ilspy", type=Path, help="path to the ilspycmd executable for .NET decompilation")
     opts = parser.parse_args()
     if opts.dump_layout == "mapped" and not opts.dump:
         parser.error("--dump-layout mapped requires --dump")
@@ -856,6 +958,7 @@ def main():
         "mergen": (opts.mergen, opts.lift_va),
         "novmp": (opts.novmp, opts.novmp_rva, opts.novmp_section, opts.novmp_base),
         "vmpunpack": (opts.vmpunpack, opts.vmpunpack_oep, opts.vmpunpack_output),
+        "ilspy": (opts.ilspy,),
     }
     configured = [name for name, values in backend_options.items() if any(value is not None for value in values)]
     if opts.no_backends and (opts.backend or configured):
@@ -870,8 +973,8 @@ def main():
         parser.error("--backend-timeout must be between 1 and 1800 seconds")
     if opts.vmpunpack_output and (opts.vmpunpack or opts.vmpunpack_oep):
         parser.error("--vmpunpack-output cannot be combined with --vmpunpack or --vmpunpack-oep")
-    if "vmpunpack" in opts.backend and opts.dump:
-        parser.error("--dump cannot be combined with --backend vmpunpack")
+    if ("vmpunpack" in opts.backend or "unicorn" in opts.backend) and opts.dump:
+        parser.error("--dump cannot be combined with --backend vmpunpack or --backend unicorn")
     if opts.novmp_rva and any(rva > 0xFFFFFFFF for rva in opts.novmp_rva):
         parser.error("--novmp-rva must fit in 32 bits")
     if opts.novmp_section and any(not re.fullmatch(r"[.A-Za-z0-9_$-]{1,8}", name) or name.startswith("-")
@@ -881,7 +984,6 @@ def main():
     try:
         if output.exists() or output.is_symlink():
             raise FormatError("Output directory already exists")
-        data = read_input(opts.input)
         password = None
         if opts.password_file:
             with opts.password_file.open("rb") as stream:
@@ -891,28 +993,98 @@ def main():
             password = password.rstrip(b"\r\n")
         forced = ("xor" if opts.decode_xor is not None else
                   opts.format if opts.format != "auto" else None)
-        kind = forced or detect_format(data)
-        if opts.dump and kind != "pe":
-            raise FormatError("--dump applies to a Windows PE input")
-        if opts.backend and kind != "pe":
-            raise FormatError("--backend applies to a Windows PE input")
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".unpack-", dir=output.parent) as temporary:
-            stage = Path(temporary) / "result"
-            stage.mkdir()
-            if kind == "pe":
-                report = recover_pe(data, opts.input, opts, stage)
-            else:
-                walker = LayerWalker(stage, opts, password)
-                walker.visit(data, opts.input.name, forced=forced)
-                report = walker.report()
-            (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-            if output.exists() or output.is_symlink():
-                raise FormatError("Output directory already exists")
-            stage.rename(output)
+
+        if opts.input.is_dir():
+            if opts.dump or opts.backend:
+                raise FormatError("--dump and --backend cannot be combined with batch directory mode")
+            files = sorted(
+                p for p in opts.input.rglob("*")
+                if p.is_file() and not p.is_symlink() and ".git" not in p.parts
+            )
+            if not files:
+                raise FormatError("Input directory contains no regular files")
+            batch_warnings = []
+            if len(files) > MAX_BATCH_FILES:
+                batch_warnings.append(f"Batch input limit reached ({MAX_BATCH_FILES} files)")
+                files = files[:MAX_BATCH_FILES]
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".unpack-", dir=output.parent) as temporary:
+                stage = Path(temporary) / "result"
+                stage.mkdir()
+                items = []
+                for idx, item_path in enumerate(files):
+                    rel_name = str(item_path.relative_to(opts.input)).replace("\\", "/")
+                    safe = re.sub(r"[^A-Za-z0-9._-]", "_", item_path.name).strip(".")[:80] or "file"
+                    sub_rel = f"items/{idx:04d}-{safe}"
+                    sub_dir = stage / sub_rel
+                    sub_dir.mkdir(parents=True)
+                    try:
+                        blob = read_input(item_path)
+                        item_kind = forced or detect_format(blob)
+                        if item_kind == "pe":
+                            sub_rep = recover_pe(blob, item_path, opts, sub_dir)
+                        else:
+                            w = LayerWalker(sub_dir, opts, password)
+                            w.visit(blob, item_path.name, forced=forced)
+                            sub_rep = w.report()
+                    except (FormatError, OSError) as exc:
+                        sub_rep = {
+                            "format": "error", "input": {"name": rel_name, "size": 0, "sha256": ""},
+                            "status": "failed", "error": str(exc), "warnings": [],
+                        }
+                    (sub_dir / "report.json").write_text(json.dumps(sub_rep, indent=2) + "\n", encoding="utf-8")
+                    (sub_dir / "summary.md").write_text(unpack_triage.render_summary_markdown(sub_rep), encoding="utf-8")
+                    byovd_flags = [
+                        d["known_byovd"]["family"] for d in sub_rep.get("drivers", ())
+                        if d.get("known_byovd")
+                    ]
+                    items.append({
+                        "name": rel_name, "format": sub_rep.get("format", "?"),
+                        "status": sub_rep.get("status", "?"),
+                        "sha256": (sub_rep.get("input") or {}).get("sha256", ""),
+                        "byovd_flags": byovd_flags,
+                        "report": f"{sub_rel}/report.json",
+                    })
+                report = {
+                    "format": "batch",
+                    "input": {"path": str(opts.input.resolve())},
+                    "total_files": len(items),
+                    "status": "completed" if all(i["status"] != "failed" for i in items) else "partial",
+                    "items": items,
+                    "warnings": batch_warnings,
+                }
+                (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                (stage / "summary.md").write_text(unpack_triage.render_summary_markdown(report), encoding="utf-8")
+                if output.exists() or output.is_symlink():
+                    raise FormatError("Output directory already exists")
+                stage.rename(output)
+        else:
+            data = read_input(opts.input)
+            kind = forced or detect_format(data)
+            if opts.dump and kind != "pe":
+                raise FormatError("--dump applies to a Windows PE input")
+            if opts.backend and kind != "pe":
+                raise FormatError("--backend applies to a Windows PE input")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".unpack-", dir=output.parent) as temporary:
+                stage = Path(temporary) / "result"
+                stage.mkdir()
+                if kind == "pe":
+                    report = recover_pe(data, opts.input, opts, stage)
+                else:
+                    walker = LayerWalker(stage, opts, password)
+                    walker.visit(data, opts.input.name, forced=forced)
+                    report = walker.report()
+                (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                (stage / "summary.md").write_text(unpack_triage.render_summary_markdown(report), encoding="utf-8")
+                if output.exists() or output.is_symlink():
+                    raise FormatError("Output directory already exists")
+                stage.rename(output)
     except (FormatError, OSError) as exc:
         parser.exit(2, f"unpack.py: {exc}\n")
-    if "layers" in report:
+    if report.get("format") == "batch":
+        print(f"{report['status']}: {report['total_files']} files processed")
+    elif "layers" in report:
         print(f"{report['status']}: {len(report['layers'])} layers identified")
     else:
         print(f"{report['status']}: {len(report['recovered_sections'])} sections, "
@@ -923,6 +1095,7 @@ def main():
         detail = f" ({message})" if message else ""
         print(f"{backend['backend']}: {backend['status']}{detail}")
     print(output / "report.json")
+    print(output / "summary.md")
     if any(backend["status"] == "failed" for backend in report.get("backends", ())):
         return 1
     return 0

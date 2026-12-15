@@ -25,7 +25,7 @@ class FormatError(ValueError):
 
 MAX_MEMBER = 128 * 1024 * 1024
 XZ_MEMORY_LIMIT = 128 * 1024 * 1024
-ARCHIVE_FORMATS = {"zip", "tar", "7z", "rar"}
+ARCHIVE_FORMATS = {"zip", "tar", "7z", "rar", "asar"}
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
 INPUT_FORMATS = ("auto", "pe", "upx", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
 DECODER_ERRORS = (
@@ -68,6 +68,13 @@ def detect_format(data):
     ):
         if data.startswith(magic):
             return name
+    if len(data) >= 20:
+        p_size = int.from_bytes(data[0:4], "little")
+        h_size = int.from_bytes(data[4:8], "little")
+        str_size = int.from_bytes(data[8:12], "little")
+        json_len = int.from_bytes(data[12:16], "little")
+        if p_size == 4 and 12 <= h_size <= 16 * 1024 * 1024 and str_size == h_size - 4 and json_len > 0 and 16 + json_len <= len(data) and data[16:17] == b"{":
+            return "asar"
     if len(data) >= 512 and data[257:262] == b"ustar":
         return "tar"
     if len(data) > 5 and data[0] == 0x78 and int.from_bytes(data[:2], "big") % 31 == 0:
@@ -176,6 +183,43 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
                     warnings.append(f"Skipped ZIP member {member.filename}: {exc}")
                     continue
                 yield member.filename, contents
+    elif kind == "asar":
+        import json as _json
+        _, h_size, _, json_len = (
+            int.from_bytes(data[0:4], "little"),
+            int.from_bytes(data[4:8], "little"),
+            int.from_bytes(data[8:12], "little"),
+            int.from_bytes(data[12:16], "little"),
+        )
+        base_off = 8 + h_size
+        if base_off > len(data):
+            raise FormatError("ASAR header exceeds file length")
+        try:
+            tree = _json.loads(data[16:16 + json_len].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FormatError(f"Invalid ASAR header: {exc}") from exc
+        if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
+            raise FormatError("ASAR header is missing root 'files' object")
+        stack = [("", tree["files"])]
+        while stack:
+            prefix, node = stack.pop()
+            for name, meta in reversed(list(node.items())):
+                if not isinstance(meta, dict):
+                    continue
+                rel = f"{prefix}/{name}" if prefix else name
+                if "files" in meta and isinstance(meta["files"], dict):
+                    stack.append((rel, meta["files"]))
+                elif "offset" in meta and "size" in meta and not meta.get("unpacked"):
+                    try:
+                        off, size = int(meta["offset"]), int(meta["size"])
+                    except (TypeError, ValueError):
+                        continue
+                    if off < 0 or size < 0 or base_off + off + size > len(data):
+                        continue
+                    if size > limit:
+                        warnings.append(f"Skipped ASAR member over output limit: {rel}")
+                        continue
+                    yield rel, data[base_off + off:base_off + off + size]
     else:
         yield from libarchive_members(data, kind, limit, password, warnings, archive_library)
 

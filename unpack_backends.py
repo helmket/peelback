@@ -11,7 +11,7 @@ import sys
 from unpack_formats import FormatError
 
 
-BACKENDS = ("vmpunpack", "mergen", "novmp")
+BACKENDS = ("vmpunpack", "unicorn", "mergen", "novmp", "ilspy")
 TOOLS = Path(__file__).resolve().parent / "tools"
 MAX_ARTIFACT = 512 * 1024 * 1024
 MAX_VTIL_OUTPUTS = 1024
