@@ -370,6 +370,206 @@ class CliTest(unittest.TestCase):
         self.assertIn("Syscall:ProcessDebugObjectHandle", checks)
         self.assertIn("Syscall:ThreadHideFromDebugger", checks)
 
+    def test_unicorn_veh_page_guard_int3_tf_and_cpuid(self):
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        # Tests: extended CPUID (0x80000001 LM+RDTSCP, 0x16 3600MHz), AddVectoredExceptionHandler,
+        # real VEH dispatch for INT3 (0x80000003), Trap Flag single-step (0x80000004),
+        # and VirtualProtect(PAGE_GUARD) -> STATUS_GUARD_PAGE_VIOLATION (0x80000001) decrypting .text!
+        pe = bytearray(0xA00)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        struct.pack_into("<H", pe, 0x98, 0x20B)
+        struct.pack_into("<II", pe, 0xA8, 0x2000, 0x1000)
+        struct.pack_into("<QII", pe, 0xB0, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0x104, 16)
+        struct.pack_into("<II", pe, 0x110, 0x2400, 40)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x188, b".text\0\0\0", 0x1000, 0x1000, 0, 0, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1B0, b".stub\0\0\0", 0x800, 0x2000, 0x800, 0x200, 0, 0, 0, 0, 0xE0000020)
+
+        struct.pack_into("<IIIII", pe, 0x600, 0x2460, 0, 0, 0x24A0, 0x2460)
+        for off, raw in (
+            (0x6A0, b"kernel32.dll\x00"),
+            (0x6C0, b"\x00\x00AddVectoredExceptionHandler\x00"),
+            (0x6E8, b"\x00\x00VirtualProtect\x00"),
+        ):
+            pe[off:off + len(raw)] = raw
+        struct.pack_into("<QQQ", pe, 0x660, 0x24C0, 0x24E8, 0)
+
+        # VEH handler placed at VA 0x140002200 (file off 0x400):
+        # rcx = EXCEPTION_POINTERS*; [rcx]=ExceptionRecord*, [rcx+8]=ContextRecord*
+        # Counter stored at VA 0x140002580 (file off 0x780).
+        veh = bytearray()
+        veh += bytes.fromhex("488b01")                                    # mov rax, [rcx] (ExceptionRecord)
+        veh += bytes.fromhex("488b5108")                                  # mov rdx, [rcx+8] (ContextRecord)
+        veh += bytes.fromhex("8b00")                                      # mov eax, [rax] (ExceptionCode)
+        veh += bytes.fromhex("49b88025004001000000")                      # mov r8, 0x140002580 (counter addr)
+        # Case 1: STATUS_BREAKPOINT (0x80000003) -> ctx->Rip += 1; counter += 1; return -1
+        veh += bytes.fromhex("3d030000807510")                            # cmp eax, 0x80000003; jne +16
+        veh += bytes.fromhex("48ff82f8000000")                            # inc qword [rdx+0xf8] (ctx->Rip)
+        veh += bytes.fromhex("41ff00")                                    # inc dword [r8]
+        veh += bytes.fromhex("b8ffffffffc3")                              # mov eax, -1; ret
+        # Case 2: STATUS_SINGLE_STEP (0x80000004) -> counter += 1; return -1
+        veh += bytes.fromhex("3d040000807509")                            # cmp eax, 0x80000004; jne +9
+        veh += bytes.fromhex("41ff00")                                    # inc dword [r8]
+        veh += bytes.fromhex("b8ffffffffc3")                              # mov eax, -1; ret
+        # Case 3: STATUS_GUARD_PAGE_VIOLATION (0x80000001) -> decrypt .text & bump counter; return -1
+        veh += bytes.fromhex("3d010000807520")                            # cmp eax, 0x80000001; jne +32
+        veh += bytes.fromhex("49b90010004001000000")                      # mov r9, 0x140001000
+        veh += bytes.fromhex("49bab8feca0000c39090")                      # mov r10, 0x9090c30000cafeb8
+        veh += bytes.fromhex("4d8911")                                    # mov [r9], r10
+        veh += bytes.fromhex("41ff00")                                    # inc dword [r8]
+        veh += bytes.fromhex("b8ffffffffc3")                              # mov eax, -1; ret
+        veh += bytes.fromhex("31c0c3")                                    # xor eax, eax; ret
+        pe[0x400:0x400 + len(veh)] = veh
+
+        # Entry stub at VA 0x140002000 (file off 0x200):
+        code = bytearray()
+        code += bytes.fromhex("4883ec48")                                 # sub rsp, 0x48
+        # Check CPUID 0x80000001 EDX has LM (1<<29) & RDTSCP (1<<27) = 0x28000000
+        code += bytes.fromhex("b8010000800fa2")                           # mov eax, 0x80000001; cpuid
+        code += bytes.fromhex("81e20000002881fa0000002874054883c448c3")   # and edx,0x28000000; cmp; je +5; ret
+        # Check CPUID 0x16 EAX == 3600 (0x0E10)
+        code += bytes.fromhex("b8160000000fa2")                           # mov eax, 0x16; cpuid
+        code += bytes.fromhex("3d100e000074054883c448c3")                 # cmp eax, 3600; je +5; ret
+        # AddVectoredExceptionHandler(1, 0x140002200)
+        code += bytes.fromhex("b90100000048ba0022004001000000")
+        code += bytes.fromhex("48b86024004001000000ff10")                 # call [0x140002460]
+        # Trigger INT3
+        code += bytes.fromhex("cc")
+        # Trigger Trap Flag single-step
+        code += bytes.fromhex("9c48810c24000100009d90")                   # pushfq; or [rsp],0x100; popfq; nop
+        # VirtualProtect(0x140001000, 0x1000, PAGE_EXECUTE_READWRITE|PAGE_GUARD=0x140, rsp+0x30)
+        code += bytes.fromhex("48b90010004001000000ba0010000041b8400100004c8d4c2430")
+        code += bytes.fromhex("48b86824004001000000ff10")                 # call [0x140002468]
+        # Read 0x140001000 -> triggers PAGE_GUARD -> VEH decrypts .text!
+        code += bytes.fromhex("48b800100040010000008a00")                 # mov rax, 0x140001000; mov al, [rax]
+        # Verify counter at 0x140002580 == 3, then jmp 0x140001000
+        code += bytes.fromhex("48b8802500400100000083380374054883c448c3")
+        code += bytes.fromhex("4883c44848b80010004001000000ffe0")
+        pe[0x200:0x200 + len(code)] = code
+
+        packed = self.root / "veh_guard_unpack.exe"
+        packed.write_bytes(bytes(pe))
+        out, report = self.run_unpack(packed, "veh_guard_out")
+        self.assertEqual(report["status"], "sections-recovered")
+        self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
+        self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b8feca0000c3"))
+        uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
+        self.assertEqual(uni.get("veh_dispatches"), 3)
+        checks = set(uni.get("anti_checks", []))
+        self.assertIn("Exception:INT3", checks)
+        self.assertIn("Exception:SingleStep", checks)
+        self.assertIn("Exception:PAGE_GUARD", checks)
+
+    def test_unicorn_vfs_registry_win10_ssn_and_worker_thread(self):
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        # Tests: VFS CreateFileA+ReadFile on C:\Windows\System32\ntdll.dll ("MZ"),
+        # Registry RegOpenKeyExA+RegQueryValueExA on HARDWARE\DESCRIPTION\System\BIOS ("American..."),
+        # VirtualQuery returning MEM_IMAGE (0x1000000), raw Win10 19045 direct syscall SSN 0x19
+        # (NtQueryInformationProcess), and cooperative worker thread unpacking .text!
+        pe = bytearray(0xC00)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        struct.pack_into("<H", pe, 0x98, 0x20B)
+        struct.pack_into("<II", pe, 0xA8, 0x2000, 0x1000)
+        struct.pack_into("<QII", pe, 0xB0, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0x104, 16)
+        struct.pack_into("<II", pe, 0x110, 0x2500, 60)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x188, b".text\0\0\0", 0x1000, 0x1000, 0, 0, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1B0, b".stub\0\0\0", 0xA00, 0x2000, 0xA00, 0x200, 0, 0, 0, 0, 0xE0000020)
+
+        # Imports at RVA 0x2500 (file 0x700): kernel32.dll + advapi32.dll
+        struct.pack_into("<IIIII", pe, 0x700, 0x2560, 0, 0, 0x25D0, 0x2560)
+        struct.pack_into("<IIIII", pe, 0x714, 0x25A0, 0, 0, 0x25E0, 0x25A0)
+        strs = (
+            (0x7D0, b"kernel32.dll\x00"),
+            (0x7E0, b"advapi32.dll\x00"),
+            (0x800, b"\x00\x00CreateFileA\x00"),
+            (0x818, b"\x00\x00ReadFile\x00"),
+            (0x828, b"\x00\x00VirtualQuery\x00"),
+            (0x840, b"\x00\x00CreateThread\x00"),
+            (0x858, b"\x00\x00WaitForSingleObject\x00"),
+            (0x878, b"\x00\x00RegOpenKeyExA\x00"),
+            (0x890, b"\x00\x00RegQueryValueExA\x00"),
+            # String constants at RVA 0x2700+ (file 0x900+)
+            (0x900, b"C:\\Windows\\System32\\ntdll.dll\x00"),
+            (0x930, b"HARDWARE\\DESCRIPTION\\System\\BIOS\x00"),
+            (0x960, b"BIOSVendor\x00"),
+        )
+        for off, raw in strs:
+            pe[off:off + len(raw)] = raw
+        # kernel32 IAT at VA 0x140002560..0x140002580 (5 funcs)
+        struct.pack_into("<QQQQQQ", pe, 0x760, 0x2600, 0x2618, 0x2628, 0x2640, 0x2658, 0)
+        # advapi32 IAT at VA 0x1400025A0..0x1400025A8 (2 funcs)
+        struct.pack_into("<QQQ", pe, 0x7A0, 0x2678, 0x2690, 0)
+
+        # Worker thread routine at VA 0x140002300 (file 0x500): writes `mov eax, 0xBEEF; ret` to [rcx] and returns 0x77
+        worker = bytes.fromhex("48b8b8efbe0000c39090488901b877000000c3")
+        pe[0x500:0x500 + len(worker)] = worker
+
+        # Helper direct-syscall stub at VA 0x140002340 (file 0x540): mov r10, rcx; mov eax, 0x19; syscall; ret
+        pe[0x540:0x54B] = bytes.fromhex("4c8bd1b8190000000f05c3")
+
+        # Main stub at VA 0x140002000 (file 0x200):
+        code = bytearray()
+        code += bytes.fromhex("4883ec78")                                 # sub rsp, 0x78
+        # 1) CreateFileA("C:\\Windows\\System32\\ntdll.dll", ...) -> ReadFile 2 bytes -> verify 'MZ' (0x5A4D)
+        code += bytes.fromhex("48b9002700400100000031d24531c04531c9")
+        code += bytes.fromhex("48b86025004001000000ff10")                 # call CreateFileA
+        code += bytes.fromhex("4889c1488d54244041b8020000004c8d4c2448")   # rcx=h, rdx=rsp+0x40, r8=2, r9=rsp+0x48
+        code += bytes.fromhex("48b86825004001000000ff10")                 # call ReadFile
+        code += bytes.fromhex("66817c24404d5a74054883c478c3")             # cmp word [rsp+0x40], 'MZ'; je +5; ret
+        # 2) RegOpenKeyExA(HKLM, "HARDWARE\\DESCRIPTION\\System\\BIOS", 0, 1, rsp+0x50)
+        code += bytes.fromhex("48c7c10200008048ba30270040010000004531c041b901000000")
+        code += bytes.fromhex("488d4424504889442420")                     # [rsp+0x20] = &hKey
+        code += bytes.fromhex("48b8a025004001000000ff10")                 # call RegOpenKeyExA
+        code += bytes.fromhex("85c074054883c478c3")
+        # RegQueryValueExA(hKey, "BIOSVendor", 0, 0, rsp+0x58, rsp+0x48) with cap=32
+        code += bytes.fromhex("c744244820000000")                         # dword [rsp+0x48] = 32
+        code += bytes.fromhex("488b4c245048ba60270040010000004531c04531c9")
+        code += bytes.fromhex("488d4424584889442420488d4424484889442428")
+        code += bytes.fromhex("48b8a825004001000000ff10")                 # call RegQueryValueExA
+        code += bytes.fromhex("817c2458416d657274054883c478c3")           # cmp dword [rsp+0x58], 'Amer'; je +5; ret
+        # 3) VirtualQuery(0x140001000, rsp+0x40, 48) -> check Type (+0x28) == MEM_IMAGE (0x1000000)
+        code += bytes.fromhex("48b90010004001000000488d54244041b830000000")
+        code += bytes.fromhex("48b87025004001000000ff10")                 # call VirtualQuery
+        code += bytes.fromhex("817c24680000000174054883c478c3")           # cmp dword [rsp+0x40+0x28], 0x1000000
+        # 4) Raw Win10 19045 direct syscall SSN 0x19 (NtQueryInformationProcess(0x1E)) -> 0xC0000353
+        code += bytes.fromhex("48c7c1ffffffffba1e0000004c8d44245041b908000000")
+        code += bytes.fromhex("488d4424484889442420")
+        code += bytes.fromhex("48b84023004001000000ffd0")                 # call 0x140002340
+        code += bytes.fromhex("3d530300c074054883c478c3")
+        # 5) CreateThread(0, 0, 0x140002300, 0x140001000, 0, 0) + WaitForSingleObject(h, -1)
+        code += bytes.fromhex("31c931d249b8002300400100000049b90010004001000000")
+        code += bytes.fromhex("48c74424200000000048c744242800000000")
+        code += bytes.fromhex("48b87825004001000000ff10")                 # call CreateThread
+        code += bytes.fromhex("4889c1baffffffff")                         # rcx=hThread, edx=-1
+        code += bytes.fromhex("48b88025004001000000ff10")                 # call WaitForSingleObject
+        # Jump to OEP unpacked by worker thread!
+        code += bytes.fromhex("4883c47848b80010004001000000ffe0")
+        pe[0x200:0x200 + len(code)] = code
+
+        packed = self.root / "vfs_thread_unpack.exe"
+        packed.write_bytes(bytes(pe))
+        out, report = self.run_unpack(packed, "vfs_thread_out")
+        self.assertEqual(report["status"], "sections-recovered")
+        self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
+        self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b8efbe0000c3"))
+        uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
+        self.assertEqual(uni.get("threads_executed"), 1)
+
     def test_imports_capabilities_and_rsrc_manifest_rcdata(self):
         # Build a 2-section x64 PE: .text (RVA 0x1000, with import table) and .rsrc (RVA 0x2000)
         pe = bytearray(0xA00)

@@ -583,7 +583,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
             uni_timeout = min(opts.backend_timeout, 45) if automatic else opts.backend_timeout
             uni_dir = stage / "backends" / "unicorn"
             u_mapped, u_rebuilt, u_oep, u_artifacts, u_extra = unpack_unicorn.run_unicorn_unpack(
-                data, original, path.name, uni_dir, timeout=uni_timeout
+                data, original, path.name, uni_dir, timeout=uni_timeout, sys32_dir=opts.sys32
             )
         except (FormatError, OSError) as exc:
             if automatic:
@@ -592,10 +592,9 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
                 uni_record.update(status="failed", error=str(exc))
         else:
             uni_record.update(status="completed", oep_rva=u_oep, artifacts=u_artifacts)
-            if u_extra.get("veh_handlers"):
-                uni_record["veh_handlers"] = u_extra["veh_handlers"]
-            if u_extra.get("anti_checks"):
-                uni_record["anti_checks"] = u_extra["anti_checks"]
+            for k in ("veh_handlers", "veh_dispatches", "anti_checks", "threads_executed"):
+                if u_extra.get(k):
+                    uni_record[k] = u_extra[k]
             dump = uni_dir / "rebuilt.exe"
             dump_data = u_mapped
             lifted_image = u_rebuilt
@@ -983,6 +982,7 @@ def main():
     parser.add_argument("--vmpunpack", type=Path, help="configured vmpunpack checkout or Python entry point")
     parser.add_argument("--vmpunpack-oep", type=address, help="vmpunpack original entry point RVA override")
     parser.add_argument("--vmpunpack-output", type=Path, help="import vmpunpack's output from Windows")
+    parser.add_argument("--sys32", type=Path, help="optional directory containing real Windows x64 System32 DLLs for Unicorn")
     parser.add_argument("--ilspy", type=Path, help="path to the ilspycmd executable for .NET decompilation")
     opts = parser.parse_args()
     if opts.diff:

@@ -1005,7 +1005,10 @@ def render_summary_markdown(report):
                 detail = b.get("error") or b.get("reason") or ""
                 lines.append(f"- **`{b['backend']}`**: `{b['status']}`" + (f" — {detail}" if detail else ""))
                 if b.get("veh_handlers"):
-                    lines.append("  - VEH handlers: " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
+                    disp = f" ({b['veh_dispatches']} dispatches)" if b.get("veh_dispatches") else ""
+                    lines.append("  - VEH handlers" + disp + ": " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
+                if b.get("threads_executed"):
+                    lines.append(f"  - Worker threads executed: {b['threads_executed']}")
                 if b.get("anti_checks"):
                     lines.append("  - Anti-env checks bypassed: " + ", ".join(f"`{c}`" for c in b["anti_checks"][:12]))
 
