@@ -2,6 +2,8 @@
 
 Command-line tools for extracting archive layers and analyzing Windows executables on Windows and macOS. The core uses Python 3.9 or newer and its standard library.
 
+For a mapped PE captured from a live process, `tools/normalize_mapped_pe.py` compacts raw section offsets, aligns headers to 512 bytes, derives the IAT directory from the current import descriptors, and recomputes the PE checksum. It preserves section bytes, RVAs, the image base, entry point, and exports. Run `python3 tools/normalize_mapped_pe.py capture.dll analysis.dll --report layout.json`. The result is for static analysis. This step does not resolve missing imports, undo virtualized code, or verify loading under Windows.
+
 ## Run
 
 Windows PowerShell
