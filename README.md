@@ -75,6 +75,10 @@ For automatic import in the second command, copy the Windows run's `backends/vmp
 
 ## Repository contents and checks
 
+When Unicorn runs, it records the WinHTTP, WinINet, URLMon and Winsock calls reached during emulation in `backends/unicorn/network.json`. The report and summary link to this log even when emulation stops without recovering an image. Events include the API, caller address, request handle, destination, HTTP method and headers where available. Send and write events include exact payload bytes as Base64, a UTF-8 preview, length and SHA-256. Streamed writes and scatter/gather sends are recorded as individual events associated with their handles.
+
+The capture describes attempts observed during offline emulation. API return values are simulated, and receive operations provide empty responses. Execution stops at the unpacker's OEP boundary, so later requests and APIs outside the supported set require additional runtime analysis. Capture limits are 2,048 events, 1 MiB per buffer and 16 MiB of payload bytes per run. Truncation, unreadable buffers and dropped events are recorded in the log.
+
 The portable project uses explicit analysis dumps with `--dump`. The original workspace contains the sample-specific emulator scripts and cached evidence. The new repository contains the CLI, tests, and vendored vmpunpack Python source, pinned at `c24b1ca8b9f60f7370e308070a864c0eae3ae7cb`. [Upstream source](https://github.com/milk-analyzer/vmpunpack/tree/c24b1ca8b9f60f7370e308070a864c0eae3ae7cb)
 
 Run the tests with `py -3 -B -m unittest discover -s tests -v` on Windows or `python3 -B -m unittest discover -s tests -v` on macOS. CI runs the same suite on both platforms. Tests use generated PE and archive fixtures.

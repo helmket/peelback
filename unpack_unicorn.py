@@ -8,6 +8,7 @@ import time
 from unpack_formats import FormatError
 from unpack_triage import rebuild_pe_image
 import unpack_unicorn_ext
+import unpack_network
 
 
 MAX_EMU_IMAGE = 256 * 1024 * 1024
@@ -253,6 +254,8 @@ BASE_DLL_EXPORTS = {
     "advapi32.dll": ADVAPI32_EXPORTS,
     "ws2_32.dll": WS2_EXPORTS,
 }
+for _dll, _exports in unpack_network.DLL_EXPORTS.items():
+    BASE_DLL_EXPORTS[_dll] = sorted(set(BASE_DLL_EXPORTS.get(_dll, ())) | set(_exports))
 
 ANTI_ENV_DEVICE_MARKERS = (
     "titanhide", "sice", "ntice", "syser", "sharpod", "vbox", "vmware",
@@ -532,6 +535,7 @@ class _Sandbox:
     def __init__(self, mu, data, pe, filename, sys32_dir=None):
         from unicorn import UC_PROT_ALL
         self.mu = mu
+        self.network = unpack_network.NetworkCapture(mu, 64)
         self.data = data
         self.pe = pe
         self.filename = filename
@@ -1079,7 +1083,17 @@ class _Sandbox:
         ret_addr = struct.unpack("<Q", bytes(mu.mem_read(rsp, 8)))[0]
         rax = 0
 
-        if fn in ("HeapAlloc", "RtlAllocateHeap"):
+        network_result = None
+        if fn in unpack_network.DLL_EXPORTS.get(dll.lower(), ()):
+            count = unpack_network.NARGS[fn]
+            args = [rcx, rdx, r8, r9][:count]
+            for index in range(4, count):
+                args.append(struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x28 + (index - 4) * 8, 8)))[0])
+            network_result = self.network.handle(dll, fn, args, ret_addr)
+
+        if network_result is not None:
+            rax = network_result
+        elif fn in ("HeapAlloc", "RtlAllocateHeap"):
             sz = max(r8, 0x10)
             aligned_sz = _align_up(sz, 0x10)
             if self.heap_cursor + aligned_sz > self.heap_base + 0x04000000:
@@ -2270,6 +2284,7 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
     )
 
     destination.mkdir(parents=True, exist_ok=True)
+    network_artifact = env.network.write(destination)
     dumped = unpack_unicorn_ext.carve_dynamic_payloads(mu, env.dynamic_allocs, env.dyn_exec_hits, destination)
     veh_vas = [va for _, va in env.veh_handlers]
     if veh_vas:
@@ -2301,7 +2316,7 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
         f"anti_checks={','.join(env.anti_checks)}\n"
     ).encode("ascii")
 
-    artifacts = []
+    artifacts = [network_artifact]
     for name, blob in (("unpacked.bin", mapped), ("rebuilt.exe", rebuilt), ("unpacked.meta", meta)):
         (destination / name).write_bytes(blob)
         artifacts.append({"name": name, "size": len(blob), "sha256": sha256(blob).hexdigest()})

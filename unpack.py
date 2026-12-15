@@ -675,6 +675,18 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
             lifted_image = u_rebuilt
             unicorn_recovered = True
 
+        network_log = stage / "backends" / "unicorn" / "network.json"
+        if network_log.is_file():
+            network_report = json.loads(network_log.read_text(encoding="utf-8"))
+            report["network"] = {
+                "path": "backends/unicorn/network.json",
+                "mode": network_report["mode"],
+                "scope": network_report["scope"],
+                "event_count": network_report["event_count"],
+                "dropped_events": network_report["dropped_events"],
+                "captured_payload_bytes": network_report["captured_payload_bytes"],
+            }
+
     if opts.dump:
         dump, dump_data = opts.dump, read_input(opts.dump)
     if dump_data is not None:

@@ -1126,6 +1126,12 @@ def render_summary_markdown(report):
     lines.append(f"- **Input:** `{inp.get('name', '?')}` ({inp.get('size', 0):,} bytes)")
     lines.append(f"- **SHA-256:** `{inp.get('sha256', '?')}`")
     lines.append(f"- **Format:** `{report.get('format', '?')}` | **Status:** `{report.get('status', '?')}`")
+    if report.get("network"):
+        network = report["network"]
+        lines.append(f"- **Outbound API capture:** {network['event_count']} events, "
+                     f"{network['captured_payload_bytes']} payload bytes, "
+                     f"{network['dropped_events']} events dropped at the capture limit. "
+                     f"[Request log]({network['path']})")
 
     if "layers" in report:
         lines.append("")

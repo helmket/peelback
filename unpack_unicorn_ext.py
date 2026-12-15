@@ -3,6 +3,7 @@
 from hashlib import sha256
 import struct
 import time
+import unpack_network
 
 from unpack_formats import FormatError
 from unpack_triage import rebuild_pe_image
@@ -269,6 +270,7 @@ STDCALL_NARGS = {
     "AddVectoredExceptionHandler": 2, "OutputDebugStringA": 1, "OutputDebugStringW": 1,
     "GetSystemMetrics": 1, "FindWindowA": 2, "FindWindowW": 2,
 }
+STDCALL_NARGS.update(unpack_network.NARGS)
 
 
 def run_unicorn_x86(data, pe, filename, destination, timeout=60):
@@ -343,6 +345,7 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
     anti_checks = []
     log = []
     api_calls = [0]
+    network = unpack_network.NetworkCapture(mu, 32)
     stopped = [False]
     tick_ms = [1482000]
 
@@ -401,11 +404,15 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
         api_calls[0] += 1
         esp = uc.reg_read(UC_X86_REG_ESP)
         ret_addr = struct.unpack("<I", bytes(uc.mem_read(esp, 4)))[0]
-        args = [struct.unpack("<I", bytes(uc.mem_read(esp + 4 + i * 4, 4)))[0] for i in range(5)]
+        count = max(5, unpack_network.NARGS.get(fn, 0))
+        args = [struct.unpack("<I", bytes(uc.mem_read(esp + 4 + i * 4, 4)))[0] for i in range(count)]
         nargs = STDCALL_NARGS.get(fn, 0)
         eax = 0
 
-        if fn == "VirtualAlloc":
+        network_result = network.handle(dll, fn, args, ret_addr)
+        if network_result is not None:
+            eax = network_result
+        elif fn == "VirtualAlloc":
             sz_a = _align_up(max(args[1], 0x1000))
             base = vm_cursor[0]
             vm_cursor[0] += _align_up(sz_a, 0x10000)
@@ -543,6 +550,7 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
         for s in pe.sections if s.missing_file_data
     )
     destination.mkdir(parents=True, exist_ok=True)
+    network_artifact = network.write(destination)
     dumped = carve_dynamic_payloads(mu, dynamic_allocs, dyn_exec_hits, destination)
     (destination / "backend.log").write_bytes(("\n".join(log) + "\n").encode("utf-8"))
 
@@ -559,7 +567,7 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
         f"rebuilt_iat_entries={iat_info['entries']}\ndumped_payloads={len(dumped)}\n"
     ).encode("ascii")
 
-    artifacts = []
+    artifacts = [network_artifact]
     for name, blob in (("unpacked.bin", mapped), ("rebuilt.exe", rebuilt), ("unpacked.meta", meta)):
         (destination / name).write_bytes(blob)
         artifacts.append({"name": name, "size": len(blob), "sha256": sha256(blob).hexdigest()})
