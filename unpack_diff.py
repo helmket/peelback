@@ -1,0 +1,174 @@
+"""Report diff mode: compare two unpacker reports or output directories across builds."""
+
+import json
+from pathlib import Path
+
+from unpack_formats import FormatError
+
+
+def load_report(path):
+    p = Path(path)
+    if p.is_dir():
+        p = p / "report.json"
+    if not p.is_file():
+        raise FormatError(f"Report file not found: {p}")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FormatError(f"Could not read JSON report {p}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise FormatError(f"Invalid report structure in {p}")
+    return data, p
+
+
+def _set_diff(old_iter, new_iter):
+    old_s = set(old_iter)
+    new_s = set(new_iter)
+    return {
+        "added": sorted(new_s - old_s),
+        "removed": sorted(old_s - new_s),
+    }
+
+
+def _driver_key(drv):
+    fname = (drv.get("version_info") or {}).get("OriginalFilename") or drv.get("path") or "driver.sys"
+    flag = (drv.get("known_byovd") or {}).get("family") or "unknown"
+    return f"{fname} [{flag}] ({drv.get('sha256', '')[:12]})"
+
+
+def diff_reports(old_path, new_path):
+    old_rep, old_file = load_report(old_path)
+    new_rep, new_file = load_report(new_path)
+
+    old_in = old_rep.get("input") or {}
+    new_in = new_rep.get("input") or {}
+
+    old_secs = {s["section"]: s for s in old_rep.get("section_entropies") or ()}
+    new_secs = {s["section"]: s for s in new_rep.get("section_entropies") or ()}
+    entropy_changes = []
+    for name in sorted(set(old_secs) & set(new_secs)):
+        delta = round(new_secs[name]["entropy"] - old_secs[name]["entropy"], 3)
+        if abs(delta) >= 0.05 or old_secs[name]["raw_size"] != new_secs[name]["raw_size"]:
+            entropy_changes.append({
+                "section": name,
+                "old_entropy": old_secs[name]["entropy"],
+                "new_entropy": new_secs[name]["entropy"],
+                "entropy_delta": delta,
+                "old_raw_size": old_secs[name]["raw_size"],
+                "new_raw_size": new_secs[name]["raw_size"],
+            })
+
+    old_iocs = old_rep.get("iocs") or {}
+    new_iocs = new_rep.get("iocs") or {}
+    ioc_diff = {}
+    for key in ("urls", "ipv4", "devices", "registry", "pdbs"):
+        d = _set_diff(old_iocs.get(key) or (), new_iocs.get(key) or ())
+        if d["added"] or d["removed"]:
+            ioc_diff[key] = d
+
+    old_dn = old_rep.get("dotnet") or {}
+    new_dn = new_rep.get("dotnet") or {}
+
+    return {
+        "format": "diff",
+        "old": {
+            "report": str(old_file),
+            "name": old_in.get("name"),
+            "sha256": old_in.get("sha256"),
+            "size": old_in.get("size"),
+            "status": old_rep.get("status"),
+        },
+        "new": {
+            "report": str(new_file),
+            "name": new_in.get("name"),
+            "sha256": new_in.get("sha256"),
+            "size": new_in.get("size"),
+            "status": new_rep.get("status"),
+        },
+        "identical_sha256": bool(old_in.get("sha256") and old_in.get("sha256") == new_in.get("sha256")),
+        "fingerprints": _set_diff(old_rep.get("fingerprints") or (), new_rep.get("fingerprints") or ()),
+        "capabilities": _set_diff(
+            (c["tag"] for c in old_rep.get("capabilities") or ()),
+            (c["tag"] for c in new_rep.get("capabilities") or ()),
+        ),
+        "sections": {
+            **_set_diff(old_secs.keys(), new_secs.keys()),
+            "changed": entropy_changes,
+        },
+        "drivers": _set_diff(
+            (_driver_key(d) for d in old_rep.get("drivers") or ()),
+            (_driver_key(d) for d in new_rep.get("drivers") or ()),
+        ),
+        "embedded_pe": _set_diff(
+            (f"{e.get('kind')} ({e.get('sha256', '')[:12]})" for e in old_rep.get("embedded_pe") or ()),
+            (f"{e.get('kind')} ({e.get('sha256', '')[:12]})" for e in new_rep.get("embedded_pe") or ()),
+        ),
+        "qml": _set_diff(
+            (f"{q.get('path')} ({q.get('sha256', '')[:12]})" for q in old_rep.get("qml") or ()),
+            (f"{q.get('path')} ({q.get('sha256', '')[:12]})" for q in new_rep.get("qml") or ()),
+        ),
+        "iocs": ioc_diff,
+        "recovered_strings": _set_diff(
+            (s["value"] for s in old_rep.get("recovered_strings") or ()),
+            (s["value"] for s in new_rep.get("recovered_strings") or ()),
+        ),
+        "dotnet": {
+            "pinvokes": _set_diff(old_dn.get("pinvokes") or (), new_dn.get("pinvokes") or ()),
+            "assembly_refs": _set_diff(old_dn.get("assembly_refs") or (), new_dn.get("assembly_refs") or ()),
+        },
+        "yara_matches": _set_diff(
+            (f"{m['rule']} @ {m['target']}" for m in old_rep.get("yara_matches") or ()),
+            (f"{m['rule']} @ {m['target']}" for m in new_rep.get("yara_matches") or ()),
+        ),
+    }
+
+
+def render_diff_markdown(diff):
+    lines = ["# Unpacker Report Diff", ""]
+    old_i, new_i = diff["old"], diff["new"]
+    lines.append(f"- **Old:** `{old_i.get('name')}` (`{old_i.get('size', 0):,} B`, sha256=`{(old_i.get('sha256') or '')[:16]}`, status=`{old_i.get('status')}`)")
+    lines.append(f"- **New:** `{new_i.get('name')}` (`{new_i.get('size', 0):,} B`, sha256=`{(new_i.get('sha256') or '')[:16]}`, status=`{new_i.get('status')}`)")
+    lines.append(f"- **Identical SHA-256:** `{diff['identical_sha256']}`")
+
+    def emit_list(title, d):
+        if not d or (not d.get("added") and not d.get("removed")):
+            return
+        lines.extend(["", f"## {title}", ""])
+        for item in d.get("added", ()):
+            lines.append(f"- `+` `{item}`")
+        for item in d.get("removed", ()):
+            lines.append(f"- `-` `{item}`")
+
+    emit_list("Fingerprints", diff["fingerprints"])
+    emit_list("Behavioral Capabilities", diff["capabilities"])
+    emit_list("Kernel Drivers / BYOVD", diff["drivers"])
+    emit_list("Embedded PEs", diff["embedded_pe"])
+    emit_list("QML Resources", diff["qml"])
+    emit_list("YARA Matches", diff["yara_matches"])
+
+    sec = diff["sections"]
+    if sec.get("added") or sec.get("removed") or sec.get("changed"):
+        lines.extend(["", "## PE Section Changes", ""])
+        for s in sec.get("added", ()):
+            lines.append(f"- `+` section `{s}`")
+        for s in sec.get("removed", ()):
+            lines.append(f"- `-` section `{s}`")
+        for ch in sec.get("changed", ()):
+            lines.append(
+                f"- `~` `{ch['section']}`: entropy `{ch['old_entropy']:.2f}` -> `{ch['new_entropy']:.2f}` "
+                f"(`{ch['entropy_delta']:+.2f}`), raw_size `{ch['old_raw_size']:#x}` -> `{ch['new_raw_size']:#x}`"
+            )
+
+    if diff["iocs"]:
+        lines.extend(["", "## IOC Changes", ""])
+        for cat, d in diff["iocs"].items():
+            for item in d.get("added", ()):
+                lines.append(f"- `+` [{cat}] `{item}`")
+            for item in d.get("removed", ()):
+                lines.append(f"- `-` [{cat}] `{item}`")
+
+    emit_list("Recovered Stack / XOR Strings", diff["recovered_strings"])
+    emit_list(".NET P/Invokes", diff["dotnet"]["pinvokes"])
+    emit_list(".NET AssemblyRefs", diff["dotnet"]["assembly_refs"])
+    lines.append("")
+    return "\n".join(lines)

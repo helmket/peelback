@@ -231,6 +231,274 @@ class CliTest(unittest.TestCase):
         self.assertTrue((out / "images" / "rebuilt.exe").is_file())
         self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b837130000c3"))
 
+    def test_unicorn_hardened_anti_env_checks(self):
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        # Self-unpacking x64 stub that verifies PEB.BeingDebugged==0, PEB.NtGlobalFlag==0,
+        # Heap.ForceFlags==0, KUSER_SHARED_DATA.KdDebuggerEnabled==0, CPUID(1) bit31==0,
+        # and CPUID(0x40000000) EBX|ECX|EDX==0 BEFORE unpacking .text and jumping to OEP.
+        pe = bytearray(0x600)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        struct.pack_into("<H", pe, 0x98, 0x20B)
+        struct.pack_into("<II", pe, 0xA8, 0x2000, 0x1000)
+        struct.pack_into("<QII", pe, 0xB0, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0x104, 16)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x188, b".text\0\0\0", 0x1000, 0x1000, 0, 0, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1B0, b".stub\0\0\0", 0x200, 0x2000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+
+        code = bytearray()
+        # mov rax, gs:[0x60]  (PEB)
+        code += bytes.fromhex("65488b042560000000")
+        # cmp byte ptr [rax+2], 0; jne fail (+2 -> ret)
+        # Check PEB.BeingDebugged, PEB.NtGlobalFlag, Heap.ForceFlags, KUSER.KdDebuggerEnabled, CPUID(1), CPUID(0x40000000)
+        # We accumulate any violation into r12 (xor r12, r12)
+        code += bytes.fromhex("4d31e4")                          # xor r12, r12
+        code += bytes.fromhex("0fb648024909cc")                  # movzx ecx, byte [rax+2]; or r12, rcx
+        code += bytes.fromhex("8b88bc0000004909cc")              # mov ecx, dword [rax+0xbc]; or r12, rcx
+        code += bytes.fromhex("488b50308b4a744909cc")            # mov rdx, [rax+0x30]; mov ecx, [rdx+0x74]; or r12, rcx
+        code += bytes.fromhex("48ba d402fe7f00000000")           # mov rdx, 0x7ffe02d4
+        code += bytes.fromhex("0fb60a4909cc")                    # movzx ecx, byte [rdx]; or r12, rcx
+        code += bytes.fromhex("b8010000000fa2")                  # mov eax, 1; cpuid
+        code += bytes.fromhex("c1e91f4909cc")                    # shr ecx, 31; or r12, rcx
+        code += bytes.fromhex("b8000000400fa2")                  # mov eax, 0x40000000; cpuid
+        code += bytes.fromhex("09d909d14909cc")                  # or ecx, ebx; or ecx, edx; or r12, rcx
+        # test r12, r12; jz ok (+1); ret
+        code += bytes.fromhex("4d85e47401c3")
+        # ok: write payload to 0x140001000 and jmp
+        code += bytes.fromhex("48bf001000400100000048b8b877770000c39090488907ffe7")
+        pe[0x200:0x200 + len(code)] = code
+
+        packed = self.root / "stealth_unpack.exe"
+        packed.write_bytes(bytes(pe))
+        out, report = self.run_unpack(packed, "stealth_out")
+        self.assertEqual(report["status"], "sections-recovered")
+        self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
+        self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b877770000c3"))
+        uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
+        self.assertIn("CPUID:leaf1", uni.get("anti_checks", []))
+        self.assertIn("CPUID:0x40000000", uni.get("anti_checks", []))
+
+    def test_unicorn_nt_syscall_anti_debug_checks(self):
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        # Build a 2-section x64 PE importing ntdll!NtQueryInformationProcess,
+        # ntdll!NtSetInformationThread, and kernel32!IsDebuggerPresent.
+        # Stub calls all three via IAT (which executes real ntdll syscall stubs!) and
+        # checks: IsDebuggerPresent()==0, NtQueryInformationProcess(0x1E)==STATUS_PORT_NOT_SET (0xC0000353),
+        # NtSetInformationThread(-2, 0x11, 0, 0)==0 AND invalid-length (1) -> STATUS_INFO_LENGTH_MISMATCH (0xC0000004).
+        pe = bytearray(0xA00)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        struct.pack_into("<H", pe, 0x98, 0x20B)
+        struct.pack_into("<II", pe, 0xA8, 0x2000, 0x1000)
+        struct.pack_into("<QII", pe, 0xB0, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0x104, 16)
+        # Import dir at RVA 0x2400 (file off 0x600)
+        struct.pack_into("<II", pe, 0x110, 0x2400, 60)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x188, b".text\0\0\0", 0x1000, 0x1000, 0, 0, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1B0, b".stub\0\0\0", 0x800, 0x2000, 0x800, 0x200, 0, 0, 0, 0, 0x60000020)
+
+        # Descriptors at file 0x600 (RVA 0x2400): ntdll.dll, kernel32.dll, null
+        struct.pack_into("<IIIII", pe, 0x600, 0x2460, 0, 0, 0x24A0, 0x2460)
+        struct.pack_into("<IIIII", pe, 0x614, 0x2480, 0, 0, 0x24B0, 0x2480)
+        for off, raw in (
+            (0x6A0, b"ntdll.dll\x00"),
+            (0x6B0, b"kernel32.dll\x00"),
+            (0x6D0, b"\x00\x00NtQueryInformationProcess\x00"),
+            (0x6F8, b"\x00\x00NtSetInformationThread\x00"),
+            (0x720, b"\x00\x00IsDebuggerPresent\x00"),
+        ):
+            pe[off:off + len(raw)] = raw
+        # ntdll IAT at RVA 0x2460 (file 0x660): [0]=NtQueryInformationProcess, [1]=NtSetInformationThread
+        struct.pack_into("<QQQ", pe, 0x660, 0x24D0, 0x24F8, 0)
+        # kernel32 IAT at RVA 0x2480 (file 0x680): [0]=IsDebuggerPresent
+        struct.pack_into("<QQ", pe, 0x680, 0x2520, 0)
+
+        # Code at RVA 0x2000 (VA 0x140002000, file 0x200):
+        code = bytearray()
+        code += bytes.fromhex("4883ec48")                         # sub rsp, 0x48
+        # 1) call [0x140002480] (IsDebuggerPresent) -> must be 0
+        code += bytes.fromhex("48b88024004001000000ff10")         # mov rax, 0x140002480; call [rax]
+        code += bytes.fromhex("85c074054883c448c3")               # test eax, eax; jz +5; add rsp,0x48; ret
+        # 2) NtQueryInformationProcess(-1, 0x1E, rsp+0x38, 8, rsp+0x30) -> must return 0xC0000353
+        code += bytes.fromhex("48c7c1ffffffff")                   # mov rcx, -1
+        code += bytes.fromhex("ba1e000000")                       # mov edx, 0x1e
+        code += bytes.fromhex("4c8d442438")                       # lea r8, [rsp+0x38]
+        code += bytes.fromhex("41b908000000")                     # mov r9d, 8
+        code += bytes.fromhex("488d4424304889442420")             # lea rax, [rsp+0x30]; mov [rsp+0x20], rax
+        code += bytes.fromhex("48b86024004001000000ff10")         # mov rax, 0x140002460; call [rax]
+        code += bytes.fromhex("3d530300c074054883c448c3")         # cmp eax, 0xc0000353; je +5; add rsp,0x48; ret
+        # 3) NtSetInformationThread(-2, 0x11, 0, 1) -> invalid length MUST return 0xC0000004!
+        code += bytes.fromhex("48c7c1feffffff")                   # mov rcx, -2
+        code += bytes.fromhex("ba11000000")                       # mov edx, 0x11
+        code += bytes.fromhex("4d31c0")                           # xor r8, r8
+        code += bytes.fromhex("41b901000000")                     # mov r9d, 1
+        code += bytes.fromhex("48b86824004001000000ff10")         # mov rax, 0x140002468; call [rax]
+        code += bytes.fromhex("3d040000c074054883c448c3")         # cmp eax, 0xc0000004; je +5; add rsp,0x48; ret
+        # 4) NtSetInformationThread(-2, 0x11, 0, 0) -> valid call MUST return 0!
+        code += bytes.fromhex("48c7c1feffffff")                   # mov rcx, -2
+        code += bytes.fromhex("ba11000000")                       # mov edx, 0x11
+        code += bytes.fromhex("4d31c0")                           # xor r8, r8
+        code += bytes.fromhex("4d31c9")                           # xor r9, r9
+        code += bytes.fromhex("48b86824004001000000ff10")         # mov rax, 0x140002468; call [rax]
+        code += bytes.fromhex("85c074054883c448c3")               # test eax, eax; jz +5; add rsp,0x48; ret
+        # All checks passed -> unpack .text and jump to 0x140001000
+        code += bytes.fromhex("4883c448")                         # add rsp, 0x48
+        code += bytes.fromhex("48bf001000400100000048b8b899990000c39090488907ffe7")
+        pe[0x200:0x200 + len(code)] = code
+
+        packed = self.root / "syscall_stealth.exe"
+        packed.write_bytes(bytes(pe))
+        out, report = self.run_unpack(packed, "syscall_stealth_out")
+        self.assertEqual(report["status"], "sections-recovered")
+        self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
+        self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b899990000c3"))
+        uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
+        checks = set(uni.get("anti_checks", []))
+        self.assertIn("IsDebuggerPresent", checks)
+        self.assertIn("Syscall:ProcessDebugObjectHandle", checks)
+        self.assertIn("Syscall:ThreadHideFromDebugger", checks)
+
+    def test_imports_capabilities_and_rsrc_manifest_rcdata(self):
+        # Build a 2-section x64 PE: .text (RVA 0x1000, with import table) and .rsrc (RVA 0x2000)
+        pe = bytearray(0xA00)
+        pe[:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", pe, 0x84, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        struct.pack_into("<H", pe, 0x98, 0x20B)
+        struct.pack_into("<II", pe, 0xA8, 0x1000, 0x1000)
+        struct.pack_into("<QII", pe, 0xB0, 0x140000000, 0x1000, 0x200)
+        struct.pack_into("<II", pe, 0xD0, 0x3000, 0x200)
+        struct.pack_into("<H", pe, 0xDC, 3)
+        struct.pack_into("<I", pe, 0x104, 16)
+        # Import dir (index 1 at opt+112+8 = 0x110) -> RVA 0x1100, size 40
+        struct.pack_into("<II", pe, 0x110, 0x1100, 40)
+        # Resource dir (index 2 at opt+112+16 = 0x118) -> RVA 0x2000, size 0x400
+        struct.pack_into("<II", pe, 0x118, 0x2000, 0x400)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x188, b".text\0\0\0", 0x400, 0x1000, 0x400, 0x200, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", pe, 0x1B0, b".rsrc\0\0\0", 0x400, 0x2000, 0x400, 0x600, 0, 0, 0, 0, 0x40000040)
+        pe[0x200:0x206] = bytes.fromhex("b82a000000c3")
+
+        # Import descriptor at RVA 0x1100 (file off 0x300)
+        struct.pack_into("<IIIII", pe, 0x300, 0x1140, 0, 0, 0x1180, 0x1140)
+        pe[0x380:0x38D] = b"kernel32.dll\x00"
+        # Hint/Name entries at RVA 0x11A0, 0x11C0, 0x11E0
+        struct.pack_into("<QQQQ", pe, 0x340, 0x11A0, 0x11C0, 0x11E0, 0)
+        pe[0x3A0:0x3B4] = b"\x00\x00IsDebuggerPresent\x00"
+        pe[0x3C0:0x3D5] = b"\x00\x00WriteProcessMemory\x00"
+        pe[0x3E0:0x3F2] = b"\x00\x00DeviceIoControl\x00"
+
+        # Resource tree at .rsrc (RVA 0x2000, file off 0x600) with RT_RCDATA (10) & RT_MANIFEST (24)
+        rb = 0x600
+        # Root dir (2 ID entries: 10 -> 0x20, 24 -> 0x38)
+        struct.pack_into("<IIHHHH", pe, rb + 0x00, 0, 0, 0, 0, 0, 2)
+        struct.pack_into("<II", pe, rb + 0x10, 10, 0x80000020)
+        struct.pack_into("<II", pe, rb + 0x18, 24, 0x80000038)
+        # Type 10 name dir at +0x20 (ID 101 -> lang dir +0x50)
+        struct.pack_into("<IIHHHH", pe, rb + 0x20, 0, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", pe, rb + 0x30, 101, 0x80000050)
+        # Type 24 name dir at +0x38 (ID 1 -> lang dir +0x68)
+        struct.pack_into("<IIHHHH", pe, rb + 0x38, 0, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", pe, rb + 0x48, 1, 0x80000068)
+        # Lang dirs at +0x50 -> data entry +0x80, and +0x68 -> data entry +0x90
+        struct.pack_into("<IIHHHH", pe, rb + 0x50, 0, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", pe, rb + 0x60, 0x409, 0x80)
+        struct.pack_into("<IIHHHH", pe, rb + 0x68, 0, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", pe, rb + 0x78, 0x409, 0x90)
+
+        # Build a small valid ZIP blob for RT_RCDATA
+        zip_buf = self.root / "_rc.zip"
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("cfg.txt", "hello rcdata")
+        zip_bytes = zip_buf.read_bytes()
+        manifest_bytes = b'<assembly><requestedExecutionLevel level="requireAdministrator" uiAccess="false"/></assembly>'
+
+        # Place data blobs inside .rsrc at +0xC0 and +0x200
+        struct.pack_into("<IIII", pe, rb + 0x80, 0x2000 + 0xC0, len(zip_bytes), 0, 0)
+        struct.pack_into("<IIII", pe, rb + 0x90, 0x2000 + 0x200, len(manifest_bytes), 0, 0)
+        pe[rb + 0xC0:rb + 0xC0 + len(zip_bytes)] = zip_bytes
+        pe[rb + 0x200:rb + 0x200 + len(manifest_bytes)] = manifest_bytes
+
+        sample = self.root / "imp_res.exe"
+        sample.write_bytes(bytes(pe))
+        out, report = self.run_unpack(sample, "imp_res_out", "--no-backends")
+        self.assertIn("kernel32.dll", report["imports"])
+        tags = {c["tag"] for c in report["capabilities"]}
+        self.assertIn("Process Injection", tags)
+        self.assertIn("Kernel / Driver Loading", tags)
+        self.assertIn("Anti-Debug / Anti-VM", tags)
+        self.assertEqual(report["resources"]["manifest"]["uac_level"], "requireAdministrator")
+        self.assertEqual(report["resources"]["rcdata"][0]["format"], "zip")
+        self.assertTrue((out / report["resources"]["rcdata"][0]["path"]).is_file())
+
+    def test_stack_and_xorstr_string_recovery(self):
+        pe = pe_fixture()
+        # Inline movabs xorstr pair: "api.test.local\x00\x00" split into 2x 8-byte blocks
+        k1 = 0xA1B2C3D4E5F60718
+        k2 = 0x1122334455667788
+        c1 = int.from_bytes(b"api.test", "little") ^ k1
+        c2 = int.from_bytes(b".local\x00\x00", "little") ^ k2
+        code = (
+            b"\x48\xb8" + struct.pack("<Q", c1)
+            + b"\x48\xb9" + struct.pack("<Q", k1)
+            + b"\x48\xba" + struct.pack("<Q", c2)
+            + b"\x48\xbb" + struct.pack("<Q", k2)
+            + b"\x90" * 64
+            # Stack string: mov dword [rsp+0x20], "stac"; mov dword [rsp+0x24], "kstr"
+            + b"\xc7\x44\x24\x20stac"
+            + b"\xc7\x44\x24\x24kstr"
+            + b"\xc3"
+        )
+        pe[0x200:0x200 + len(code)] = code
+        sample = self.root / "xorstr_sample.exe"
+        sample.write_bytes(bytes(pe))
+        out, report = self.run_unpack(sample, "xorstr_out", "--no-backends")
+        vals = {item["value"] for item in report.get("recovered_strings", ())}
+        self.assertIn("api.test.local", vals)
+        self.assertIn("stackstr", vals)
+        ida_script = (out / "annotations" / "apply_ida.py").read_text(encoding="utf-8")
+        self.assertIn("api.test.local", ida_script)
+
+    def test_diff_mode_and_yara_option(self):
+        old_pe = self.root / "v1.exe"
+        old_pe.write_bytes(pe_fixture())
+        old_out, _ = self.run_unpack(old_pe, "diff_v1", "--no-backends")
+
+        new_bytes = bytearray(pe_fixture())
+        new_bytes[0x240:0x260] = b"https://new.example.invalid/v2\x00".ljust(32, b"\x00")
+        new_pe = self.root / "v2.exe"
+        new_pe.write_bytes(bytes(new_bytes))
+
+        yar_file = self.root / "test.yar"
+        yar_file.write_text('rule TestEndpoint { strings: $a = "new.example.invalid" condition: $a }\n', encoding="utf-8")
+        new_out, new_rep = self.run_unpack(new_pe, "diff_v2", "--no-backends", "--yara", yar_file)
+        self.assertIn(new_rep["yara"]["status"], ("completed", "skipped"))
+        if new_rep["yara"]["status"] == "completed":
+            self.assertEqual(new_rep["yara_matches"][0]["rule"], "TestEndpoint")
+
+        diff_out = self.root / "diff_res"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "unpack.py"), "--diff", str(old_out), str(new_out), "-o", str(diff_out)],
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        diff_data = json.loads((diff_out / "diff.json").read_text(encoding="utf-8"))
+        self.assertFalse(diff_data["identical_sha256"])
+        self.assertIn("https://new.example.invalid/v2", diff_data["iocs"]["urls"]["added"])
+        self.assertTrue((diff_out / "diff.md").is_file())
+
     def test_automatic_vmprotect_sidecar(self):
         self.source.write_bytes(pe_fixture(b".vmp0"))
         producer = self.source.with_name(f"{self.source.stem}_unpacked")

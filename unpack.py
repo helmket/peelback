@@ -14,6 +14,7 @@ import tempfile
 import zlib
 
 import unpack_backends
+import unpack_diff
 import unpack_dotnet
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
@@ -23,6 +24,7 @@ from unpack_formats import (
 import unpack_triage
 import unpack_unicorn
 import unpack_wrappers
+import unpack_yara
 
 
 MAX_INPUT = 512 * 1024 * 1024
@@ -580,7 +582,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
         try:
             uni_timeout = min(opts.backend_timeout, 45) if automatic else opts.backend_timeout
             uni_dir = stage / "backends" / "unicorn"
-            u_mapped, u_rebuilt, u_oep, u_artifacts = unpack_unicorn.run_unicorn_unpack(
+            u_mapped, u_rebuilt, u_oep, u_artifacts, u_extra = unpack_unicorn.run_unicorn_unpack(
                 data, original, path.name, uni_dir, timeout=uni_timeout
             )
         except (FormatError, OSError) as exc:
@@ -590,6 +592,10 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
                 uni_record.update(status="failed", error=str(exc))
         else:
             uni_record.update(status="completed", oep_rva=u_oep, artifacts=u_artifacts)
+            if u_extra.get("veh_handlers"):
+                uni_record["veh_handlers"] = u_extra["veh_handlers"]
+            if u_extra.get("anti_checks"):
+                uni_record["anti_checks"] = u_extra["anti_checks"]
             dump = uni_dir / "rebuilt.exe"
             dump_data = u_mapped
             lifted_image = u_rebuilt
@@ -692,10 +698,28 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
             "source_offset": region.offset, **write_artifact(stage, filename, blob),
         })
 
-    # Triage: section entropies, runtime/packer fingerprints, overlay/PyInstaller/ASAR wrappers, .NET metadata
+    # Triage: section entropies, fingerprints, imports/capabilities, .rsrc, Authenticode, wrappers, .NET
     sec_stats = unpack_triage.section_entropies(data, original)
     report["section_entropies"] = sec_stats
     report["fingerprints"] = unpack_triage.fingerprint_pe(data, original, regions, sec_stats)
+    try:
+        imp_pe = PE.parse(lifted_image) if lifted_image is not None else original
+        imp_blob = lifted_image if lifted_image is not None else data
+    except FormatError:
+        imp_pe, imp_blob = original, data
+    imports = unpack_triage.parse_pe_imports(imp_blob, imp_pe)
+    if imports:
+        report["imports"] = imports
+        caps = unpack_triage.tag_capabilities(imports)
+        if caps:
+            report["capabilities"] = caps
+    pe_res = unpack_triage.parse_pe_resources(data, original, stage=stage, warnings=warnings)
+    if pe_res:
+        report["resources"] = pe_res
+    if original.certificate_size:
+        auth = unpack_triage.inspect_authenticode(data, original)
+        if auth:
+            report["authenticode"] = auth
     wrappers = unpack_wrappers.inspect_pe_overlay(data, original, stage, warnings)
     if wrappers:
         report["wrappers"] = wrappers
@@ -707,6 +731,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     keys = dict.fromkeys([0, 0xA7] + opts.xor_key)
     managed_images = [(original, data, None)]
     drivers = []
+    yara_targets = [(path.name, data)] + [(f"section:{r.section}", blob) for r, _, blob in recovered]
     if original.subsystem == 1:
         drivers.append({"origin": "input", **unpack_triage.inspect_driver_pe(data, original, digest)})
     for embedded, blob, item in pe_candidates(regions, keys):
@@ -717,6 +742,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
             drv_path = f"drivers/rva-{item['rva']:08x}.sys"
             art = write_artifact(stage, drv_path, blob)
             item["extracted_path"] = art["path"]
+            yara_targets.append((drv_path, blob))
             drivers.append({
                 "origin": "embedded", "rva": item["rva"], "xor_key": item["xor_key"],
                 "path": art["path"], **unpack_triage.inspect_driver_pe(blob, embedded, item["sha256"]),
@@ -768,6 +794,16 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True):
     ]
     report["packer_section_indicators"] = indicators
     report["iocs"] = unpack_triage.extract_iocs(regions, xor_keys=tuple(k for k in keys if k))
+    rec_strings = unpack_triage.recover_stack_and_xorstr_strings(regions)
+    if rec_strings:
+        report["recovered_strings"] = rec_strings
+    yara_res = unpack_yara.scan_targets(yara_targets, explicit_path=opts.yara)
+    if yara_res is not None:
+        report["yara"] = yara_res
+        if yara_res.get("matches"):
+            report["yara_matches"] = yara_res["matches"]
+        if yara_res.get("status") == "skipped" and opts.yara:
+            warnings.append(yara_res["reason"])
     report["annotations"] = unpack_triage.export_re_scripts(stage, report)
     unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None
     report["status"] = ("partial" if report["sections_without_file_data"] or unrecovered else
@@ -916,9 +952,12 @@ def address(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="executable, archive, stream, or encoded file")
+    parser.add_argument("input", nargs="?", type=Path, help="executable, archive, stream, encoded file, or directory")
     parser.add_argument("-o", "--output", type=Path, required=True,
                         help="new directory for the extracted data and report")
+    parser.add_argument("--diff", nargs=2, type=Path, metavar=("OLD", "NEW"),
+                        help="compare two existing report.json files or unpacker output directories")
+    parser.add_argument("--yara", type=Path, help="YARA rule file or directory of .yar/.yara rules")
     parser.add_argument("--dump", type=Path, help="existing analysis image for this PE")
     parser.add_argument("--dump-layout", choices=("file", "mapped"), default="file",
                         help="section data indexed by file offsets or RVAs")
@@ -946,6 +985,11 @@ def main():
     parser.add_argument("--vmpunpack-output", type=Path, help="import vmpunpack's output from Windows")
     parser.add_argument("--ilspy", type=Path, help="path to the ilspycmd executable for .NET decompilation")
     opts = parser.parse_args()
+    if opts.diff:
+        if opts.input is not None:
+            parser.error("--diff cannot be combined with a positional input path")
+    elif opts.input is None:
+        parser.error("the following arguments are required: input")
     if opts.dump_layout == "mapped" and not opts.dump:
         parser.error("--dump-layout mapped requires --dump")
     if not 1 <= opts.max_depth <= 16:
@@ -993,6 +1037,22 @@ def main():
             password = password.rstrip(b"\r\n")
         forced = ("xor" if opts.decode_xor is not None else
                   opts.format if opts.format != "auto" else None)
+
+        if opts.diff:
+            diff_obj = unpack_diff.diff_reports(opts.diff[0], opts.diff[1])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".unpack-", dir=output.parent) as temporary:
+                stage = Path(temporary) / "result"
+                stage.mkdir()
+                (stage / "diff.json").write_text(json.dumps(diff_obj, indent=2) + "\n", encoding="utf-8")
+                (stage / "diff.md").write_text(unpack_diff.render_diff_markdown(diff_obj), encoding="utf-8")
+                if output.exists() or output.is_symlink():
+                    raise FormatError("Output directory already exists")
+                stage.rename(output)
+            print(f"diff: identical_sha256={diff_obj['identical_sha256']}")
+            print(output / "diff.json")
+            print(output / "diff.md")
+            return 0
 
         if opts.input.is_dir():
             if opts.dump or opts.backend:

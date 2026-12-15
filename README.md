@@ -16,14 +16,17 @@ macOS Terminal
 ```sh
 python3 unpack.py sample.zip -o recovery/archive
 python3 unpack.py sample.exe -o recovery/pe
+python3 unpack.py sample.exe --yara rules/ -o recovery/yara
+python3 unpack.py --diff recovery/old recovery/new -o recovery/diff
 ```
 
-Each run writes to a new output directory with both `report.json` and a human-readable `summary.md`. Pass a directory instead of a file to run batch mode across all files inside it.
+Each run writes to a new output directory with both `report.json` and a human-readable `summary.md`. Pass a directory instead of a file to run batch mode across all files inside it, or pass `--diff OLD NEW -o OUT` to compare two reports/directories and generate `diff.json` + `diff.md`.
 
 The core automatically detects and unpacks:
 - **Archives & bundlers:** ZIP, TAR, GZip, bzip2, XZ, zlib, LZMA, Electron `.asar` (standalone or PE overlay), PyInstaller `MEI` overlays, RAR, and 7z (`libarchive` checked automatically on system and Homebrew paths, or pass `--libarchive`).
 - **Encodings & packers:** Base64, hex, UPX (auto-detected via `PATH` or `--upx`), PE overlays, and single-byte XOR (`--decode-xor` / `--xor-key`).
-- **PE triage & .NET:** Section entropies, compiler/packer fingerprints, IOCs (URLs, IPv4s, Windows devices/pipes, registry keys, PDBs), embedded kernel driver (`.sys`) carving with BYOVD/LOLDrivers flagging, ECMA-335 `.NET` metadata & `Costura.Fody` compressed assembly extraction, IDA/Ghidra annotation scripts (`annotations/apply_ida.py`, `annotations/apply_ghidra.py`), and aligned `images/rebuilt.exe` exports from mapped dumps.
+- **PE triage, resources & .NET:** Section entropies, compiler/packer fingerprints, PE import parsing & behavioral capability tagging, `.rsrc` UAC manifest + `RT_RCDATA` blob carving, Authenticode certificate signer extraction (top-level PEs and carved drivers), IOCs (URLs, IPv4s, Windows devices/pipes, registry keys, PDBs), static inline `xorstr` (`movabs`+XOR) & stack-string recovery, embedded kernel driver (`.sys`) carving with BYOVD/LOLDrivers flagging, ECMA-335 `.NET` metadata & `Costura.Fody` compressed assembly extraction, optional YARA scanning (`--yara <path>` or auto-loaded `rules/*.yar`), IDA/Ghidra annotation scripts (`annotations/apply_ida.py`, `annotations/apply_ghidra.py`), and aligned `images/rebuilt.exe` exports from mapped dumps.
+- **Hardened offline Unicorn x64 sandbox:** Emulates a bare-metal Windows 10 22H2 (19045) environment with clean TEB/PEB/LDR/HEAP/`KUSER_SHARED_DATA`, bare-metal Intel `CPUID` leaves (zeroed hypervisor leaf `0x40000000`, cleared hypervisor bit), clean SMBIOS, zeroed debug registers (`DR0..DR7`), unified `ntdll.dll` `Nt*`/`Zw*` syscall stubs with exact Windows validation semantics (`ProcessDebugObjectHandle`, `ThreadHideFromDebugger`, `SystemProcessInformation`, `DebugObject`), VEH handler tracking, and anti-environment check telemetry.
 
 ## Optional PE backends
 

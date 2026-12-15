@@ -6,7 +6,11 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import struct
+import subprocess
+
+from unpack_formats import detect_format
 
 
 MAX_IOC_ITEMS = 128
@@ -37,7 +41,9 @@ NOISY_URL_DOMAINS = (
     "ns.adobe.com", "www.aiim.org", "docs.microsoft.com", "learn.microsoft.com",
     "crl.microsoft.com", "ocsp.digicert.com", "crl3.digicert.com", "crl4.digicert.com",
     "cacerts.digicert.com", "www.digicert.com", "crl.globalsign.", "ocsp.globalsign.",
-    "www.microsoft.com/pki", "qt.io", "m3.material.io", "mozilla.org",
+    "crl.verisign.com", "ocsp.verisign.com", "logo.verisign.com", "csc3-2010-",
+    "crl.thawte.com", "ocsp.thawte.com", "ts-aia.ws.symantec.com", "ts-crl.ws.symantec.com",
+    "ts-ocsp.ws.symantec.com", "www.microsoft.com/pki", "qt.io", "m3.material.io", "mozilla.org",
 )
 
 # Defensive triage catalog of well-known vulnerable BYOVD drivers (LOLDrivers / CVEs).
@@ -71,6 +77,54 @@ KNOWN_BYOVD_MARKERS = (
     ("ene", ("ene.sys", "eneio64.sys", "glckio2.sys"), "ENE Tech I/O driver (BYOVD)"),
     ("procexp", ("procexp152.sys", "\\device\\procexp"), "Process Explorer driver (BYOVD)"),
     ("zemana", ("zam64.sys", "zamguard64.sys"), "Zemana AntiMalware driver (BYOVD)"),
+)
+
+CAPABILITY_RULES = (
+    ("Process Injection", {
+        "writeprocessmemory", "virtualallocex", "createremotethread", "createremotethreadex",
+        "ntmapviewofsection", "zwmapviewofsection", "ntunmapviewofsection", "queueuserapc",
+        "setthreadcontext", "ntwritevirtualmemory", "zwwritevirtualmemory", "ntcreatethreadex",
+    }),
+    ("Kernel / Driver Loading", {
+        "createservicea", "createservicew", "startservicea", "startservicew",
+        "openscmanagera", "openscmanagerw", "ntloaddriver", "zwloaddriver",
+        "deviceiocontrol", "changeserviceconfiga", "changeserviceconfigw",
+    }),
+    ("Kernel Memory / Hardware I/O", {
+        "mmmapiospace", "mmmapiospaceex", "mmcopyvirtualmemory", "mmcopymemory",
+        "iocreatedevice", "iocreatesymboliclink", "obregistercallbacks",
+        "pssetcreateprocessnotifyroutine", "halgetbusdatabyoffset",
+    }),
+    ("Anti-Debug / Anti-VM", {
+        "isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess",
+        "zwqueryinformationprocess", "ntsetinformationthread", "zwsetinformationthread",
+        "addvectoredexceptionhandler", "getsystemfirmwaretable", "outputdebugstringa",
+        "outputdebugstringw", "ntquerysysteminformation", "zwquerysysteminformation",
+    }),
+    ("Screen / Input Capture", {
+        "bitblt", "getdc", "getdesktopwindow", "getasynckeystate", "setwindowshookexa",
+        "setwindowshookexw", "sendinput", "mouse_event", "keybd_event",
+    }),
+    ("DPAPI / Credential Access", {
+        "cryptunprotectdata", "credenumeratea", "credenumeratew",
+        "lsaretrieveprivatedata", "ncryptdecrypt",
+    }),
+    ("TPM / UEFI Firmware", {
+        "tbsi_context_create", "getfirmwareenvironmentvariablew",
+        "getfirmwareenvironmentvariableexw", "enumsystemfirmwaretables",
+    }),
+    ("Networking / HTTP", {
+        "internetopena", "internetopenw", "internetconnecta", "internetconnectw",
+        "httpopenrequesta", "httpopenrequestw", "winhttpopen", "winhttpconnect",
+        "wsastartup", "connect", "send", "recv", "urldownloadtofilea", "urldownloadtofilew",
+    }),
+    ("Registry Persistence", {
+        "regsetvalueexa", "regsetvalueexw", "regcreatekeyexa", "regcreatekeyexw", "ntsetvaluekey",
+    }),
+    ("Process Enumeration", {
+        "createtoolhelp32snapshot", "process32firstw", "process32nextw",
+        "enumprocesses", "openprocess",
+    }),
 )
 
 
@@ -161,8 +215,415 @@ def extract_version_strings(blob):
     return fields
 
 
+def _pe_data_directory(data, pe, index):
+    if len(data) < 0x40:
+        return 0, 0
+    nt = struct.unpack_from("<I", data, 0x3C)[0]
+    opt = nt + 24
+    opt_size = struct.unpack_from("<H", data, nt + 20)[0]
+    magic = struct.unpack_from("<H", data, opt)[0]
+    dd_off = 112 if magic == 0x20B else 96
+    if opt_size < dd_off + (index + 1) * 8:
+        return 0, 0
+    num_dirs = struct.unpack_from("<I", data, opt + dd_off - 4)[0]
+    if index >= num_dirs:
+        return 0, 0
+    return struct.unpack_from("<II", data, opt + dd_off + index * 8)
+
+
+def parse_pe_imports(data, pe):
+    """Parse IMAGE_DIRECTORY_ENTRY_IMPORT for PE32 and PE32+ without external libraries."""
+    imp_rva, imp_size = _pe_data_directory(data, pe, 1)
+    if not imp_rva or imp_size < 20:
+        return {}
+    imp_off = pe.file_offset(imp_rva, 20)
+    if imp_off is None:
+        return {}
+    nt = struct.unpack_from("<I", data, 0x3C)[0]
+    is_64 = struct.unpack_from("<H", data, nt + 24)[0] == 0x20B
+    thunk_size = 8 if is_64 else 4
+    thunk_fmt = "<Q" if is_64 else "<I"
+    ord_flag = (1 << 63) if is_64 else (1 << 31)
+
+    imports = {}
+    pos = imp_off
+    dll_count = 0
+    while pos + 20 <= len(data) and dll_count < 128:
+        orig_first, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, pos)
+        pos += 20
+        if not name_rva and not first_thunk:
+            break
+        name_off = pe.file_offset(name_rva, 1)
+        if name_off is None:
+            continue
+        dll = data[name_off:name_off + 128].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        if not dll:
+            continue
+        dll_count += 1
+        funcs = imports.setdefault(dll, [])
+        t_rva = orig_first or first_thunk
+        t_off = pe.file_offset(t_rva, thunk_size)
+        seen = set(funcs)
+        idx = 0
+        while t_off is not None and t_off + thunk_size <= len(data) and idx < 1024:
+            val = struct.unpack_from(thunk_fmt, data, t_off)[0]
+            if not val:
+                break
+            if val & ord_flag:
+                fn = f"Ordinal#{val & 0xFFFF}"
+            else:
+                h_off = pe.file_offset(val & 0x7FFFFFFF, 3)
+                if h_off is None:
+                    fn = ""
+                else:
+                    fn = data[h_off + 2:h_off + 130].split(b"\x00", 1)[0].decode("ascii", "ignore")
+            if fn and fn not in seen:
+                seen.add(fn)
+                funcs.append(fn)
+            t_off += thunk_size
+            idx += 1
+    return imports
+
+
+def tag_capabilities(imports):
+    """Map imported Win32/NT/kernel APIs to high-signal behavioral capability tags."""
+    if not imports:
+        return []
+    fn_map = {}
+    for dll, funcs in imports.items():
+        for fn in funcs:
+            fn_map.setdefault(fn.lower(), f"{dll}!{fn}")
+    found = []
+    for label, api_set in CAPABILITY_RULES:
+        hits = sorted(fn_map[api] for api in api_set if api in fn_map)
+        if hits:
+            found.append({"tag": label, "apis": hits[:12]})
+    return found
+
+
+def parse_pe_resources(data, pe, stage=None, warnings=None):
+    """Walk the PE .rsrc directory to extract UAC manifests (RT_MANIFEST) and RT_RCDATA blobs."""
+    res_rva, res_size = _pe_data_directory(data, pe, 2)
+    if not res_rva or res_size < 16:
+        return {}
+    res_base = pe.file_offset(res_rva, 16)
+    if res_base is None:
+        return {}
+
+    def read_dir(rel_off):
+        pos = res_base + rel_off
+        if pos < 0 or pos + 16 > len(data):
+            return []
+        _, _, _, _, n_named, n_id = struct.unpack_from("<IIHHHH", data, pos)
+        total = min(n_named + n_id, 256)
+        entries = []
+        cur = pos + 16
+        for _ in range(total):
+            if cur + 8 > len(data):
+                break
+            name_or_id, off_data = struct.unpack_from("<II", data, cur)
+            cur += 8
+            is_dir = bool(off_data & 0x80000000)
+            target = off_data & 0x7FFFFFFF
+            if name_or_id & 0x80000000:
+                s_off = res_base + (name_or_id & 0x7FFFFFFF)
+                if 0 <= s_off and s_off + 2 <= len(data):
+                    slen = struct.unpack_from("<H", data, s_off)[0]
+                    raw_s = data[s_off + 2:s_off + 2 + min(slen, 64) * 2]
+                    label = raw_s.decode("utf-16le", "ignore") or f"name_{name_or_id & 0x7FFFFFFF}"
+                else:
+                    label = f"name_{name_or_id & 0x7FFFFFFF}"
+            else:
+                label = name_or_id
+            entries.append((label, is_dir, target))
+        return entries
+
+    def read_data_entry(rel_off):
+        pos = res_base + rel_off
+        if pos < 0 or pos + 16 > len(data):
+            return None
+        d_rva, d_size, _, _ = struct.unpack_from("<IIII", data, pos)
+        if not d_size or d_size > 32 * 1024 * 1024:
+            return None
+        d_off = pe.file_offset(d_rva, d_size)
+        if d_off is None:
+            return None
+        return data[d_off:d_off + d_size]
+
+    manifest_info = None
+    rcdata_items = []
+    rcdata_bytes = 0
+
+    for type_id, is_dir, type_off in read_dir(0):
+        if not is_dir or type_id not in (10, 24):
+            continue
+        for item_id, is_dir2, item_off in read_dir(type_off):
+            if not is_dir2:
+                continue
+            for lang_id, is_dir3, data_off in read_dir(item_off):
+                if is_dir3:
+                    continue
+                blob = read_data_entry(data_off)
+                if not blob:
+                    continue
+                if type_id == 24 and manifest_info is None:
+                    text = blob.decode("utf-8-sig", "ignore")
+                    if "\x00" in text[:64]:
+                        text = blob.decode("utf-16le", "ignore")
+                    lvl_m = re.search(r'level\s*=\s*["\']([^"\']+)["\']', text)
+                    ui_m = re.search(r'uiAccess\s*=\s*["\']([^"\']+)["\']', text)
+                    manifest_info = {
+                        "uac_level": lvl_m.group(1) if lvl_m else None,
+                        "ui_access": ui_m.group(1) if ui_m else None,
+                        "size": len(blob),
+                    }
+                    if stage is not None:
+                        m_path = stage / "resources" / "manifest.xml"
+                        m_path.parent.mkdir(parents=True, exist_ok=True)
+                        m_path.write_bytes(blob)
+                        manifest_info["path"] = "resources/manifest.xml"
+                elif type_id == 10 and len(blob) >= 64 and len(rcdata_items) < 32 and rcdata_bytes + len(blob) <= 32 * 1024 * 1024:
+                    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(item_id))[:48] or "blob"
+                    rec = {
+                        "id": str(item_id),
+                        "size": len(blob),
+                        "sha256": sha256(blob).hexdigest(),
+                        "format": detect_format(blob),
+                    }
+                    if stage is not None:
+                        rel = f"resources/rcdata-{len(rcdata_items):02d}-{safe_id}.bin"
+                        p = stage / rel
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_bytes(blob)
+                        rec["path"] = rel
+                    rcdata_items.append(rec)
+                    rcdata_bytes += len(blob)
+
+    out = {}
+    if manifest_info:
+        out["manifest"] = manifest_info
+    if rcdata_items:
+        out["rcdata"] = rcdata_items
+    return out
+
+
+def _extract_asn1_oid_strings(der, oid_bytes):
+    """Tiny pure-Python fallback to pull UTF8String/PrintableString values following an ASN.1 OID."""
+    vals = []
+    pos = 0
+    while True:
+        idx = der.find(oid_bytes, pos)
+        if idx < 0:
+            break
+        pos = idx + len(oid_bytes)
+        if pos + 2 > len(der):
+            break
+        tag = der[pos]
+        if tag in (0x0C, 0x13, 0x14, 0x16, 0x1E):  # UTF8, Printable, T61, IA5, BMP
+            ln = der[pos + 1]
+            start = pos + 2
+            if ln & 0x80:
+                nbytes = ln & 0x7F
+                if nbytes == 0 or nbytes > 2 or start + nbytes > len(der):
+                    continue
+                ln = int.from_bytes(der[start:start + nbytes], "big")
+                start += nbytes
+            if start + ln <= len(der) and 1 <= ln <= 160:
+                raw = der[start:start + ln]
+                text = raw.decode("utf-16be" if tag == 0x1E else "utf-8", "ignore").strip()
+                if text and text not in vals:
+                    vals.append(text)
+    return vals
+
+
+def inspect_authenticode(blob, pe):
+    """Extract Authenticode signer CN / issuer / validity from IMAGE_DIRECTORY_ENTRY_SECURITY."""
+    blob = bytes(blob)
+    cert_off, cert_size = _pe_data_directory(blob, pe, 4)
+    if not cert_off or cert_size < 16 or cert_off + cert_size > len(blob):
+        return None
+    dw_len, w_rev, w_type = struct.unpack_from("<IHH", blob, cert_off)
+    if dw_len < 16 or cert_off + dw_len > len(blob):
+        dw_len = cert_size
+    pkcs7 = blob[cert_off + 8:cert_off + dw_len]
+    if not pkcs7 or pkcs7[0] != 0x30:
+        return None
+
+    info = {"revision": w_rev, "type": w_type, "size": dw_len, "certificates": []}
+    openssl = shutil.which("openssl")
+    if openssl:
+        try:
+            proc = subprocess.run(
+                [openssl, "pkcs7", "-inform", "DER", "-print_certs", "-text", "-noout"],
+                input=pkcs7, capture_output=True, timeout=5, check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                txt = proc.stdout.decode("utf-8", "replace")
+                blocks = txt.split("Certificate:")[1:]
+                for blk in blocks[:8]:
+                    subj_m = re.search(r"Subject:\s*(.+)", blk)
+                    iss_m = re.search(r"Issuer:\s*(.+)", blk)
+                    nb_m = re.search(r"Not Before\s*:\s*(.+)", blk)
+                    na_m = re.search(r"Not After\s*:\s*(.+)", blk)
+                    subj = subj_m.group(1).strip() if subj_m else ""
+                    iss = iss_m.group(1).strip() if iss_m else ""
+                    cn_m = re.search(r"CN\s*=\s*([^,/\n]+)", subj)
+                    info["certificates"].append({
+                        "cn": cn_m.group(1).strip() if cn_m else subj[:80],
+                        "subject": subj,
+                        "issuer": iss,
+                        "not_before": nb_m.group(1).strip() if nb_m else None,
+                        "not_after": na_m.group(1).strip() if na_m else None,
+                    })
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not info["certificates"]:
+        # Pure-Python ASN.1 OID fallback (2.5.4.3 CommonName, 2.5.4.10 Organization)
+        cns = _extract_asn1_oid_strings(pkcs7, b"\x06\x03\x55\x04\x03")
+        orgs = _extract_asn1_oid_strings(pkcs7, b"\x06\x03\x55\x04\x0a")
+        for cn in cns[:8]:
+            info["certificates"].append({"cn": cn, "subject": cn, "issuer": None, "not_before": None, "not_after": None})
+        if orgs:
+            info["organizations"] = orgs[:8]
+
+    if info["certificates"]:
+        # Prefer the leaf code-signing certificate over CA / timestamping authorities
+        issuers = {c.get("issuer") for c in info["certificates"] if c.get("issuer")}
+        ca_words = ("authority", "root", "ca", "timestamp", "time stamping", "verisign", "digicert", "symantec", "globalsign", "sectigo")
+        leaf = next(
+            (c for c in info["certificates"]
+             if c.get("subject") not in issuers and not any(w in (c.get("cn") or "").lower() for w in ca_words)),
+            None,
+        ) or next(
+            (c for c in info["certificates"] if c.get("subject") not in issuers),
+            info["certificates"][0],
+        )
+        info["signer_cn"] = leaf["cn"]
+    return info
+
+
+def _is_printable_ascii(buf):
+    return bool(buf) and all(0x20 <= b <= 0x7E or b in (0x09, 0x0A, 0x0D) for b in buf)
+
+
+def _decode_chunk_ascii(raw8):
+    stripped = raw8.rstrip(b"\x00")
+    if not stripped or len(stripped) < 2:
+        return None
+    if not _is_printable_ascii(stripped):
+        return None
+    return stripped.decode("ascii")
+
+
+def recover_stack_and_xorstr_strings(regions, max_items=256):
+    """Static recovery of inline movabs-XOR (xorstr) strings and plain ASCII stack strings."""
+    found = []
+    seen = set()
+    scanned = 0
+    movabs_re = re.compile(rb"[\x48\x49][\xb8-\xbf](.{8})", re.DOTALL)
+    stack_dword_re = re.compile(rb"\xc7(?:\x44\x24(.)|\x45(.))(.{4})", re.DOTALL)
+    stack_byte_re = re.compile(rb"\xc6(?:\x44\x24(.)|\x45(.))(.)", re.DOTALL)
+
+    for region in regions:
+        if scanned >= 16 * 1024 * 1024 or len(found) >= max_items:
+            break
+        blob = region.data[:min(len(region.data), 16 * 1024 * 1024 - scanned)]
+        scanned += len(blob)
+
+        # Pass A: Inline movabs + 64-bit XOR (JM_XORSTR / bswap+xorps patterns)
+        hits = [(m.start(), struct.unpack("<Q", m.group(1))[0]) for m in movabs_re.finditer(blob)]
+        clusters = []
+        cur = []
+        for off, val in hits:
+            if not cur or off - cur[-1][0] <= 64:
+                cur.append((off, val))
+            else:
+                if len(cur) >= 2:
+                    clusters.append(cur)
+                cur = [(off, val)]
+        if len(cur) >= 2:
+            clusters.append(cur)
+
+        for cluster in clusters:
+            if len(found) >= max_items:
+                break
+            vals = [v for _, v in cluster]
+            start_off = cluster[0][0]
+            # Try adjacent pairs (ct, key) and split halves (ct[0..k-1], key[0..k-1])
+            n = len(vals)
+            best = None
+            if n >= 2 and n % 2 == 0:
+                half = n // 2
+                for mode in ("interleaved", "split", "bswap-split"):
+                    parts = []
+                    ok = True
+                    for i in range(half):
+                        if mode == "interleaved":
+                            ct, key = vals[2 * i], vals[2 * i + 1]
+                            x = (ct ^ key).to_bytes(8, "little")
+                        elif mode == "split":
+                            ct, key = vals[i], vals[half + i]
+                            x = (ct ^ key).to_bytes(8, "little")
+                        else:
+                            ct = int.from_bytes(vals[i].to_bytes(8, "little"), "big")
+                            key = vals[half + i]
+                            x = (ct ^ key).to_bytes(8, "little")
+                        dec = _decode_chunk_ascii(x)
+                        if dec is None:
+                            ok = False
+                            break
+                        parts.append(dec)
+                    if ok:
+                        s = "".join(parts).strip()
+                        if len(s) >= 5 and len(set(s)) >= 3 and any(c.isalnum() for c in s):
+                            best = (mode, s)
+                            break
+            if best:
+                method, s = best
+                key_dedup = (region.section, s)
+                if key_dedup not in seen:
+                    seen.add(key_dedup)
+                    found.append({
+                        "section": region.section,
+                        "rva": region.rva + start_off,
+                        "method": f"xorstr-{method}",
+                        "value": s[:200],
+                    })
+
+        # Pass B: Plain ASCII stack-string builders (mov dword/byte ptr [rsp/rbp+disp], imm)
+        for regex, stride, tag in ((stack_dword_re, 4, "stack-dword"), (stack_byte_re, 1, "stack-byte")):
+            writes = []
+            for m in regex.finditer(blob):
+                disp_b = m.group(1) if m.group(1) is not None else m.group(2)
+                disp = struct.unpack("<b", disp_b)[0]
+                imm = m.group(3)
+                if _is_printable_ascii(imm.rstrip(b"\x00")):
+                    writes.append((m.start(), disp, imm))
+            i = 0
+            while i < len(writes) and len(found) < max_items:
+                run = [writes[i]]
+                j = i + 1
+                while j < len(writes) and writes[j][0] - run[-1][0] <= 16 and writes[j][1] == run[-1][1] + stride:
+                    run.append(writes[j])
+                    j += 1
+                raw = b"".join(w[2] for w in run).rstrip(b"\x00")
+                if len(raw) >= 5 and _is_printable_ascii(raw):
+                    s = raw.decode("ascii").strip()
+                    if len(s) >= 5 and len(set(s)) >= 3 and any(c.isalpha() for c in s) and (region.section, s) not in seen:
+                        seen.add((region.section, s))
+                        found.append({
+                            "section": region.section,
+                            "rva": region.rva + run[0][0],
+                            "method": tag,
+                            "value": s[:200],
+                        })
+                i = j
+    return found
+
+
 def inspect_driver_pe(blob, pe, digest):
-    """Extract kernel driver metadata and check known BYOVD families."""
+    """Extract kernel driver metadata, Authenticode signer info, and check known BYOVD families."""
     blob = bytes(blob)
     nt = struct.unpack_from("<I", blob, 0x3C)[0]
     timestamp = struct.unpack_from("<I", blob, nt + 8)[0]
@@ -171,6 +632,7 @@ def inspect_driver_pe(blob, pe, digest):
     except (OverflowError, OSError, ValueError):
         compiled_utc = None
     version_info = extract_version_strings(blob)
+    auth = inspect_authenticode(blob, pe) if pe.certificate_size else None
     pdbs = sorted({
         m.group(1).decode("utf-8", "replace")
         for m in PDB_RE.finditer(blob)
@@ -201,6 +663,7 @@ def inspect_driver_pe(blob, pe, digest):
         "compiled_utc": compiled_utc,
         "signed": bool(pe.certificate_size),
         "certificate_size": pe.certificate_size,
+        "authenticode": auth,
         "version_info": version_info,
         "pdbs": pdbs,
         "devices": devices,
@@ -240,7 +703,7 @@ def extract_iocs(regions, xor_keys=()):
                 break
             ip = m.group(0).decode("ascii")
             first = int(ip.split(".", 1)[0])
-            if first not in (0, 255) and not ip.startswith(("0.", "255.")):
+            if first not in (0, 255) and not ip.startswith(("0.", "255.", "2.5.4.", "2.5.29.", "1.2.840.", "1.3.6.")):
                 # Skip obvious 4-part software versions preceded by 'v' or 'version'
                 ctx = blob[max(0, m.start() - 12):m.start()].lower()
                 if b"ver" in ctx or ctx.endswith(b"v"):
@@ -354,6 +817,10 @@ def export_re_scripts(stage, report):
         rva = item.get("rva")
         if rva is not None:
             comments.append((base + rva, f"XOR {item['xor_key']:#x}: {item['value']}"))
+    for item in report.get("recovered_strings", ())[:128]:
+        rva = item.get("rva")
+        if rva is not None:
+            comments.append((base + rva, f"[{item.get('method', 'str')}] {item.get('value', '')}"))
 
     ida_lines = [
         "# Auto-generated by unpacker for IDA Pro (File -> Script file...)",
@@ -438,6 +905,24 @@ def render_summary_markdown(report):
             )
         if report.get("rebuilt_pe"):
             lines.append(f"- **Rebuilt IDA/Ghidra PE:** `{report['rebuilt_pe']['path']}`")
+        auth = report.get("authenticode")
+        if auth and auth.get("signer_cn"):
+            c0 = (auth.get("certificates") or [{}])[0]
+            validity = f" ({c0.get('not_before')} -> {c0.get('not_after')})" if c0.get("not_after") else ""
+            lines.append(f"- **Authenticode Signer:** `{auth['signer_cn']}`{validity}")
+        res_info = report.get("resources") or {}
+        if res_info.get("manifest"):
+            m = res_info["manifest"]
+            lines.append(f"- **UAC Manifest:** level=`{m.get('uac_level')}`, uiAccess=`{m.get('ui_access')}`")
+        if res_info.get("rcdata"):
+            rc_desc = ", ".join(f"`{r['id']}` ({r['format']}, {r['size']:,} B)" for r in res_info["rcdata"][:8])
+            lines.append(f"- **RT_RCDATA Blobs ({len(res_info['rcdata'])}):** {rc_desc}")
+
+        caps = report.get("capabilities") or []
+        if caps:
+            lines.extend(["", "## Behavioral Capabilities (Imports)", ""])
+            for c in caps:
+                lines.append(f"- **{c['tag']}:** {', '.join(f'`{a}`' for a in c['apis'][:8])}")
 
         sec_stats = report.get("section_entropies") or []
         if sec_stats:
@@ -457,7 +942,9 @@ def render_summary_markdown(report):
                 flag = drv.get("known_byovd")
                 flag_txt = f"**KNOWN BYOVD: {flag['family']} ({flag.get('cve', flag['confidence'])})**" if flag else "Custom / unknown driver"
                 fname = (drv.get("version_info") or {}).get("OriginalFilename") or drv.get("path") or "embedded.sys"
-                lines.append(f"- **`{fname}`** (`{drv['size']:,} B`, signed={drv['signed']}, compiled={drv.get('compiled_utc')}) — {flag_txt}")
+                signer = (drv.get("authenticode") or {}).get("signer_cn")
+                signer_txt = f", signer=`{signer}`" if signer else ""
+                lines.append(f"- **`{fname}`** (`{drv['size']:,} B`, signed={drv['signed']}{signer_txt}, compiled={drv.get('compiled_utc')}) — {flag_txt}")
                 if drv.get("devices"):
                     lines.append(f"  - Devices: {', '.join(f'`{d}`' for d in drv['devices'][:6])}")
                 if drv.get("pdbs"):
@@ -496,12 +983,31 @@ def render_summary_markdown(report):
             if iocs.get("xor_iocs"):
                 lines.append(f"- **XOR-decoded IOCs:** {len(iocs['xor_iocs'])} hits (see `report.json`)")
 
+        rec_strings = report.get("recovered_strings") or []
+        if rec_strings:
+            lines.extend(["", "## Recovered Stack / Inline XOR Strings", ""])
+            for item in rec_strings[:20]:
+                lines.append(f"- `{item['rva']:#x}` (`{item['method']}`): `{item['value']}`")
+            if len(rec_strings) > 20:
+                lines.append(f"- *(+{len(rec_strings) - 20} more in `report.json`)*")
+
+        yara_matches = report.get("yara_matches") or []
+        if yara_matches:
+            lines.extend(["", "## YARA Matches", ""])
+            for m in yara_matches[:32]:
+                tags = f" [{', '.join(m['tags'])}]" if m.get("tags") else ""
+                lines.append(f"- **`{m['rule']}`**{tags} on `{m['target']}`")
+
         backends = report.get("backends") or []
         if backends:
             lines.extend(["", "## PE Backends", ""])
             for b in backends:
                 detail = b.get("error") or b.get("reason") or ""
                 lines.append(f"- **`{b['backend']}`**: `{b['status']}`" + (f" — {detail}" if detail else ""))
+                if b.get("veh_handlers"):
+                    lines.append("  - VEH handlers: " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
+                if b.get("anti_checks"):
+                    lines.append("  - Anti-env checks bypassed: " + ", ".join(f"`{c}`" for c in b["anti_checks"][:12]))
 
     warnings = report.get("warnings") or []
     if warnings:
