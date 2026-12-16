@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
 .venv/
+/review/node_modules/
 .DS_Store
 /recovery/
 /samples/

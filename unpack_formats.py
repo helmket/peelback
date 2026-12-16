@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -25,7 +26,9 @@ class FormatError(ValueError):
 
 MAX_MEMBER = 128 * 1024 * 1024
 XZ_MEMORY_LIMIT = 128 * 1024 * 1024
-ARCHIVE_FORMATS = {"zip", "tar", "7z", "rar", "asar"}
+LIBARCHIVE_FORMATS = {"7z": ("7zip",), "rar": ("rar", "rar5"), "cab": ("cab",),
+                      "ar": ("ar",), "cpio": ("cpio",), "xar": ("xar",)}
+ARCHIVE_FORMATS = {"zip", "tar", "asar", *LIBARCHIVE_FORMATS}
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
 INPUT_FORMATS = ("auto", "pe", "upx", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
 DECODER_ERRORS = (
@@ -42,6 +45,37 @@ BASE64_PATTERN = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
 HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 
 
+def has_zip_directory(data):
+    """Confirm an appended ZIP by its directory and a referenced local header."""
+    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+    if end < 0 or end + 22 + int.from_bytes(data[end+20:end+22], "little") != len(data):
+        return False
+    # A ZIP in a PE resource belongs to the PE report. Only accept an overlay.
+    minimum = 1
+    if data.startswith(b"MZ") and len(data) >= 64:
+        nt = int.from_bytes(data[60:64], "little")
+        if data.startswith(b"PE\0\0", nt):
+            if nt + 24 > len(data):
+                return False
+            count, optional = struct.unpack_from("<H12xH", data, nt + 6)
+            table = nt + 24 + optional
+            minimum = table + count * 40
+            if minimum > end:
+                return False
+            for i in range(count):
+                length, start = struct.unpack_from("<II", data, table + 40 * i + 16)
+                if length:
+                    minimum = max(minimum, start + length)
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            entries = archive.infolist()
+            return bool(entries) and all(entry.header_offset >= minimum and
+                                         data.startswith(b"PK\x03\x04", entry.header_offset)
+                                         for entry in entries)
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError):
+        return False
+
+
 def detect_format(data):
     if data.startswith(b"MZ"):
         executable = "pe"
@@ -54,14 +88,20 @@ def detect_format(data):
     else:
         executable = None
     if executable:
+        if executable != "java-class" and has_zip_directory(data):
+            return "zip"
         prefix = data[:131072]
-        if executable != "java-class" and (
-                b"UPX!" in prefix or (b"UPX0\0" in prefix and b"UPX1\0" in prefix)):
+        # A literal "UPX!" in a PE resource alone is too weak to select an external decoder.
+        pair = b"UPX0\0" in prefix and b"UPX1\0" in prefix
+        marker = b"UPX!" in prefix and (executable != "pe" or b"UPX0\0" in prefix or b"UPX1\0" in prefix)
+        if executable != "java-class" and (pair or marker):
             return "upx"
         return executable
     for magic, name in (
         (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"PK\x07\x08", "zip"),
         (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"),
+        (b"MSCF\0\0\0\0", "cab"), (b"!<arch>\n", "ar"), (b"xar!", "xar"),
+        (b"070701", "cpio"), (b"070702", "cpio"), (b"070707", "cpio"),
         (b"\x1f\x8b\x08", "gzip"), (b"BZh", "bzip2"), (b"\xfd7zXZ\0", "xz"),
         (b"\x28\xb5\x2f\xfd", "zstd"), (b"\0asm", "wasm"),
         (b"\x89PNG\r\n\x1a\n", "png"), (b"%PDF-", "pdf"),
@@ -89,6 +129,36 @@ def bounded_read(stream, limit):
     return data
 
 
+def _decode_members(data, kind, limit):
+    """Decode concatenated XZ or bzip2 streams under one cumulative output budget."""
+    output = bytearray()
+    pos = 0
+    for _ in range(256):
+        decoder = (bz2.BZ2Decompressor() if kind == "bzip2" else
+                   lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMORY_LIMIT))
+        while not decoder.eof:
+            block = b""
+            if decoder.needs_input:
+                block = data[pos:pos + 65536]
+                if not block:
+                    raise FormatError(f"Truncated {kind} stream")
+                pos += len(block)
+            output.extend(decoder.decompress(block, min(1024 * 1024, limit + 1 - len(output))))
+            if len(output) > limit:
+                raise FormatError("Decoded data exceeds the per-member or remaining output limit")
+        pos -= len(decoder.unused_data)
+        if kind == "xz":
+            end = re.compile(b"\x00*").match(data, pos).end()
+            if (end - pos) % 4:
+                raise FormatError("Invalid XZ stream padding")
+            pos = end
+        if pos == len(data):
+            return bytes(output)
+        if not data.startswith(b"BZh" if kind == "bzip2" else b"\xfd7zXZ\0", pos):
+            raise FormatError(f"Additional data follows the {kind} stream")
+    raise FormatError("Compressed stream count exceeds 256")
+
+
 def decode_stream(data, kind, limit):
     if kind == "gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
@@ -100,13 +170,13 @@ def decode_stream(data, kind, limit):
             raise FormatError("Zstandard requires Python 3.14 or newer") from exc
         with zstd.ZstdFile(io.BytesIO(data), "rb") as archive:
             return bounded_read(archive, limit)
-    if kind in {"xz", "lzma-alone"}:
+    if kind in {"xz", "bzip2"}:
+        return _decode_members(data, kind, limit)
+    if kind == "lzma-alone":
         decoder = lzma.LZMADecompressor(
-            format=lzma.FORMAT_XZ if kind == "xz" else lzma.FORMAT_ALONE,
+            format=lzma.FORMAT_ALONE,
             memlimit=XZ_MEMORY_LIMIT,
         )
-    elif kind == "bzip2":
-        decoder = bz2.BZ2Decompressor()
     else:
         decoder = zlib.decompressobj()
     plain = decoder.decompress(data, limit + 1)
@@ -179,7 +249,8 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
                 try:
                     with archive.open(member, pwd=password) as stream:
                         contents = bounded_read(stream, limit)
-                except (RuntimeError, NotImplementedError, zipfile.BadZipFile, FormatError) as exc:
+                except (RuntimeError, zipfile.BadZipFile, FormatError, EOFError,
+                        zlib.error, lzma.LZMAError, OSError) as exc:
                     warnings.append(f"Skipped ZIP member {member.filename}: {exc}")
                     continue
                 yield member.filename, contents
@@ -267,7 +338,7 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library):
             raise FormatError(message.decode("utf-8", "replace") if message else "libarchive error")
 
     try:
-        names = ("7zip",) if kind == "7z" else ("rar", "rar5")
+        names = LIBARCHIVE_FORMATS[kind]
         installed = False
         for name in names:
             entry_point = f"archive_read_support_format_{name}"

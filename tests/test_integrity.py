@@ -1,0 +1,59 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from unpack_integrity import verify, write_index
+
+
+class IntegrityTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.result = self.root / "results"
+        self.result.mkdir()
+        self.content = self.result / "example.txt"
+        self.content.write_bytes(b"hello world")
+
+    def test_cli_missing_and_changed(self):
+        other = self.result / "empty.txt"
+        other.touch()
+        write_index(self.result)
+        command = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "unpack.py"),
+                   "--verify", str(self.result)]
+        output = json.loads(subprocess.check_output(command))
+        self.assertEqual(output["matched"], 2)
+        self.content.write_bytes(b"hello earth")
+        other.unlink()
+        proc = subprocess.run(command, capture_output=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(len(json.loads(proc.stdout)["errors"]), 2)
+
+    def test_legacy_section_hash_and_invalid_ranges(self):
+        record = dict(path="example.txt", file_offset=6, size=5,
+                      sha256=hashlib.sha256(b"world").hexdigest())
+        outside = self.root / "outside"
+        outside.write_bytes(self.content.read_bytes())
+        report = self.result / "report.json"
+        report.write_text(json.dumps({"recovered_sections": [
+            record, dict(record, path="../outside"), dict(record, file_offset=-1),
+            dict(record, file_offset=7), dict(record, file_offset=0)]}))
+        result = verify(report)
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(len(result["errors"]), 4)
+
+    def test_batch_output_includes_child_files(self):
+        source = self.root / "input"
+        source.mkdir()
+        (source / "greeting.txt").write_bytes(b"plain text")
+        output = self.root / "generated"
+        subprocess.run([sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "unpack.py"),
+                        str(source), "-o", str(output)], check=True, capture_output=True)
+        self.assertFalse(verify(output)["errors"])
+        child = next(p for p in output.rglob("report.json") if p.parent != output)
+        child.write_bytes(b"")
+        self.assertEqual(len(verify(output)["errors"]), 1)

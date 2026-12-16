@@ -11,10 +11,12 @@ import re
 import struct
 import sys
 import tempfile
+import time
 import zlib
 
 import unpack_backends
 import unpack_diff
+import unpack_integrity
 import unpack_dotnet
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
@@ -680,6 +682,8 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
             network_report = json.loads(network_log.read_text(encoding="utf-8"))
             report["network"] = {
                 "path": "backends/unicorn/network.json",
+                "sha256": unpack_integrity.file_digest(network_log),
+                "size": network_log.stat().st_size,
                 "mode": network_report["mode"],
                 "scope": network_report["scope"],
                 "event_count": network_report["event_count"],
@@ -805,6 +809,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
     # Triage: section entropies, fingerprints, imports/exports/imphash/Rich/TLS, .rsrc, Authenticode, wrappers, .NET
     sec_stats = unpack_triage.section_entropies(data, original)
     report["section_entropies"] = sec_stats
+    report["packer_candidates"] = unpack_triage.packer_evidence(data, original)
     report["fingerprints"] = unpack_triage.fingerprint_pe(data, original, regions, sec_stats)
     try:
         imp_pe = PE.parse(lifted_image) if lifted_image is not None else original
@@ -1121,7 +1126,9 @@ def address(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", nargs="?", type=Path, help="executable, archive, stream, encoded file, or directory")
-    parser.add_argument("-o", "--output", type=Path, required=True,
+    parser.add_argument("--verify", type=Path, metavar="REPORT_OR_DIRECTORY",
+                        help="verify saved artifact sizes and SHA-256 hashes offline")
+    parser.add_argument("-o", "--output", type=Path,
                         help="new directory for the extracted data and report")
     parser.add_argument("--diff", nargs=2, type=Path, metavar=("OLD", "NEW"),
                         help="compare two existing report.json files or unpacker output directories")
@@ -1156,6 +1163,17 @@ def main():
     parser.add_argument("--sys32", type=Path, help="optional directory containing real Windows x64 System32 DLLs for Unicorn")
     parser.add_argument("--ilspy", type=Path, help="path to the ilspycmd executable for .NET decompilation")
     opts = parser.parse_args()
+    if opts.verify is not None:
+        if opts.input or opts.output or opts.diff or opts.backend or opts.dump:
+            parser.error("--verify takes only a saved report or output directory")
+        try:
+            result = unpack_integrity.verify(opts.verify)
+        except (FormatError, OSError, RuntimeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, indent=2))
+        return int(bool(result["errors"]))
+    if opts.output is None:
+        parser.error("the following arguments are required: -o/--output")
     if opts.diff:
         if opts.input is not None:
             parser.error("--diff cannot be combined with a positional input path")
@@ -1208,6 +1226,9 @@ def main():
             password = password.rstrip(b"\r\n")
         forced = ("xor" if opts.decode_xor is not None else
                   opts.format if opts.format != "auto" else None)
+        settings = {"format": forced or "auto", "max_depth": opts.max_depth,
+                    "recursive": opts.recursive, "backend_timeout": opts.backend_timeout,
+                    "backends": "off" if opts.no_backends else opts.backend or "auto"}
 
         if opts.diff:
             diff_obj = unpack_diff.diff_reports(opts.diff[0], opts.diff[1])
@@ -1243,6 +1264,7 @@ def main():
                 stage = Path(temporary) / "result"
                 stage.mkdir()
                 items = []
+                started = time.monotonic()
                 for idx, item_path in enumerate(files):
                     rel_name = str(item_path.relative_to(opts.input)).replace("\\", "/")
                     safe = re.sub(r"[^A-Za-z0-9._-]", "_", item_path.name).strip(".")[:80] or "file"
@@ -1276,16 +1298,22 @@ def main():
                         "byovd_flags": byovd_flags,
                         "report": f"{sub_rel}/report.json",
                     })
+                    done = idx + 1
+                    eta = (time.monotonic() - started) / done * (len(files) - done)
+                    print(f"Processed {done}/{len(files)} · ETA {eta:.0f}s", file=sys.stderr, flush=True)
                 report = {
                     "format": "batch",
                     "input": {"path": str(opts.input.resolve())},
                     "total_files": len(items),
-                    "status": "completed" if all(i["status"] != "failed" for i in items) else "partial",
+                    "status": "partial" if batch_warnings or any(
+                        i["status"] in {"failed", "partial", "invalid", "blocked"} for i in items
+                    ) else "completed",
                     "items": items,
                     "warnings": batch_warnings,
                 }
                 (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
                 (stage / "summary.md").write_text(unpack_triage.render_summary_markdown(report), encoding="utf-8")
+                unpack_integrity.write_index(stage, settings)
                 if output.exists() or output.is_symlink():
                     raise FormatError("Output directory already exists")
                 stage.rename(output)
@@ -1308,6 +1336,7 @@ def main():
                     report = walker.report()
                 (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
                 (stage / "summary.md").write_text(unpack_triage.render_summary_markdown(report), encoding="utf-8")
+                unpack_integrity.write_index(stage, settings)
                 if output.exists() or output.is_symlink():
                     raise FormatError("Output directory already exists")
                 stage.rename(output)

@@ -158,6 +158,32 @@ def section_entropies(data, pe):
     return result
 
 
+def packer_evidence(data, pe):
+    """Record all candidate families. Heuristic labels never select an execution backend."""
+    names = {s.name.lower() for s in pe.sections}
+    signatures = (
+        ("UPX", {"upx0", "upx1", "upx2", ".upx0", ".upx1"}, (b"UPX!",)),
+        ("VMProtect", {n for n in names if n.startswith(".vmp")}, (b"VMProtectBegin", b"VMProtectEnd")),
+        ("Themida / WinLicense", {n for n in names if n.startswith((".themida", ".winlice"))},
+         (b"Oreans Technologies",)),
+        ("MPRESS", {".mpress1", ".mpress2"}, ()),
+        ("ASPack", {".aspack"}, ()),
+        ("PECompact", {".pec1", ".pec2"}, (b"PECompact2",)),
+        ("Petite", {".petite"}, ()),
+        ("UPack", {".upack"}, ()),
+        ("Enigma Protector", {".enigma1", ".enigma2"}, ()),
+    )
+    results = []
+    for family, sections, markers in signatures:
+        matches = sorted(names & sections)
+        strings = [s.decode("ascii") for s in markers if s in data]
+        if matches or strings:
+            results.append({"family": family, "sections": matches, "markers": strings,
+                            "confidence": "corroborated" if matches and (strings or len(matches) > 1)
+                            else "tentative"})
+    return results
+
+
 def fingerprint_pe(data, pe, regions, section_stats):
     hints = []
     names_lower = {s.name.lower() for s in pe.sections}
@@ -1126,6 +1152,9 @@ def render_summary_markdown(report):
     lines.append(f"- **Input:** `{inp.get('name', '?')}` ({inp.get('size', 0):,} bytes)")
     lines.append(f"- **SHA-256:** `{inp.get('sha256', '?')}`")
     lines.append(f"- **Format:** `{report.get('format', '?')}` | **Status:** `{report.get('status', '?')}`")
+    for candidate in report.get("packer_candidates", ()):
+        clues = ", ".join(candidate["sections"] + candidate["markers"])
+        lines.append(f"- **Possible packer** {candidate['family']} ({candidate['confidence']}) · {clues}")
     if report.get("network"):
         network = report["network"]
         lines.append(f"- **Outbound API capture:** {network['event_count']} events, "

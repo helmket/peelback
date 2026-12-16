@@ -1,0 +1,118 @@
+"""Checksums for saved outputs. No target code is loaded or executed."""
+
+from hashlib import sha256
+from importlib import metadata
+import json
+from pathlib import Path
+import platform
+import re
+
+from unpack_formats import FormatError
+
+
+def file_digest(path, offset=0, length=None):
+    digest = sha256()
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        while length is None or length:
+            chunk = stream.read(1024 * 1024 if length is None else min(length, 1024 * 1024))
+            if not chunk:
+                if length:
+                    raise ValueError("unexpected end of file")
+                break
+            digest.update(chunk)
+            if length is not None:
+                length -= len(chunk)
+    return digest.hexdigest()
+
+
+def write_index(root, settings=None):
+    artifacts = []
+    for file in sorted(root.rglob("*")):
+        if file.is_symlink():
+            raise FormatError("Cannot index a symbolic link in the output")
+        if file.is_file():
+            artifacts.append({"path": file.relative_to(root).as_posix(),
+                              "size": file.stat().st_size, "sha256": file_digest(file)})
+    versions = {"python": platform.python_version(), "system": platform.system()}
+    for name in ("unicorn", "yara-python", "pefile", "capstone"):
+        try:
+            versions[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            versions[name] = None
+    scripts = {p.name: file_digest(p) for p in sorted(Path(__file__).parent.glob("unpack*.py"))}
+    index = {"format": "integrity-v1", "input": {"name": "Output folder"},
+             "versions": versions, "script_sha256": scripts, "settings": settings or {},
+             "artifacts": artifacts}
+    with (root / "integrity.json").open("x", encoding="utf-8") as out:
+        json.dump(index, out, indent=2)
+        out.write("\n")
+
+
+def references(report):
+    if report.get("format") == "integrity-v1":
+        yield from report["artifacts"]
+        return
+    for key in ("input", "analysis_image", "rebuilt_pe"):
+        item = report.get(key)
+        if item and item.get("path") and (key != "input" or item.get("sha256")):
+            yield item
+    yield from report.get("recovered_sections", ())
+    for key in ("layers", "embedded_pe", "gzip_resources", "qml", "drivers", "annotations"):
+        for item in report.get(key, ()):
+            if item.get("path") and item.get("retained") is not False:
+                yield item
+    for item in (report.get("resources") or {}).get("rcdata", ()):
+        if item.get("path"):
+            yield item
+    if (report.get("network") or {}).get("sha256"):
+        yield report["network"]
+
+
+def check_file(root, item, seen):
+    relative = item["path"].replace("\\", "/")
+    parts = relative.split("/")
+    if any(p in ("", ".", "..") or ":" in p for p in parts):
+        raise ValueError("invalid relative path")
+    path = root.joinpath(*parts).resolve(strict=True)
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("not a file inside the output folder")
+    expected = item["sha256"]
+    if not isinstance(expected, str) or not re.fullmatch("[a-fA-F0-9]{64}", expected):
+        raise ValueError("invalid SHA-256")
+    actual = path.stat().st_size
+    offset = item.get("file_offset", 0)
+    size = item["size"] if "file_offset" in item else item.get("size", actual)
+    if (type(offset) is not int or type(size) is not int or min(offset, size) < 0
+            or offset + size > actual or ("file_offset" not in item and actual != size)):
+        raise ValueError("size or section range mismatch")
+    key = (path, offset, size)
+    if key not in seen:
+        seen[key] = file_digest(path, offset, size)
+    if seen[key] != expected.lower():
+        raise ValueError("SHA-256 mismatch")
+
+
+def verify(target):
+    target = target.resolve()
+    if target.is_dir():
+        index = target / "integrity.json"
+        target = index if index.exists() else target / "report.json"
+    if not target.is_file() or target.stat().st_size > 128 * 1024 * 1024:
+        raise FormatError("Expected a report or integrity index up to 128 MiB")
+    errors, seen = [], {}
+    matched = 0
+    try:
+        report = json.loads(target.read_text(encoding="utf-8-sig"))
+        for item in references(report):
+            try:
+                check_file(target.parent, item, seen)
+            except (OSError, ValueError, KeyError, RuntimeError) as exc:
+                errors.append({"path": item.get("path"), "error": str(exc)})
+            else:
+                matched += 1
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
+        raise FormatError(f"Invalid verification report: {exc}") from exc
+    if not matched and not errors:
+        raise FormatError("No local artifact hashes to verify in this report")
+    return {"report": target.name, "matched": matched, "errors": errors}

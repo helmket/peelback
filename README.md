@@ -2,6 +2,8 @@
 
 Command-line tools for extracting archive layers and analyzing Windows executables on Windows and macOS. The core uses Python 3.9 or newer and its standard library.
 
+Open [Unpacker Review](review/index.html) in a browser to check an output folder, compare files, or read saved network logs locally. The [review guide](review/README.md) describes folder selection, scoring and saved sessions.
+
 For a mapped PE captured from a live process, `tools/normalize_mapped_pe.py` compacts raw section offsets, aligns headers to 512 bytes, derives the IAT directory from the current import descriptors, and recomputes the PE checksum. It preserves section bytes, RVAs, the image base, entry point, and exports. Run `python3 tools/normalize_mapped_pe.py capture.dll analysis.dll --report layout.json`. The result is for static analysis. This step does not resolve missing imports, undo virtualized code, or verify loading under Windows.
 
 ## Run
@@ -10,6 +12,7 @@ Windows PowerShell
 
 ```powershell
 py -3 .\unpack.py .\sample.zip -o .\recovery\archive
+py -3 .\unpack.py --verify .\recovery\archive
 py -3 .\unpack.py .\sample.exe -o .\recovery\pe
 ```
 
@@ -17,6 +20,7 @@ macOS Terminal
 
 ```sh
 python3 unpack.py sample.zip -o recovery/archive
+python3 unpack.py --verify recovery/archive
 python3 unpack.py sample.exe -o recovery/pe
 python3 unpack.py sample.exe --yara rules/ -o recovery/yara
 python3 unpack.py sample.exe --recursive -o recovery/deep
@@ -25,8 +29,15 @@ python3 unpack.py --diff recovery/old recovery/new -o recovery/diff
 
 Each run writes to a new output directory with both `report.json` and a human-readable `summary.md`. Pass a directory instead of a file to run batch mode across all files inside it, pass `--recursive` to automatically run full PE triage on every carved child/stage-2 PE, or pass `--diff OLD NEW -o OUT` to compare two reports/directories and generate `diff.json` + `diff.md`.
 
-The core automatically detects and unpacks:
-- **Archives & bundlers:** ZIP, TAR, GZip, bzip2, XZ, zlib, LZMA, Electron `.asar` (standalone or PE overlay), PyInstaller `MEI` overlays, RAR, and 7z (`libarchive` checked automatically on system and Homebrew paths, or pass `--libarchive`).
+## Integrity and format support
+
+Single and batch output directories include an `integrity.json` index with relative file paths, sizes, SHA-256 hashes, selected settings, installed library versions and Python script fingerprints. The CLI shows batch progress and an estimated time remaining on stderr.
+
+`--verify` checks the listed files and returns 0 for a match, 1 for mismatches or missing files, and 2 for invalid or empty reports. Pass a specific legacy report to check direct artifact references, including recorded section ranges. Directory mode prefers the index, which also covers nested outputs. Files added after indexing are outside the check. The index is unsigned and measures consistency with the snapshot.
+
+PE reports include `packer_candidates` with the matching section names, markers and confidence for each candidate. Multiple families can appear. These labels are heuristic. The `status` and recovered records describe what was actually extracted.
+
+- **Archives and bundlers** include ZIP, ZIP self-extractors with a trailing archive, TAR, gzip, bzip2, XZ, zlib, LZMA, Electron `.asar` and PyInstaller overlays. RAR, 7z, CAB, ar, CPIO and XAR require a libarchive build with the relevant reader. Use `--libarchive` to specify the library. XZ and bzip2 accept up to 256 concatenated streams under one output limit. Damaged ZIP members are skipped with a warning where the directory is still usable.
 - **Encodings & packers:** Base64, hex, UPX (auto-detected via `PATH` or `--upx`), PE overlays, and single-byte XOR (`--decode-xor` / `--xor-key`).
 - **PE triage, resources & .NET:** Section entropies, compiler/packer fingerprints, PE imports/delay-imports + behavioral capability tagging, **PE exports**, **TLS callbacks**, **Imphash**, **MSVC Rich Header** decoding, **FindCrypt** crypto/compression constant scanning, `.rsrc` UAC manifest + `RT_RCDATA` blob carving, Authenticode leaf signer extraction (top-level PEs and carved drivers), IOCs (URLs, IPv4s, Windows devices/pipes, registry keys, PDBs), static inline `xorstr` (`movabs`+XOR) & stack-string recovery, embedded kernel driver (`.sys`) carving with BYOVD/LOLDrivers flagging, ECMA-335 `.NET` metadata & `Costura.Fody` compressed assembly extraction, built-in starter YARA rule pack under `rules/` (auto-loaded when `yara-python` or `yara` CLI is installed, or override via `--yara`), IDA/Ghidra annotation scripts (`annotations/apply_ida.py`, `annotations/apply_ghidra.py`), and aligned `images/rebuilt.exe` exports from mapped dumps.
 - **Hardened offline Unicorn x64 & x86 sandbox:** Emulates bare-metal Windows 10 22H2 (19045) for both x64 (`PE32+`) and x86 (`PE32`) binaries with clean TEB/PEB/LDR/HEAP/`ApiSetMap`/`KUSER_SHARED_DATA`/Environment block, complete Intel Core i7-9700K `CPUID` leaves, clean SMBIOS & Registry VFS, real memory-region tracking (`VirtualQuery` / `NtQueryVirtualMemory`), real `PAGE_NOACCESS`/`PAGE_GUARD` enforcement + live **VEH / `.pdata` SEH exception dispatch**, authentic Win10 19045 `ntdll.dll` SSNs (or real DLLs via `--sys32 <dir>`), self-file/System32 VFS, Toolhelp32/`EnumWindows`/`SystemModuleInformation`, cooperative multi-threading, **Scylla-style automatic `.iatfix` IAT reconstruction** on `rebuilt.exe`, and **dynamic stage-2 PE / shellcode payload carving** under `backends/unicorn/dumped/`.
