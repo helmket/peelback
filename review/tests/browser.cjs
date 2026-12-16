@@ -32,6 +32,10 @@ const os = require('node:os');
     await page.getByText(/Saved snapshot/).waitFor();
     assert.ok(await page.isDisabled('#save'));
     await page.click('#reset');
+    await page.setInputFiles('#session',{name:'session.json',mimeType:'application/json',
+      buffer:Buffer.from(JSON.stringify({schema:'peelback-session/1',mode:'batch',inputs:[{},{}]}))});
+    await page.getByText('batch · 2 inputs',{exact:true}).waitFor();
+    await page.click('#reset');
     await fs.unlink(saved);
     await fs.writeFile(path.join(dir,'record.txt'),'ok');
     await fs.writeFile(path.join(dir,'report.json'),JSON.stringify({

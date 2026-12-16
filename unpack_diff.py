@@ -1,9 +1,62 @@
 """Report diff mode: compare two unpacker reports or output directories across builds."""
 
+from hashlib import sha256
 import json
 from pathlib import Path
 
 from unpack_formats import FormatError
+
+
+def diff_bytes(old_path, new_path):
+    """Compare at equal offsets, keeping memory and the JSON report bounded."""
+    paths = (old_path, new_path)
+    if not all(p.is_file() for p in paths):
+        raise FormatError("--diff-bytes requires two regular files")
+    digests = (sha256(), sha256())
+    lengths = [0, 0]
+    different = 0
+    first = last = None
+    with old_path.open("rb") as left, new_path.open("rb") as right:
+        while True:
+            a, b = left.read(1024 * 1024), right.read(1024 * 1024)
+            if not a and not b:
+                break
+            if a != b:
+                for i, (x, y) in enumerate(zip(a, b), lengths[0]):
+                    if x != y:
+                        different += 1
+                        last = i
+                        if first is None:
+                            first = i
+            for j, block in enumerate((a, b)):
+                lengths[j] += len(block)
+                digests[j].update(block)
+    extra = abs(lengths[0] - lengths[1])
+    if extra:
+        if first is None:
+            first = min(lengths)
+        last = max(lengths) - 1
+    return {
+        "format": "byte-diff", "lengths": lengths, "compared": min(lengths),
+        "different": different, "extra": extra, "first_difference": first,
+        "last_difference": last, "identical": first is None,
+        "files": [{"name": p.name, "size": size, "sha256": digest.hexdigest()}
+                  for p, size, digest in zip(paths, lengths, digests)],
+    }
+
+
+def render_byte_diff(result):
+    lines = ["# Peelback binary comparison", ""]
+    for side, item in zip(("Old", "New"), result["files"]):
+        lines.append(f"- {side} `{item['name']}` ({item['size']:,} bytes), SHA-256 `{item['sha256']}`")
+    lines.extend(["", f"{result['different']:,} of {result['compared']:,} overlapping bytes differ.",
+                  f"{result['extra']:,} trailing bytes have no counterpart."])
+    if result["identical"]:
+        lines.append("The files are identical.")
+    else:
+        lines.append(f"First difference at `{result['first_difference']:#x}`, "
+                     f"last at `{result['last_difference']:#x}` (zero-based offsets).")
+    return "\n".join(lines) + "\n"
 
 
 def load_report(path):
@@ -139,7 +192,7 @@ def diff_reports(old_path, new_path):
 
 
 def render_diff_markdown(diff):
-    lines = ["# Unpacker Report Diff", ""]
+    lines = ["# Peelback Report Diff", ""]
     old_i, new_i = diff["old"], diff["new"]
     lines.append(f"- **Old:** `{old_i.get('name')}` (`{old_i.get('size', 0):,} B`, sha256=`{(old_i.get('sha256') or '')[:16]}`, status=`{old_i.get('status')}`)")
     lines.append(f"- **New:** `{new_i.get('name')}` (`{new_i.get('size', 0):,} B`, sha256=`{(new_i.get('sha256') or '')[:16]}`, status=`{new_i.get('status')}`)")

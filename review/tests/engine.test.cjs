@@ -78,7 +78,18 @@ test('comparison counts differing bytes across block boundaries and extra traili
   const result = await engine.compare(new Blob([a]),new Blob([b]));
   assert.equal(result.different,2);
   assert.equal(result.extra,3);
+  assert.equal(result.first_difference,1048575);
+  assert.equal(result.last_difference,1048579);
   assert.equal(result.identical,false);
+});
+
+test('CLI manifests survive review export and older review snapshots still open', async () => {
+  const doc = {schema:'peelback-session/1',mode:'single',inputs:[{name:'a',sha256:'a'.repeat(64)}]};
+  const file = new File([JSON.stringify(doc)],'session.json');
+  const row = await engine.inspect(file,file.name);
+  const snapshot = engine.session(new Map([[file.name,row]]),[],{},null,'test');
+  assert.deepEqual(engine.restore(snapshot).get(file.name).doc,doc);
+  assert.ok(engine.isSession({schema:'unpacker-review/1'}));
 });
 
 test('malformed JSON is isolated to its file',async () => {

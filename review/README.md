@@ -1,4 +1,4 @@
-# Unpacker Review
+# Peelback Review
 
 Open [index.html](index.html) directly in a recent browser. There is no server, package install or network connection required. **Explore sample session** loads a small set of synthetic records. Adding real files replaces the example.
 
@@ -12,15 +12,17 @@ Choose or drop the whole output folder to preserve relative paths. Selecting fil
 
 - **Files** groups identical SHA-256 hashes and shows all original paths. Grouping leaves files on disk intact.
 - **Reports** checks sizes and hashes, including individual slices of consolidated files. The integrity index covers every file recorded at the end of a run. Older reports may lack hashes for logs or external inputs. A count check only compares the number of recorded events.
-- **Compare** checks bytes at the same position in two files, reports any additional trailing bytes and can save the comparison as JSON.
+- **Compare** checks bytes at the same position in two files, shows the first and last differing offsets, counts trailing bytes and can save the comparison and both file hashes as JSON.
 - **Network** searches saved events by API, method or destination. Expand an event to see all stored fields, including headers and payloads. Simulated events describe offline API calls. **Export counts only** omits all event content.
-- **Session** shows recorded versions, compares library versions across runs, and lists script fingerprints when indexes are present.
+- **Session** shows recorded versions, compares library versions across runs and lists script fingerprints when indexes are present. Open a CLI `session.json` to see the inputs, settings, external requirements and command template. Drop the whole output folder to verify the files and inspect `scripts.zip` using **Unpack**.
 
 ## Evidence score
 
 A rebuild earns one point each for a matching rebuilt file, all recorded recovered sections matching with no known missing sections, reported complete imports, a reported relocation test, and a reported Windows loading test. The browser performs the first two checks. The others require explicit positive evidence in the report. Missing evidence earns zero. The score does not establish that a binary runs correctly.
 
 ## Save and reopen
+
+Use **Open session** for either a CLI manifest or a saved browser review. The browser displays CLI metadata. To repeat an analysis, use the [CLI replay instructions](../README.md#compare-files-and-replay-runs). Reviews saved under the original Unpacker name still open.
 
 **Save session** downloads JSON containing the review engine source, file identities, settings, comparison, checks, and one copy per hash of each recognized report and full log. Other files are represented by their names, sizes and hashes. Reopening displays historical results. Reattach the original files under the same paths for new checks. The viewer never executes saved source.
 

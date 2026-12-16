@@ -1,33 +1,56 @@
-# Unpacker
+# Peelback
 
 Command-line tools for extracting archive layers and analyzing Windows executables on Windows and macOS. The core uses Python 3.9 or newer and its standard library.
 
-Open [Unpacker Review](review/index.html) in a browser to check an output folder, compare files, or read saved network logs locally. The [review guide](review/README.md) describes folder selection, scoring and saved sessions.
+Open [Peelback Review](review/index.html) in a browser to check an output folder, compare files, or read saved network logs locally. The [review guide](review/README.md) describes folder selection, scoring and saved sessions.
 
 For a mapped PE captured from a live process, `tools/normalize_mapped_pe.py` compacts raw section offsets, aligns headers to 512 bytes, derives the IAT directory from the current import descriptors, and recomputes the PE checksum. It preserves section bytes, RVAs, the image base, entry point, and exports. Run `python3 tools/normalize_mapped_pe.py capture.dll analysis.dll --report layout.json`. The result is for static analysis. This step does not resolve missing imports, undo virtualized code, or verify loading under Windows.
 
 ## Run
 
+Use `peelback.py` or the original `unpack.py` entry point. Both accept the same arguments. Run `python3 peelback.py --version` to check the release. For the optional Unicorn and YARA integrations, install the pinned packages in your Python environment.
+
+```sh
+python3 -m pip install -r requirements.txt
+python3 peelback.py --check-deps
+```
+
+On Windows, use `py -3` in place of `python3`. The check prints the expected and installed versions and exits with code 1 if a package is missing, fails to import or has a different version. External executables have separate installation instructions below.
+
 Windows PowerShell
 
 ```powershell
-py -3 .\unpack.py .\sample.zip -o .\recovery\archive
-py -3 .\unpack.py --verify .\recovery\archive
-py -3 .\unpack.py .\sample.exe -o .\recovery\pe
+py -3 .\peelback.py .\sample.zip -o .\recovery\archive
+py -3 .\peelback.py --verify .\recovery\archive
+py -3 .\peelback.py .\sample.exe -o .\recovery\pe
 ```
 
 macOS Terminal
 
 ```sh
-python3 unpack.py sample.zip -o recovery/archive
-python3 unpack.py --verify recovery/archive
-python3 unpack.py sample.exe -o recovery/pe
-python3 unpack.py sample.exe --yara rules/ -o recovery/yara
-python3 unpack.py sample.exe --recursive -o recovery/deep
-python3 unpack.py --diff recovery/old recovery/new -o recovery/diff
+python3 peelback.py sample.zip -o recovery/archive
+python3 peelback.py --verify recovery/archive
+python3 peelback.py sample.exe -o recovery/pe
+python3 peelback.py sample.exe --yara rules/ -o recovery/yara
+python3 peelback.py sample.exe --recursive -o recovery/deep
+python3 peelback.py --diff recovery/old recovery/new -o recovery/diff
 ```
 
-Each run writes to a new output directory with both `report.json` and a human-readable `summary.md`. Pass a directory instead of a file to run batch mode across all files inside it, pass `--recursive` to automatically run full PE triage on every carved child/stage-2 PE, or pass `--diff OLD NEW -o OUT` to compare two reports/directories and generate `diff.json` + `diff.md`.
+Each analysis writes `report.json` and `summary.md` into a new directory. Pass a directory for batch mode or add `--recursive` to inspect carved child PEs.
+
+## Compare files and replay runs
+
+```sh
+python3 peelback.py --diff-bytes old.bin new.bin -o recovery/bytes
+python3 peelback.py --replay recovery/archive sample.zip -o recovery/repeat
+python3 peelback.py --replay recovery/bytes --diff-bytes old.bin new.bin -o recovery/bytes-repeat
+```
+
+Both comparison modes produce `diff.json` and `diff.md`. Use `--diff` for analysis reports. Use `--diff-bytes` for raw files. It compares matching offsets in 1 MiB blocks, counts extra trailing bytes separately and reports the first and last differing offsets, including any trailing bytes.
+
+Every run includes a `session.json` manifest with input identities, a command template, effective options, software versions and source hashes. The accompanying `scripts.zip` contains the Python CLI, built-in rules and pinned requirements. Generated annotation scripts stay alongside each PE report. The integrity index covers all of them.
+
+Pass the previous folder or its manifest to `--replay` along with the same input names and contents and a fresh destination. Repeat any explicit tool, rule, dump and password file paths. The manifest omits the password, its hash and its path. Replay checks the input hashes, the local source files and explicit file dependencies. It warns on runtime version differences. Replay uses the installed program and never runs archived scripts. External tool directories, system libraries and tools found automatically can differ between machines. For consistent results, use the same environment and explicit file paths.
 
 ## Integrity and format support
 
@@ -48,13 +71,23 @@ Successful decompression alone cannot establish byte equality with a pre-packing
 
 ### Verification
 
-Single and batch output directories include an `integrity.json` index with relative file paths, sizes, SHA-256 hashes, selected settings, installed library versions and Python script fingerprints. The CLI shows batch progress and an estimated time remaining on stderr.
+Peelback checks the artifacts referenced by each report and verifies the full index before publishing the output directory. A mismatch stops publication. The report records direct checks under `integrity`. Single, batch and comparison output directories include an `integrity.json` index with relative file paths, sizes, SHA-256 hashes, selected settings, installed library versions and Python script fingerprints. The CLI shows batch progress and an estimated time remaining on stderr.
 
 `--verify` checks the listed files and returns 0 for a match, 1 for mismatches or missing files, and 2 for invalid or empty reports. Pass a specific legacy report to check direct artifact references, including recorded section ranges. Directory mode prefers the index, which also covers nested outputs. Files added after indexing are outside the check. The index is unsigned and measures consistency with the snapshot.
 
+The CLI and browser use the same five-point reconstruction evidence score. Each of the following earns one point when supported by evidence.
+
+- The rebuilt file matches its hash.
+- All recorded sections match and no sections are listed as missing.
+- The report confirms complete imports.
+- The report confirms a relocation round trip.
+- The report confirms a successful Windows load test.
+
+See `reconstruction_quality` in the PE report or the checklist in the summary. Missing evidence scores zero. The CLI does not launch the rebuilt executable. The browser recomputes the two hash checks from the files you attach.
+
 PE reports include `packer_candidates` with the matching section names, markers and confidence for each candidate. Multiple families can appear. These labels are heuristic. The `status` and recovered records describe what was actually extracted.
 
-[Real packed PE validation](tests/REAL_SAMPLES.md) records results against public packer-produced binaries and a known original. Several families remain unverified or unrecovered; do not treat a packer label or reported OEP as proof of complete unpacking.
+[Real packed PE validation](tests/REAL_SAMPLES.md) records results against public packer-produced binaries and a known original. The check covers 11 pairs across six families. It verifies the entry point and first 32 bytes. Other versions and options can behave differently.
 
 - **Archives and bundlers** include ZIP, ZIP self-extractors with a trailing archive, TAR, gzip, bzip2, XZ, zlib, LZMA, Electron `.asar` and PyInstaller overlays. RAR, 7z, CAB, ar, CPIO and XAR require a libarchive build with the relevant reader. Use `--libarchive` to specify the library. XZ and bzip2 accept up to 256 concatenated streams under one output limit. Damaged ZIP members are skipped with a warning where the directory is still usable.
 - **Encodings & packers:** Base64, hex, UPX (auto-detected via `PATH` or `--upx`), PE overlays, and single-byte XOR (`--decode-xor` / `--xor-key`).
@@ -81,7 +114,7 @@ Set `--mergen` or `--novmp` to select an executable explicitly. The CLI then che
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\install-windows.ps1
-py -3 .\unpack.py .\unpacked.exe -o .\recovery\lift
+py -3 .\peelback.py .\unpacked.exe -o .\recovery\lift
 ```
 
 The installer downloads and checks hashes for Mergen v0.7 and NoVmp v1.0.6. To run vmpunpack, set up the engine in the vendored v0.2.0 checkout and verify it before the first run. [vmpunpack installation](tools/vmpunpack/README.md#install)
@@ -89,18 +122,18 @@ The installer downloads and checks hashes for Mergen v0.7 and NoVmp v1.0.6. To r
 ```powershell
 .\tools\vmpunpack\setup.cmd
 .\tools\vmpunpack\setup.cmd --check
-py -3 .\unpack.py .\packed.exe -o .\recovery\vmprotect
+py -3 .\peelback.py .\packed.exe -o .\recovery\vmprotect
 ```
 
 To use another configured checkout, pass `--vmpunpack C:\path\to\vmpunpack`.
 
 ### macOS setup
 
-Run `python3 unpack.py` for the portable core. To lift functions, put native builds at the tool paths in the table or pass their paths explicitly. The local Apple Silicon Mergen build uses LLVM 23 from Homebrew. The local macOS x86-64 NoVmp build uses Rosetta on Apple Silicon. These native executables are local dependencies, so a fresh Git checkout needs copies of the tools you want to use.
+Run `python3 peelback.py` for the portable core. To lift functions, put native builds at the tool paths in the table or pass their paths explicitly. The local Apple Silicon Mergen build uses LLVM 23 from Homebrew. The local macOS x86-64 NoVmp build uses Rosetta on Apple Silicon. These native executables are local dependencies, so a fresh Git checkout needs copies of the tools you want to use.
 
 ```sh
-python3 unpack.py unpacked.exe -o recovery/lift
-python3 unpack.py packed.exe -o recovery/vmprotect
+python3 peelback.py unpacked.exe -o recovery/lift
+python3 peelback.py packed.exe -o recovery/vmprotect
 ```
 
 For automatic import in the second command, copy the Windows run's `backends/vmpunpack` directory next to `packed.exe` and name it `packed_unpacked`. Use `--vmpunpack-output` for an output directory elsewhere. The importer checks that the report SHA-256 matches the original input and that the rebuilt image and dump match its PE layout. When selected together, vmpunpack runs first and passes the rebuilt PE to the other backends. Backend artifacts and logs are under `backends/`. A failed backend on a top-level PE exits with code 1 and still writes the report.
@@ -113,4 +146,4 @@ The capture describes attempts observed during offline emulation. API return val
 
 The portable project uses explicit analysis dumps with `--dump`. The original workspace contains the sample-specific emulator scripts and cached evidence. The new repository contains the CLI, tests, and vendored vmpunpack Python source, pinned at `c24b1ca8b9f60f7370e308070a864c0eae3ae7cb`. [Upstream source](https://github.com/milk-analyzer/vmpunpack/tree/c24b1ca8b9f60f7370e308070a864c0eae3ae7cb)
 
-Run the tests with `py -3 -B -m unittest discover -s tests -v` on Windows or `python3 -B -m unittest discover -s tests -v` on macOS. CI runs the same suite on both platforms. Tests use generated PE and archive fixtures.
+Run the tests with `py -3 -B -m unittest discover -s tests -v` on Windows or `python3 -B -m unittest discover -s tests -v` on macOS. The GitHub Actions workflow defines core and pinned integration jobs on both platforms, plus browser tests. These jobs use generated fixtures. The [real sample gate](tests/REAL_SAMPLES.md) uses a separate local corpus.

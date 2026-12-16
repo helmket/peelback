@@ -160,7 +160,8 @@ async function add(items, sample = false) {
   if (rows.size === live.size) archive = null;
   if (fresh) {
     settings = defaults();
-    settings.tab = results.length ? 'Reports' : logs().length ? 'Network' : 'Files';
+    settings.tab = results.length ? 'Reports' : logs().length ? 'Network' :
+      all().some(r => engine.isRun(r.doc)) ? 'Session' : 'Files';
   }
   const messages = [];
   if (changed) messages.push(changed + ' paths changed since the previous snapshot.');
@@ -293,7 +294,10 @@ function compareView() {
     const start = performance.now();
     const summary = await engine.compare(rows.get(left).file,rows.get(right).file,
       (n,total) => progress('Comparing ' + size(n) + ' of ' + size(total), n,total,start));
-    comparison = {left, right, ...summary};
+    comparison = {left, right, ...summary, files:[left,right].map(path => {
+      const {file, size, sha256} = rows.get(path);
+      return {name:file.name, size, sha256};
+    })};
     render();
   }), 'primary');
   run.disabled = settings.left === settings.right;
@@ -302,6 +306,8 @@ function compareView() {
     const c = comparison;
     out.append(el('h3','',c.identical ? 'Identical files' : 'Files differ'),
       text(fmt(c.different) + ' differing bytes in ' + fmt(c.compared) + ' compared · ' + fmt(c.extra) + ' extra bytes'),
+      c.identical ? '' : text('First difference at 0x' + c.first_difference.toString(16) +
+        ', last at 0x' + c.last_difference.toString(16)),
       button('Download comparison', () => download('comparison.json', c), 'link'));
   }
   return el('div','', el('div','grid',side('left'),side('right')),out);
@@ -329,7 +335,7 @@ function sessionView() {
     text('Version ' + archive.version),details('Saved environment',archive.runtime),
     details('Saved comparison', archive.comparison),
     text('Reattach the original folder with the same name to verify its files.')) : '';
-  const env = panel(title('Review environment'),text('Unpacker Review ' + engine.version),
+  const env = panel(title('Review environment'),text('Peelback Review ' + engine.version),
     text(navigator.userAgent),text('SHA-256 · ' + (crypto.subtle ? 'Available' : 'Unavailable')),
     text('Folder selection · ' + ('webkitdirectory' in $('folder') ? 'Available' : 'Unavailable')),
     text('This viewer has no runtime packages. Saved reviews include the review engine source, file fingerprints, reports, full logs and view settings.'));
@@ -345,7 +351,13 @@ function sessionView() {
     const changed = [...names].filter(n => new Set(indexes.map(r => r.doc.versions?.[n])).size > 1);
     versions.append(text(changed.length ? 'Version differences · ' + changed.join(', ') : 'All recorded versions agree.'));
   }
-  return el('div','',recovered,el('div','grid',env,versions));
+  const runs = all().filter(r => engine.isRun(r.doc)).map(({path,doc}) =>
+    panel(title('CLI session · ' + path), text(doc.mode + ' · ' + doc.inputs.length + ' inputs'),
+      details('Inputs',doc.inputs), details('Analysis settings',doc.options),
+      details('Command template',doc.command_template),
+      details('External requirements',doc.external), details('Recorded environment',doc.versions),
+      text('Use --replay with the original inputs and a new output folder. The source archive is scripts.zip.')));
+  return el('div','',recovered,...runs,el('div','grid',env,versions));
 }
 
 function render() {
@@ -382,7 +394,12 @@ for (const id of ['files','folder','session']) {
     work('Opening files',async () => {
       if (id !== 'session') return add(items);
       if (items[0].file.size > 128 * 1024 * 1024) throw Error('Session exceeds 128 MiB');
-      openSession(JSON.parse(await items[0].file.text()));
+      const data = JSON.parse(await items[0].file.text());
+      if (engine.isRun(data)) {
+        await add(items);
+        settings.tab = 'Session';
+        render();
+      } else openSession(data);
     });
   };
 }

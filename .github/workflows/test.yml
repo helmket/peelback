@@ -1,18 +1,24 @@
-name: CLI tests
+name: Peelback regression tests
 
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [windows-latest, macos-latest]
+        environment: [core, integrations]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - if: matrix.environment == 'integrations'
+        run: python -m pip install -r requirements.txt
+      - if: matrix.environment == 'integrations'
+        run: python peelback.py --check-deps
       - run: python -B -m unittest discover -s tests -v
   review:
     strategy:

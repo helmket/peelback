@@ -26,7 +26,17 @@ def file_digest(path, offset=0, length=None):
     return digest.hexdigest()
 
 
-def write_index(root, settings=None):
+def versions():
+    result = {"python": platform.python_version(), "system": platform.system()}
+    for name in ("unicorn", "yara-python", "pefile", "capstone"):
+        try:
+            result[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            result[name] = None
+    return result
+
+
+def write_index(root, settings=None, scripts=None, environment=None):
     artifacts = []
     for file in sorted(root.rglob("*")):
         if file.is_symlink():
@@ -34,15 +44,10 @@ def write_index(root, settings=None):
         if file.is_file():
             artifacts.append({"path": file.relative_to(root).as_posix(),
                               "size": file.stat().st_size, "sha256": file_digest(file)})
-    versions = {"python": platform.python_version(), "system": platform.system()}
-    for name in ("unicorn", "yara-python", "pefile", "capstone"):
-        try:
-            versions[name] = metadata.version(name)
-        except metadata.PackageNotFoundError:
-            versions[name] = None
-    scripts = {p.name: file_digest(p) for p in sorted(Path(__file__).parent.glob("unpack*.py"))}
+    if scripts is None:
+        scripts = {p.name: file_digest(p) for p in sorted(Path(__file__).parent.glob("unpack*.py"))}
     index = {"format": "integrity-v1", "input": {"name": "Output folder"},
-             "versions": versions, "script_sha256": scripts, "settings": settings or {},
+             "versions": environment or versions(), "script_sha256": scripts, "settings": settings or {},
              "artifacts": artifacts}
     with (root / "integrity.json").open("x", encoding="utf-8") as out:
         json.dump(index, out, indent=2)
@@ -91,6 +96,35 @@ def check_file(root, item, seen):
         seen[key] = file_digest(path, offset, size)
     if seen[key] != expected.lower():
         raise ValueError("SHA-256 mismatch")
+
+
+class IntegrityError(Exception):
+    """A staged artifact failed verification, including within a nested report."""
+
+
+def assess_report(root, report):
+    """Check original artifact references before taking the final folder snapshot."""
+    seen = {}
+    matched = 0
+    for item in references(report):
+        try:
+            check_file(root, item, seen)
+            matched += 1
+        except (OSError, ValueError, KeyError, RuntimeError) as exc:
+            raise IntegrityError(f"Integrity check failed for {item.get('path')}: {exc}") from exc
+    report["integrity"] = {"matched": matched, "errors": []}
+    sections = report.get("recovered_sections")
+    if not (report.get("rebuilt_pe") or sections):
+        return
+    quality = report.setdefault("reconstruction_quality", {})
+    criteria = {
+        "rebuilt_file_matches": bool(report.get("rebuilt_pe")),
+        "all_sections_match": bool(sections) and not report.get("sections_without_file_data"),
+        "complete_imports": quality.get("imports", {}).get("complete") is True,
+        "relocation_test": quality.get("image_base", {}).get("relocation_round_trip_verified") is True,
+        "windows_load_test": quality.get("normal_windows_loading_verified") is True,
+    }
+    quality.update(criteria=criteria, score=sum(criteria.values()), maximum=len(criteria))
 
 
 def verify(target):

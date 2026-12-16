@@ -262,6 +262,8 @@ class CliTest(unittest.TestCase):
         self.assertEqual(report["status"], "sections-recovered")
         self.assertEqual(report["analysis_image"]["origin"], "unicorn")
         self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
+        self.assertEqual(report["reconstruction_quality"]["score"], 2)
+        self.assertIn("Reconstruction evidence · 2 / 5", (out / "summary.md").read_text(encoding="utf-8"))
         self.assertTrue((out / "images" / "rebuilt.exe").is_file())
         self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b837130000c3"))
 

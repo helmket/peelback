@@ -1,0 +1,112 @@
+import contextlib
+import gzip
+from hashlib import sha256
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import unpack
+import unpack_integrity
+from unpack_diff import diff_bytes
+
+
+CLI = Path(__file__).resolve().parents[1] / "peelback.py"
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.input = self.root / "file name.gz"
+        self.input.write_bytes(gzip.compress(b"replay me"))
+        self.first = self.root / "first"
+        self.second = self.root / "second"
+
+    def cli(self, *args, code=0):
+        result = subprocess.run([sys.executable, "-B", str(CLI), *map(str, args)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return result
+
+    def test_replay_inputs_settings_archive_and_password(self):
+        secret = self.root / "private-password-file"
+        secret.write_bytes(b"password-not-for-the-report")
+        result = self.cli(self.input, "--format", "gzip", "--max-depth", 2, "--no-backends",
+                          "--xor-key", 42, "--xor-key", 43, "--password-file", secret, "-o", self.first)
+        self.assertIn("Verified ", result.stderr)
+        saved = (self.first / "session.json").read_bytes()
+        self.assertNotIn(secret.name.encode(), saved)
+        self.assertNotIn(secret.read_bytes(), saved)
+        self.assertNotIn(sha256(secret.read_bytes()).hexdigest().encode(), saved)
+        session = json.loads(saved)
+        self.assertEqual(session["options"]["xor_key"], [42, 43])
+        with ZipFile(self.first / "scripts.zip") as archive:
+            self.assertIn("peelback.py", archive.namelist())
+            self.assertNotIn(self.input.name, archive.namelist())
+            self.assertEqual(session["sources"], {
+                name: sha256(archive.read(name)).hexdigest() for name in archive.namelist()})
+        self.cli("--replay", self.first, self.input, "-o", self.second, code=2)
+        self.assertFalse(self.second.exists())
+        self.cli("--replay", self.first, self.input, "--password-file", secret, "-o", self.second)
+        for name in ("session.json", "report.json", "scripts.zip"):
+            self.assertEqual((self.first / name).read_bytes(), (self.second / name).read_bytes())
+        self.assertFalse(unpack_integrity.verify(self.second)["errors"])
+
+    def test_changed_input_and_untrusted_paths_cannot_be_replayed(self):
+        self.cli(self.input, "-o", self.first)
+        manifest = self.first / "session.json"
+        self.input.write_bytes(b"changed")
+        args = ["--replay", manifest, self.input, "-o", self.second]
+        self.assertIn("SHA-256", self.cli(*args, code=2).stderr)
+        saved = json.loads(manifest.read_bytes())
+        saved["options"]["upx"] = "unexpected.exe"
+        manifest.write_text(json.dumps(saved), encoding="utf-8")
+        self.assertIn("Invalid session options", self.cli(*args, code=2).stderr)
+        self.assertFalse(self.second.exists())
+
+    def test_batch_replay_detects_added_file(self):
+        source = self.root / "batch"
+        source.mkdir()
+        self.input.rename(source / "example.gz")
+        self.cli(source, "--max-depth", 1, "-o", self.first)
+        self.cli(source, "--replay", self.first, "-o", self.second)
+        (source / "added").write_bytes(b"new")
+        self.cli(source, "--replay", self.first, "-o", self.root / "third", code=2)
+
+    def test_corruption_between_index_and_publish_aborts(self):
+        write = unpack_integrity.write_index
+
+        def corrupt(root, *args):
+            write(root, *args)
+            (root / "summary.md").write_bytes(b"changed")
+
+        with patch.object(sys, "argv", ["peelback.py", str(self.input), "-o", str(self.first)]), \
+                patch.object(unpack_integrity, "write_index", corrupt), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+            unpack.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("summary.md", err.getvalue())
+        self.assertFalse(self.first.exists())
+
+    def test_byte_diff_across_blocks_and_empty_files(self):
+        a, b = self.root / "a", self.root / "b"
+        a.touch()
+        b.touch()
+        self.assertTrue(diff_bytes(a, b)["identical"])
+        a.write_bytes(b"a" * (1024 * 1024 + 1))
+        b.write_bytes(b"a" * (1024 * 1024 - 1) + b"xxend")
+        self.cli("--diff-bytes", a, b, "-o", self.first)
+        diff = json.loads((self.first / "diff.json").read_bytes())
+        self.assertEqual((diff["different"], diff["extra"]), (2, 3))
+        self.assertEqual(diff["first_difference"], 1048575)
+        self.assertEqual(diff["last_difference"], 1048579)
+        self.cli("--diff-bytes", a, b, "--replay", self.first, "-o", self.second)
+        self.assertEqual((self.first / "diff.md").read_bytes(), (self.second / "diff.md").read_bytes())
+        self.assertFalse(unpack_integrity.verify(self.first)["errors"])

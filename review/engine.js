@@ -8,7 +8,8 @@ function reviewEngine() {
   const validSize = value => Number.isSafeInteger(value) && value >= 0;
   const isLog = doc => Array.isArray(doc?.events) && ('mode' in doc || 'event_count' in doc);
   const isReport = doc => typeof doc?.format === 'string' && !!doc.input;
-  const isSession = doc => doc?.schema === 'unpacker-review/1';
+  const isSession = doc => ['peelback-review/1','unpacker-review/1'].includes(doc?.schema);
+  const isRun = doc => doc?.schema === 'peelback-session/1' && Array.isArray(doc.inputs);
 
   async function sha256(blob, inspectBytes) {
     if (blob.size > maxBytes) throw Error('Exceeds the 512 MiB hashing limit');
@@ -32,7 +33,7 @@ function reviewEngine() {
       if (/\.json$/i.test(path)) {
         if (file.size > 128 * 1024 * 1024) throw Error('JSON exceeds 128 MiB');
         const doc = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
-        if (isLog(doc) || isReport(doc) || isSession(doc)) row.doc = doc;
+        if (isLog(doc) || isReport(doc) || isSession(doc) || isRun(doc)) row.doc = doc;
       }
     } catch (e) {
       row.error = e.message;
@@ -153,15 +154,25 @@ function reviewEngine() {
     const n = Math.min(a.size, b.size);
     const extra = Math.abs(a.size - b.size);
     const block = 1024 * 1024;
-    let different = 0;
+    let different = 0, first = null, last = null;
     for (let i = 0; i < n; i += block) {
       const end = Math.min(n, i + block);
       const [left, right] = await Promise.all([a, b].map(async file =>
         new Uint8Array(await file.slice(i, end).arrayBuffer())));
-      for (let j = 0; j < left.length; j++) if (left[j] !== right[j]) different++;
+      for (let j = 0; j < left.length; j++) {
+        if (left[j] === right[j]) continue;
+        different++;
+        first ??= i + j;
+        last = i + j;
+      }
       tick(end, n);
     }
-    return {lengths: [a.size, b.size], compared: n, different, extra, identical: !extra && !different};
+    if (extra) {
+      first ??= n;
+      last = n + extra - 1;
+    }
+    return {lengths: [a.size, b.size], compared: n, different, extra, identical: first === null,
+      first_difference: first, last_difference: last};
   }
 
   function session(rows, assessments, settings, comparison, runtime) {
@@ -170,7 +181,7 @@ function reviewEngine() {
       if (doc && sha256) documents[sha256] = doc;
       return {path, size, sha256, error, document: !!doc};
     });
-    return {schema: 'unpacker-review/1', version, saved: new Date().toISOString(),
+    return {schema: 'peelback-review/1', version, saved: new Date().toISOString(),
       runtime, settings, files, documents, assessments, comparison,
       reviewSource: reviewEngine.toString()};
   }
@@ -184,7 +195,7 @@ function reviewEngine() {
       if (!path || rows.has(path) || !validSize(f.size) ||
           !(digestPattern.test(f.sha256) || (f.error && !f.sha256))) throw Error('Invalid session file');
       const doc = f.document ? data.documents[f.sha256] : undefined;
-      if (f.document && !(isReport(doc) || isLog(doc))) throw Error('Invalid saved document');
+      if (f.document && !(isReport(doc) || isLog(doc) || isRun(doc))) throw Error('Invalid saved document');
       rows.set(path, {path, size: f.size, sha256: f.sha256, doc, error: f.error});
     }
     return rows;
@@ -368,7 +379,7 @@ function reviewEngine() {
     return entries;
   }
 
-  return {version, sha256, isReport, isLog, isSession, inspect, group, assess, extract,
+  return {version, sha256, isReport, isLog, isSession, isRun, inspect, group, assess, extract,
     compare, session, restore, logSummary, localPath, list, references};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();

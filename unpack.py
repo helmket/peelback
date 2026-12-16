@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unpack layered files and recover executable analysis data offline."""
+"""Peelback unpacks layered files and recovers executable analysis data offline."""
 
 import argparse
 from dataclasses import asdict, dataclass
@@ -17,6 +17,7 @@ import zlib
 import unpack_backends
 import unpack_diff
 import unpack_integrity
+import unpack_session
 import unpack_dotnet
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
@@ -1008,8 +1009,7 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
                 c_rep = recover_pe(c_blob, Path(c_name), opts, c_dir, nested=True, allow_lift=False, rec_depth=rec_depth + 1)
             except FormatError:
                 continue
-            (c_dir / "report.json").write_text(json.dumps(c_rep, indent=2) + "\n", encoding="utf-8")
-            (c_dir / "summary.md").write_text(unpack_triage.render_summary_markdown(c_rep), encoding="utf-8")
+            write_report(c_dir, c_rep)
             child_reports.append({
                 "name": c_name, "origin": c_origin, "sha256": c_sha, "size": len(c_blob),
                 "status": c_rep.get("status", "?"),
@@ -1078,8 +1078,7 @@ class LayerWalker:
                 entry.update(status="invalid", reason=str(exc))
             else:
                 report_path = f"pe/{layer_id:04d}/report.json"
-                (self.stage / report_path).write_text(json.dumps(report, indent=2) + "\n",
-                                                     encoding="utf-8")
+                write_report(folder, report)
                 attempted = [item for item in report.get("backends", ()) if item["status"] != "skipped"]
                 self.nested_lifts += len(attempted)
                 status = "partial" if any(item["status"] == "failed" for item in attempted) else report["status"]
@@ -1184,14 +1183,26 @@ def address(value):
     return number
 
 
+def write_report(stage, report):
+    unpack_integrity.assess_report(stage.resolve(), report)
+    (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (stage / "summary.md").write_text(unpack_triage.render_summary_markdown(report), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=f"Peelback {unpack_session.VERSION}")
+    parser.add_argument("--check-deps", action="store_true", help="check pinned Python integrations")
+    parser.add_argument("--replay", type=Path, help="reuse settings from a prior session.json or output directory")
     parser.add_argument("input", nargs="?", type=Path, help="executable, archive, stream, encoded file, or directory")
     parser.add_argument("--verify", type=Path, metavar="REPORT_OR_DIRECTORY",
                         help="verify saved artifact sizes and SHA-256 hashes offline")
     parser.add_argument("-o", "--output", type=Path,
                         help="new directory for the extracted data and report")
-    parser.add_argument("--diff", nargs=2, type=Path, metavar=("OLD", "NEW"),
+    compare = parser.add_mutually_exclusive_group()
+    compare.add_argument("--diff-bytes", nargs=2, type=Path, metavar=("OLD", "NEW"),
+                         help="compare raw files at matching byte offsets")
+    compare.add_argument("--diff", nargs=2, type=Path, metavar=("OLD", "NEW"),
                         help="compare two existing report.json files or unpacker output directories")
     parser.add_argument("--yara", type=Path, help="YARA rule file or directory of .yar/.yara rules")
     parser.add_argument("--recursive", action="store_true",
@@ -1226,8 +1237,14 @@ def main():
     parser.add_argument("--sys32", type=Path, help="optional directory containing real Windows x64 System32 DLLs for Unicorn")
     parser.add_argument("--ilspy", type=Path, help="path to the ilspycmd executable for .NET decompilation")
     opts = parser.parse_args()
+    if opts.check_deps:
+        if len(sys.argv) != 2:
+            parser.error("--check-deps takes no other arguments")
+        result = unpack_session.dependency_status()
+        print(json.dumps(result, indent=2))
+        return int(any(not item["ok"] for item in result["packages"].values()))
     if opts.verify is not None:
-        if opts.input or opts.output or opts.diff or opts.backend or opts.dump:
+        if opts.input or opts.output or opts.diff or opts.diff_bytes or opts.replay or opts.backend or opts.dump:
             parser.error("--verify takes only a saved report or output directory")
         try:
             result = unpack_integrity.verify(opts.verify)
@@ -1237,11 +1254,15 @@ def main():
         return int(bool(result["errors"]))
     if opts.output is None:
         parser.error("the following arguments are required: -o/--output")
-    if opts.diff:
+    if opts.diff or opts.diff_bytes:
         if opts.input is not None:
-            parser.error("--diff cannot be combined with a positional input path")
+            parser.error("Comparison cannot be combined with a positional input path")
     elif opts.input is None:
         parser.error("the following arguments are required: input")
+    try:
+        replay = unpack_session.load(opts.replay, parser, opts) if opts.replay else None
+    except (FormatError, OSError) as exc:
+        parser.error(str(exc))
     if opts.dump_layout == "mapped" and not opts.dump:
         parser.error("--dump-layout mapped requires --dump")
     if not 1 <= opts.max_depth <= 16:
@@ -1293,20 +1314,29 @@ def main():
                   opts.format if opts.format != "auto" else None)
         settings = {"format": forced or "auto", "max_depth": opts.max_depth,
                     "recursive": opts.recursive, "backend_timeout": opts.backend_timeout,
+                    "backend_memory": opts.backend_memory,
                     "backends": "off" if opts.no_backends else opts.backend or "auto"}
 
-        if opts.diff:
-            diff_obj = unpack_diff.diff_reports(opts.diff[0], opts.diff[1])
+        if opts.diff or opts.diff_bytes:
+            if opts.diff_bytes:
+                mode = "diff-bytes"
+                diff_obj = unpack_diff.diff_bytes(*opts.diff_bytes)
+                inputs = diff_obj["files"]
+                markdown = unpack_diff.render_byte_diff(diff_obj)
+                print(f"diff: identical={diff_obj['identical']}")
+            else:
+                mode = "diff"
+                diff_obj = unpack_diff.diff_reports(*opts.diff)
+                inputs = [unpack_integrity.file_digest(Path(diff_obj[key]["report"])) for key in ("old", "new")]
+                markdown = unpack_diff.render_diff_markdown(diff_obj)
+                print(f"diff: identical_sha256={diff_obj['identical_sha256']}")
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".unpack-", dir=output.parent) as temporary:
                 stage = Path(temporary) / "result"
                 stage.mkdir()
                 (stage / "diff.json").write_text(json.dumps(diff_obj, indent=2) + "\n", encoding="utf-8")
-                (stage / "diff.md").write_text(unpack_diff.render_diff_markdown(diff_obj), encoding="utf-8")
-                if output.exists() or output.is_symlink():
-                    raise FormatError("Output directory already exists")
-                stage.rename(output)
-            print(f"diff: identical_sha256={diff_obj['identical_sha256']}")
+                (stage / "diff.md").write_text(markdown, encoding="utf-8")
+                unpack_session.publish(stage, opts, settings, mode, inputs, replay)
             print(output / "diff.json")
             print(output / "diff.md")
             return 0
@@ -1324,20 +1354,28 @@ def main():
             if len(files) > MAX_BATCH_FILES:
                 batch_warnings.append(f"Batch input limit reached ({MAX_BATCH_FILES} files)")
                 files = files[:MAX_BATCH_FILES]
+            if replay is not None:
+                expected = [{"name": p.relative_to(opts.input).as_posix(),
+                             "sha256": unpack_integrity.file_digest(p)} for p in files]
+                unpack_session.check_inputs(replay, "batch", expected)
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=".unpack-", dir=output.parent) as temporary:
                 stage = Path(temporary) / "result"
                 stage.mkdir()
                 items = []
+                inputs = []
                 started = time.monotonic()
                 for idx, item_path in enumerate(files):
-                    rel_name = str(item_path.relative_to(opts.input)).replace("\\", "/")
+                    rel_name = item_path.relative_to(opts.input).as_posix()
                     safe = re.sub(r"[^A-Za-z0-9._-]", "_", item_path.name).strip(".")[:80] or "file"
                     sub_rel = f"items/{idx:04d}-{safe}"
                     sub_dir = stage / sub_rel
                     sub_dir.mkdir(parents=True)
+                    identity = {"name": rel_name, "sha256": None}
+                    inputs.append(identity)
                     try:
                         blob = read_input(item_path)
+                        identity["sha256"] = sha256(blob).hexdigest()
                         item_kind = forced or detect_format(blob)
                         if item_kind == "pe":
                             sub_rep = recover_pe(blob, item_path, opts, sub_dir)
@@ -1350,8 +1388,7 @@ def main():
                             "format": "error", "input": {"name": rel_name, "size": 0, "sha256": ""},
                             "status": "failed", "error": str(exc), "warnings": [],
                         }
-                    (sub_dir / "report.json").write_text(json.dumps(sub_rep, indent=2) + "\n", encoding="utf-8")
-                    (sub_dir / "summary.md").write_text(unpack_triage.render_summary_markdown(sub_rep), encoding="utf-8")
+                    write_report(sub_dir, sub_rep)
                     byovd_flags = [
                         d["known_byovd"]["family"] for d in sub_rep.get("drivers", ())
                         if d.get("known_byovd")
@@ -1376,14 +1413,12 @@ def main():
                     "items": items,
                     "warnings": batch_warnings,
                 }
-                (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-                (stage / "summary.md").write_text(unpack_triage.render_summary_markdown(report), encoding="utf-8")
-                unpack_integrity.write_index(stage, settings)
-                if output.exists() or output.is_symlink():
-                    raise FormatError("Output directory already exists")
-                stage.rename(output)
+                write_report(stage, report)
+                unpack_session.publish(stage, opts, settings, "batch", inputs, replay)
         else:
             data = read_input(opts.input)
+            inputs = [{"name": opts.input.name, "sha256": sha256(data).hexdigest()}]
+            unpack_session.check_inputs(replay, "single", inputs)
             kind = forced or detect_format(data)
             if opts.dump and kind != "pe":
                 raise FormatError("--dump applies to a Windows PE input")
@@ -1399,14 +1434,10 @@ def main():
                     walker = LayerWalker(stage, opts, password)
                     walker.visit(data, opts.input.name, forced=forced)
                     report = walker.report()
-                (stage / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-                (stage / "summary.md").write_text(unpack_triage.render_summary_markdown(report), encoding="utf-8")
-                unpack_integrity.write_index(stage, settings)
-                if output.exists() or output.is_symlink():
-                    raise FormatError("Output directory already exists")
-                stage.rename(output)
-    except (FormatError, OSError) as exc:
-        parser.exit(2, f"unpack.py: {exc}\n")
+                write_report(stage, report)
+                unpack_session.publish(stage, opts, settings, "single", inputs, replay)
+    except (FormatError, OSError, unpack_integrity.IntegrityError) as exc:
+        parser.exit(2, f"{parser.prog}: {exc}\n")
     if report.get("extraction"):
         extracted = report["extraction"]
         print(f"{extracted['format']} {extracted['status']}: {extracted['members']} files, "

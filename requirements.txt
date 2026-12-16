@@ -1,0 +1,3 @@
+# Optional Python integrations. Core extraction uses the standard library.
+unicorn==2.1.4
+yara-python==4.5.4
