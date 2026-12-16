@@ -40,7 +40,11 @@ function table(headings, entries, cells) {
   const more = button('Show more', append);
   function append() {
     for (const row of entries.slice(count, count + 150)) {
-      body.append(el('tr', '', ...cells(row, count++).map(v => el('td', '', v))));
+      body.append(el('tr', '', ...cells(row, count++).map((value, i) => {
+        const cell = el('td', '', value);
+        cell.dataset.heading = headings[i];
+        return cell;
+      })));
     }
     more.hidden = count >= entries.length;
   }
@@ -254,7 +258,7 @@ function reportsView() {
   if (item.score !== null) {
     const evidence = el('div','',el('h3','', 'Reconstruction evidence · ' + item.score + ' / 5'),
       text('File and section hashes are checked here. The last three tests come from the report.'));
-    for (const [criterion, passed] of item.criteria) evidence.append(el('p','', passed ? '✓ ' : '– ', criterion));
+    for (const [criterion, passed] of item.criteria) evidence.append(el('p','', criterion, passed ? ' · Passed' : ' · Unverified'));
     const notes = el('div','',el('h3','','Limitations'));
     for (const note of item.limitations) notes.append(text(note));
     if (!item.limitations.length) notes.append(text('No explicit limitations recorded.'));
@@ -266,7 +270,7 @@ function reportsView() {
     c.kind, el('div','', c.path, c.range ? text('Slice · ' + size(c.range[1])) : ''), tag(c.state)]));
   const others = panel(title('Batch results'),table(['Report','State','Hashes'],results,r => [
     button(r.path, () => {settings.report = r.path; render(); window.scrollTo(0,0);},'link'),
-    tag(r.status), r.total ? r.matched + ' / ' + r.total : '—']));
+    tag(r.status), r.total ? r.matched + ' / ' + r.total : 'No hashes']));
   const output = el('div','', header,verification);
   if (results.length > 1) output.append(others);
   return output;
@@ -283,7 +287,7 @@ function compareView() {
     const other = rows.get(settings[key === 'left' ? 'right' : 'left']);
     if (engine.isReport(r.doc) || engine.isReport(other.doc)) {
       const doc = r.doc;
-      box.append(text('Format · ' + (doc?.format || '—')), text('Status · ' + (doc?.status || '—')),
+      box.append(text('Format · ' + (doc?.format || 'Unknown')), text('Status · ' + (doc?.status || 'Unknown')),
         text('Recovered sections · ' + engine.list(doc?.recovered_sections).length),
         text('Warnings · ' + engine.list(doc?.warnings).length));
     }
@@ -323,7 +327,7 @@ function networkView() {
     if (!filtered.length) return text('No matching events');
     return table(['Event','Method','Destination','Recorded data'], filtered, ({e,path,mode}) => [
       el('div','',e?.api, text(path), el('small','',mode || 'Mode unknown')),
-      e?.method || '—', e?.url || e?.host || '—', details('View event ' + (e?.sequence ?? ''),e)]);
+      e?.method || 'Unknown', e?.url || e?.host || 'Unknown', details('View event ' + (e?.sequence ?? ''),e)]);
   });
   return panel(line(title('Recorded events'),input),
     text(fmt(summary.events) + ' events · ' + size(summary.capturedBytes) + ' captured · ' +
@@ -362,22 +366,27 @@ function sessionView() {
 
 function render() {
   $('welcome').hidden = rows.size > 0;
-  $('workspace').hidden = !rows.size;
+  $('workspace').hidden = $('save').hidden = !rows.size;
   $('save').disabled = !rows.size || !!archive;
   if (!rows.size) return;
   const groups = engine.group(all());
   const duplicates = rows.size - groups.length;
-  const stats = [['Files',fmt(rows.size)],['Unique contents',fmt(groups.length)],
-    ['Duplicate paths',fmt(duplicates)],['Unique size',size(groups.reduce((n,g) => n + g[0].size,0))]];
+  const uniqueSize = size(groups.reduce((n,g) => n + g[0].size,0));
   $('mode').textContent = archive ? 'Saved snapshot · ' + all().filter(r => !r.file).length + ' files detached' :
     demo ? 'Sample session' : 'Local workspace';
-  $('stats').replaceChildren(...stats.map(([k,v]) => el('div','stat',k,el('strong','',v))));
+  $('stats').textContent = fmt(rows.size) + (rows.size === 1 ? ' file' : ' files') +
+    ', ' + fmt(groups.length) + ' unique (' + uniqueSize + '), ' +
+    fmt(duplicates) + (duplicates === 1 ? ' duplicate path' : ' duplicate paths');
   const views = new Map([['Files', filesView],['Reports',reportsView],['Compare',compareView],
     ['Network',networkView],['Session',sessionView]]);
   if (!views.has(settings.tab)) settings.tab = 'Files';
   const counts = {Files:rows.size, Reports:results.length, Network:logs().reduce((n,r)=>n+r.doc.events.length,0)};
   $('nav').replaceChildren(...[...views.keys()].map(name => {
-    const b = button(name, () => {settings.tab = name; render();});
+    const b = button(name, () => {
+      settings.tab = name;
+      render();
+      $('nav').querySelector('[aria-current]').focus({preventScroll:true});
+    });
     if (name in counts) b.append(el('small','',counts[name]));
     if (name === settings.tab) b.setAttribute('aria-current','page');
     return b;

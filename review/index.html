@@ -4,65 +4,54 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
-  <title>Peelback · Local review</title>
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Peelback Review | Local file inspection</title>
+  <meta name="description" content="Check Peelback reports against local files, compare files byte by byte and review saved network logs in your browser.">
+  <meta property="og:image" content="preview.svg">
+  <link rel="icon" href="data:,">
   <link rel="stylesheet" href="style.css">
   <script defer src="engine.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
 <header><div class="wrap bar">
-  <div class="brand">
-    <svg width="34" height="36" viewBox="0 0 36 36" aria-hidden="true">
-      <path fill="#aea4ff" d="M1 10 18 1l17 9-17 9z"/>
-      <path fill="#8475ff" d="m1 15 17 9 17-9v6l-17 9L1 21z"/>
-      <path fill="#5141ce" d="m1 23 17 9 17-9v4l-17 9L1 27z"/>
-    </svg>Peelback<span>Review</span>
-  </div>
-  <div class="actions"><span class="local">Local only</span>
-    <button id="open">Open session</button><button id="save" class="primary" disabled>Save session</button>
+  <div class="brand">Peelback Review</div>
+  <div class="actions">
+    <button id="open">Open session</button><button id="save" class="primary" hidden disabled>Save session</button>
   </div>
 </div></header>
 <main class="wrap">
-  <input type="file" multiple hidden id="files">
-  <input type="file" multiple webkitdirectory hidden id="folder">
-  <input type="file" accept=".json" hidden id="session">
+  <input type="file" multiple hidden id="files" aria-label="Choose files">
+  <input type="file" multiple webkitdirectory hidden id="folder" aria-label="Choose folder">
+  <input type="file" accept=".json" hidden id="session" aria-label="Choose session">
   <div id="notice" role="status" hidden></div>
   <div id="progress" hidden>
     <div class="line"><span id="task"></span><span id="eta"></span><button id="cancel">Cancel</button></div>
-    <progress id="meter" max="1" value="0"></progress>
+    <progress id="meter" aria-labelledby="task" max="1" value="0"></progress>
   </div>
   <section id="welcome">
-    <div class="eyebrow">Local workspace</div>
-    <h1>Review your artifacts</h1>
-    <p>Unpack .NET bundles, gzexe, ZIP and gzip files, verify reports and compare artifacts.</p>
     <div class="drop">
-      <svg viewBox="0 0 240 146" width="225" height="137" aria-hidden="true">
-        <g fill="none" stroke="#b3aaf5" stroke-dasharray="3 5">
-          <path d="M14 48 196 139M226 48 44 139M7 100 189 9M233 100 51 9"/>
-        </g>
-        <path fill="#e3e0fc" d="m48 102 72-36 72 36-72 37z"/>
-        <path fill="#6454de" d="m48 87 72-36 72 36v9l-72 36-72-36z"/>
-        <path fill="#887bf6" d="m48 87 72-36 72 36-72 36z"/>
-        <path fill="#4538b1" d="m120 123 72-36v9l-72 36z"/>
-        <path fill="#bcb4fd" stroke="#7868db" d="m48 65 72-36 72 36v7l-72 36-72-36z"/>
-        <path fill="#e9e6ff" stroke="#7868db" d="m48 65 72-36 72 36-72 36z"/>
-        <path fill="#c9c1ff" stroke="#7868db" d="m48 42 72-36 72 36v7l-72 36-72-36z"/>
-        <path fill="white" stroke="#7868db" d="m48 42 72-36 72 36-72 36z"/>
-        <path stroke="#7766ee" stroke-width="4" stroke-linecap="round" d="m102 35 34 17m-21-24 34 17m-60-4 21 11"/>
-        <g fill="#8376f7"><circle cx="27" cy="74" r="3"/><circle cx="207" cy="32" r="3"/></g>
-      </svg>
-      <h2>Drop a folder or files here</h2>
-      <p>Choose a full output folder to check its artifacts automatically.</p>
-      <div class="actions"><button class="primary" id="pickFolder">Choose folder</button><button id="pickFiles">Select files</button></div>
+      <div>
+        <h1>Drop files or a folder here</h1>
+        <p>Check a report against its output folder, compare files byte by byte or unpack an archive.</p>
+        <div class="actions">
+          <button class="primary" id="pickFolder">Choose folder</button>
+          <button id="pickFiles">Select files</button>
+        </div>
+      </div>
     </div>
-    <div class="foot"><span>Files stay in this browser. Nothing is uploaded or executed.</span>
-      <button id="demo" class="link">Explore sample session →</button></div>
+    <div class="foot">
+      <p>Files stay on this device.</p>
+      <button id="demo" class="link">Explore sample session</button>
+    </div>
   </section>
   <section id="workspace" hidden>
-    <div class="line title"><div><div class="eyebrow" id="mode"></div><h1>Artifact review</h1></div>
+    <div class="line title">
+      <h1>Artifact review</h1>
       <div class="actions"><button id="reset">Clear</button><button id="addFiles">Add files</button><button class="primary" id="addFolder">Add folder</button></div>
     </div>
-    <div class="stats" id="stats"></div>
+    <p class="summary"><span id="mode"></span> <span id="stats"></span></p>
     <nav aria-label="Views" id="nav"></nav>
     <div id="view"></div>
   </section>
