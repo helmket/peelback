@@ -264,23 +264,28 @@ STDCALL_NARGS = {
     "LoadLibraryA": 1, "LoadLibraryW": 1, "GetModuleHandleA": 1, "GetModuleHandleW": 1,
     "GetProcAddress": 2, "IsDebuggerPresent": 0, "CheckRemoteDebuggerPresent": 2,
     "HeapAlloc": 3, "HeapFree": 3, "GetProcessHeap": 0, "ExitProcess": 1,
+    "GlobalAlloc": 2, "GlobalFree": 1, "GlobalLock": 1, "GlobalUnlock": 1,
+    "LocalAlloc": 2, "LocalFree": 1,
     "GetTickCount": 0, "Sleep": 1, "CloseHandle": 1, "GetLastError": 0, "SetLastError": 1,
     "CreateFileA": 7, "CreateFileW": 7, "ReadFile": 5, "GetCurrentProcessId": 0,
     "GetCurrentThreadId": 0, "GetCurrentProcess": 0, "GetCurrentThread": 0,
     "AddVectoredExceptionHandler": 2, "OutputDebugStringA": 1, "OutputDebugStringW": 1,
     "GetSystemMetrics": 1, "FindWindowA": 2, "FindWindowW": 2,
+    "MessageBoxA": 4, "MessageBoxW": 4,
 }
 STDCALL_NARGS.update(unpack_network.NARGS)
 
 
 def run_unicorn_x86(data, pe, filename, destination, timeout=60):
     """32-bit x86 (PE32) hardened offline Unicorn sandbox with OEP, dynamic dump, and IAT rebuild."""
-    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE, UC_HOOK_INSN, UC_PROT_ALL
+    from unicorn import (Uc, UcError, UC_ERR_EXCEPTION, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE, UC_HOOK_INSN,
+                         UC_HOOK_MEM_INVALID, UC_PROT_ALL, UC_PROT_READ,
+                         UC_PROT_WRITE, UC_PROT_EXEC)
     from unicorn.x86_const import (
         UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDX,
-        UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_EIP,
+        UC_X86_REG_ESP, UC_X86_REG_EBP, UC_X86_REG_EIP, UC_X86_REG_ESI, UC_X86_REG_EDI,
         UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_SS, UC_X86_REG_FS,
-        UC_X86_REG_GDTR, UC_X86_INS_CPUID,
+        UC_X86_REG_GDTR, UC_X86_REG_EFLAGS, UC_X86_INS_CPUID,
     )
 
     mu = Uc(UC_ARCH_X86, UC_MODE_32)
@@ -302,21 +307,26 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
     trap_base = 0x76000000
     trap_size = 0x00100000
     ret_sentinel = trap_base + trap_size - 0x10
+    seh_sentinel = ret_sentinel - 0x20
+    petite_stub = bool(pe.sections and pe.sections[-1].name.lower() == ".petite")
+    page_protections = {}
 
     mu.mem_map(image_base, image_size, UC_PROT_ALL)
-    mu.mem_write(image_base, data[:pe.headers_size])
+    mu.mem_write(image_base, data[:min(len(data), image_size, pe.headers_size)])
     for sec in pe.sections:
         if sec.raw_size and sec.raw_offset + sec.raw_size <= len(data):
             end = min(sec.raw_size, image_size - sec.rva)
             if end > 0:
-                mu.mem_write(image_base + sec.rva, data[sec.raw_offset:sec.raw_offset + end])
+                raw_start = (sec.raw_offset - sec.raw_offset % pe.file_alignment
+                             if sec.raw_offset < pe.headers_size else sec.raw_offset)
+                mu.mem_write(image_base + sec.rva, data[raw_start:raw_start + end])
 
     mu.mem_map(stack_base, stack_size, UC_PROT_ALL)
     mu.mem_map(teb_addr, 0x10000, UC_PROT_ALL)
     mu.mem_map(kuser_addr, 0x2000, UC_PROT_ALL)
     mu.mem_map(heap_base, 0x02000000, UC_PROT_ALL)
     mu.mem_map(trap_base, trap_size, UC_PROT_ALL)
-    mu.mem_write(ret_sentinel, b"\x90" * 16)
+    mu.mem_write(seh_sentinel, b"\x90" * 0x30)
 
     # Clean 32-bit HEAP (Flags=2 at +0x40, ForceFlags=0 at +0x44)
     mu.mem_write(heap_base + 0x40, struct.pack("<II", 2, 0))
@@ -347,6 +357,9 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
     api_calls = [0]
     network = unpack_network.NetworkCapture(mu, 32)
     stopped = [False]
+    pending_fault = [None]
+    seh_active = [False]
+    petite_handler_start = [None]
     tick_ms = [1482000]
 
     def build_dll_32(dll_name, extra_funcs=()):
@@ -356,6 +369,30 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
         mu.mem_write(base, b"MZ" + b"\x00" * 62)
         mod = {"base": base, "name": dll_name, "exports": {}, "next_va": base + 0x1000}
         dll_mods[dll_name.lower()] = mod
+        if petite_stub:
+            # Petite resolves ordinal imports by reading the loaded DLL's PE
+            # export directory itself, rather than calling GetProcAddress.
+            # Expose deterministic ordinal traps in the synthetic DLL.
+            hdr = bytearray(0xB00)
+            hdr[:2] = b"MZ"
+            struct.pack_into("<I", hdr, 0x3C, 0x80)
+            hdr[0x80:0x84] = b"PE\0\0"
+            struct.pack_into("<HHIIIHH", hdr, 0x84, 0x14C, 0, 0, 0, 0, 0xE0, 0x2102)
+            opt = 0x98
+            struct.pack_into("<H", hdr, opt, 0x10B)
+            struct.pack_into("<I", hdr, opt + 28, base)
+            struct.pack_into("<II", hdr, opt + 56, 0x10000, 0x1000)
+            struct.pack_into("<I", hdr, opt + 92, 16)
+            struct.pack_into("<II", hdr, opt + 96, 0x200, 0x900)
+            struct.pack_into("<IIHHIIIIIII", hdr, 0x200,
+                             0, 0, 0, 0, 0x250, 1, 512, 0, 0x300, 0, 0)
+            hdr[0x250:0x250 + len(dll_name) + 1] = dll_name.encode("ascii") + b"\0"
+            for ordinal in range(1, 513):
+                struct.pack_into("<I", hdr, 0x300 + (ordinal - 1) * 4,
+                                 0x4000 + (ordinal - 1) * 16)
+                trap_to_api[base + 0x4000 + (ordinal - 1) * 16] = (dll_name, f"__ord_{ordinal}")
+            mu.mem_write(base, bytes(hdr))
+            mu.mem_write(base + 0x4000, (b"\xc3" + b"\x90" * 15) * 512)
         for fn in extra_funcs:
             resolve_32(mod, fn)
         return mod
@@ -382,10 +419,19 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
             if iat_rva + 4 <= image_size:
                 mu.mem_write(image_base + iat_rva, struct.pack("<I", va))
 
+    if petite_stub:
+        # Petite uses a deliberate write fault on the restored read-only header
+        # as its final control transfer. A fully writable image hides that SEH
+        # path and makes the stub report a false corruption error.
+        mu.mem_protect(image_base, 0x1000, UC_PROT_READ)
+        page_protections[image_base] = (0x02, UC_PROT_READ)
+
     first_exec = next((s for s in pe.sections if s.flags & 0x20000000), pe.sections[0])
     target_start = image_base + first_exec.rva
     target_end = target_start + max(first_exec.virtual_size, first_exec.raw_size)
     oep_va = [None]
+    mpress_defer = first_exec.name.lower().startswith(".mpress")
+    mpress_loader_entry = [None]
 
     def hook_dyn_exec(uc, addr, sz, ud):
         if addr not in dyn_exec_hits and len(dyn_exec_hits) < 16:
@@ -393,6 +439,9 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
             log.append(f"Dynamic exec @ {addr:#x}")
 
     def hook_api_32(uc, addr, sz, ud):
+        if addr == seh_sentinel:
+            uc.emu_stop()
+            return
         if addr == ret_sentinel:
             stopped[0] = True
             uc.emu_stop()
@@ -421,13 +470,40 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
             uc.hook_add(UC_HOOK_CODE, hook_dyn_exec, begin=base, end=base + sz_a - 1)
             eax = base
         elif fn == "VirtualProtect":
+            if len(log) < 200:
+                log.append(f"VirtualProtect32 addr={args[0]:#x} size={args[1]:#x} protect={args[2]:#x} old={args[3]:#x}")
+            old_protect = 0x40
+            if petite_stub and args[0] and args[1]:
+                flags = args[2] & 0xFF
+                perm = (UC_PROT_READ if flags & 0x02 or flags & 0x04 or flags & 0x20 or flags & 0x40 else 0)
+                perm |= UC_PROT_WRITE if flags & 0x04 or flags & 0x40 else 0
+                perm |= UC_PROT_EXEC if flags & 0x10 or flags & 0x20 or flags & 0x40 else 0
+                start = args[0] & ~0xFFF
+                end = _align_up(args[0] + args[1])
+                old_protect = page_protections.get(start, (0x40, UC_PROT_ALL))[0]
+                if perm and image_base <= start < end <= image_base + image_size:
+                    for page in range(start, end, 0x1000):
+                        uc.mem_protect(page, 0x1000, perm)
+                        page_protections[page] = (flags, perm)
             if args[3] >= 0x10000:
-                uc.mem_write(args[3], struct.pack("<I", 0x40))
+                uc.mem_write(args[3], struct.pack("<I", old_protect))
             eax = 1
-        elif fn == "HeapAlloc":
-            sz_h = max(args[2], 0x10)
-            eax = heap_cursor[0]
-            heap_cursor[0] += _align_up(sz_h, 0x10)
+        elif fn in ("HeapAlloc", "GlobalAlloc", "LocalAlloc"):
+            if len(log) < 200:
+                log.append(f"{fn}32 args={args[:3]}")
+            sz_h = max(args[2] if fn == "HeapAlloc" else args[1], 0x10)
+            allocated = _align_up(sz_h, 0x10)
+            if heap_cursor[0] + allocated <= heap_base + 0x02000000:
+                eax = heap_cursor[0]
+                heap_cursor[0] += allocated
+        elif fn in ("GlobalLock",):
+            eax = args[0]
+        elif fn in ("GlobalFree", "LocalFree", "GlobalUnlock"):
+            eax = 0
+        elif fn in ("MessageBoxA", "MessageBoxW"):
+            read_text = _read_wstr if fn.endswith("W") else _read_cstr
+            log.append(f"{fn}: {read_text(uc, args[1])[:160]!r} ({read_text(uc, args[2])[:80]!r})")
+            eax = 1
         elif fn == "GetProcessHeap":
             eax = heap_base
         elif fn in ("LoadLibraryA", "LoadLibraryW", "GetModuleHandleA", "GetModuleHandleW"):
@@ -471,10 +547,36 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
         uc.reg_write(UC_X86_REG_EIP, ret_addr)
 
     def hook_oep_32(uc, addr, sz, ud):
+        if seh_active[0]:
+            if not petite_stub or petite_handler_start[0] is None or addr >= petite_handler_start[0]:
+                return
         if bytes(uc.mem_read(addr, 1)) == b"\xC3":
+            return
+        if mpress_defer:
+            if mpress_loader_entry[0] is None:
+                mpress_loader_entry[0] = addr
+                log.append(f"MPRESS loader transfer at {addr:#x}")
+                return
+            if abs(addr - mpress_loader_entry[0]) < 0x1000:
+                return
+            # MPRESS commonly enters an import-fixing helper in the restored
+            # section before transferring to the application. Avoid treating
+            # that first helper as the OEP.
+            oep_va[0] = addr
+            log.append(f"OEP32 reached after MPRESS loader at {addr:#x}")
+            stopped[0] = True
+            uc.emu_stop()
             return
         oep_va[0] = addr
         log.append(f"OEP32 reached at {addr:#x}")
+        stopped[0] = True
+        uc.emu_stop()
+
+    def hook_rewritten_entry_32(uc, addr, sz, ud):
+        if bytes(uc.mem_read(ep_va, len(packed_entry_bytes))) == packed_entry_bytes:
+            return
+        oep_va[0] = addr
+        log.append(f"OEP32 reached at rewritten entry {addr:#x}")
         stopped[0] = True
         uc.emu_stop()
 
@@ -496,12 +598,41 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
         uc.reg_write(UC_X86_REG_EDX, regs[3])
         return 1
 
+    def hook_invalid_32(uc, access, addr, size, value, ud):
+        eip = uc.reg_read(UC_X86_REG_EIP)
+        pending_fault[0] = (access, addr, eip)
+        log.append(f"Invalid memory access {access} at {addr:#x}, size {size}, EIP {eip:#x}")
+        try:
+            regs = (UC_X86_REG_EAX, UC_X86_REG_EBX, UC_X86_REG_ECX, UC_X86_REG_EDX,
+                    UC_X86_REG_ESI, UC_X86_REG_EDI, UC_X86_REG_ESP, UC_X86_REG_EBP)
+            log.append("Fault32 registers: " + " ".join(f"{uc.reg_read(reg):#x}" for reg in regs)
+                       + f" code={bytes(uc.mem_read(eip, 16)).hex()}")
+        except Exception:
+            pass
+        return False
+
     ep_va = image_base + pe.entry_rva
+    packed_entry_bytes = bytes(mu.mem_read(ep_va, 16))
+    upack_candidate = None
+    if (pe.sections[0].raw_offset < pe.headers_size and
+            packed_entry_bytes[:1] == b"\xbe" and packed_entry_bytes[5:7] == b"\xad\x50"):
+        table_va = struct.unpack_from("<I", packed_entry_bytes, 1)[0]
+        if image_base <= table_va < image_base + image_size - 4:
+            candidate = struct.unpack("<I", bytes(mu.mem_read(table_va, 4)))[0]
+            if (target_start <= candidate < min(target_end, image_base + image_size - 32)
+                    and candidate != ep_va):
+                upack_candidate = (candidate, bytes(mu.mem_read(candidate, 32)))
     mu.hook_add(UC_HOOK_CODE, hook_api_32, begin=trap_base, end=trap_base + trap_size - 1)
     mu.hook_add(UC_HOOK_CODE, hook_api_32, begin=0x74000000, end=0x75FFFFFF)
+    entry_offset = pe.file_offset(pe.entry_rva)
+    pecompact_stub = (entry_offset is not None and
+                      b"PECompact2" in data[entry_offset:entry_offset + 128])
     if ep_va < target_start or ep_va >= target_end:
         mu.hook_add(UC_HOOK_CODE, hook_oep_32, begin=target_start, end=max(target_start, target_end - 1))
+    elif pecompact_stub:
+        mu.hook_add(UC_HOOK_CODE, hook_rewritten_entry_32, begin=ep_va, end=ep_va)
     mu.hook_add(UC_HOOK_INSN, hook_cpuid_32, None, 1, 0, UC_X86_INS_CPUID)
+    mu.hook_add(UC_HOOK_MEM_INVALID, hook_invalid_32)
 
     def _gdt_entry(base_a, limit_a, access, flags):
         e = (limit_a & 0xFFFF) | ((base_a & 0xFFFFFF) << 16)
@@ -531,6 +662,81 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
     mu.mem_write(esp, struct.pack("<I", ret_sentinel))
     mu.reg_write(UC_X86_REG_ESP, esp)
     mu.reg_write(UC_X86_REG_EBP, esp + 0x100)
+    mu.reg_write(UC_X86_REG_EBX, peb_addr)
+
+    def dispatch_seh_32(access, fault_addr, fault_eip):
+        try:
+            original_instruction = bytes(mu.mem_read(fault_eip, 12))
+            frame = struct.unpack("<I", bytes(mu.mem_read(teb_addr, 4)))[0]
+            if not stack_base <= frame < stack_base + stack_size - 8:
+                return None
+            handler = struct.unpack("<I", bytes(mu.mem_read(frame + 4, 4)))[0]
+            if not image_base <= handler < image_base + image_size:
+                return None
+            if petite_stub:
+                # Windows installs an exception-dispatch registration in FS:0
+                # while invoking an x86 SEH handler. Petite walks that link
+                # to the registration it installed and reuses its stack area.
+                guard = frame - 0x200
+                mu.mem_write(guard, struct.pack("<II", frame, seh_sentinel))
+                mu.mem_write(teb_addr, struct.pack("<I", guard))
+                mu.reg_write(UC_X86_REG_ESP, guard - 0x40)
+                mu.reg_write(UC_X86_REG_EFLAGS, mu.reg_read(UC_X86_REG_EFLAGS) & ~0x100)
+                mu.reg_write(UC_X86_REG_EIP, handler)
+                seh_active[0] = True
+                if petite_handler_start[0] is None:
+                    petite_handler_start[0] = handler
+                log.append(f"SEH32 Petite {fault_eip:#x} -> {handler:#x} code={access:#x}")
+                return handler
+            # Windows CONTEXT_i386: control, integer and segment registers.
+            regs = (
+                (0x9C, UC_X86_REG_EDI), (0xA0, UC_X86_REG_ESI),
+                (0xA4, UC_X86_REG_EBX), (0xA8, UC_X86_REG_EDX),
+                (0xAC, UC_X86_REG_ECX), (0xB0, UC_X86_REG_EAX),
+                (0xB4, UC_X86_REG_EBP), (0xB8, UC_X86_REG_EIP),
+                (0xC0, UC_X86_REG_EFLAGS), (0xC4, UC_X86_REG_ESP),
+            )
+            context = bytearray(0x2CC)
+            struct.pack_into("<I", context, 0, 0x10007)
+            for offset, reg in regs:
+                struct.pack_into("<I", context, offset, mu.reg_read(reg) & 0xFFFFFFFF)
+            call_base = (mu.reg_read(UC_X86_REG_ESP) - 0x1000) & ~0xF
+            if call_base < stack_base + 0x2000:
+                return None
+            record_va = call_base + 0x100
+            context_va = call_base + 0x200
+            call_sp = call_base + 0x40
+            record = bytearray(0x50)
+            kind = 1 if access in (20, 22) else 8 if access in (21, 23) else 0
+            struct.pack_into("<IIIII", record, 0, 0xC0000005, 0, 0, fault_eip, 2)
+            struct.pack_into("<II", record, 0x14, kind, fault_addr)
+            mu.mem_write(record_va, bytes(record))
+            mu.mem_write(context_va, bytes(context))
+            mu.mem_write(call_sp, struct.pack("<IIIII", seh_sentinel, record_va, frame, context_va, 0))
+            mu.reg_write(UC_X86_REG_ESP, call_sp)
+            mu.reg_write(UC_X86_REG_EIP, handler)
+            seh_active[0] = True
+            try:
+                mu.emu_start(handler, seh_sentinel, timeout=2_000_000)
+            finally:
+                seh_active[0] = False
+            disposition = mu.reg_read(UC_X86_REG_EAX) & 0xFFFFFFFF
+            new_eip = struct.unpack("<I", bytes(mu.mem_read(context_va + 0xB8, 4)))[0]
+            log.append(f"SEH32 handler {handler:#x} returned {disposition:#x}, context EIP {new_eip:#x}, "
+                       f"code {bytes(mu.mem_read(fault_eip, 12)).hex()}")
+            if mu.reg_read(UC_X86_REG_EIP) != seh_sentinel or disposition != 0:
+                return None
+            changed = bytes(mu.mem_read(context_va, len(context)))
+            resume = struct.unpack_from("<I", changed, 0xB8)[0]
+            if resume == fault_eip and bytes(mu.mem_read(fault_eip, 12)) == original_instruction:
+                return None
+            for offset, reg in regs:
+                mu.reg_write(reg, struct.unpack_from("<I", changed, offset)[0])
+            log.append(f"SEH32: {fault_eip:#x} -> {resume:#x}")
+            return resume
+        except Exception as exc:
+            log.append(f"SEH32 dispatch failed: {exc}")
+            return None
 
     cur = ep_va
     while time.monotonic() < deadline and not stopped[0]:
@@ -538,24 +744,49 @@ def run_unicorn_x86(data, pe, filename, destination, timeout=60):
         try:
             mu.emu_start(cur, 0, timeout=min(rem_us, 15_000_000))
         except Exception as exc:
+            if pending_fault[0] is not None:
+                fault = pending_fault[0]
+                pending_fault[0] = None
+                resumed = dispatch_seh_32(*fault)
+                if resumed is not None:
+                    cur = resumed
+                    continue
+            if petite_stub and isinstance(exc, UcError) and exc.errno == UC_ERR_EXCEPTION:
+                fault_eip = mu.reg_read(UC_X86_REG_EIP)
+                resumed = dispatch_seh_32(0x80000004, 0, fault_eip)
+                if resumed is not None:
+                    cur = resumed
+                    continue
             log.append(f"Emulation32 exception at {mu.reg_read(UC_X86_REG_EIP):#x}: {exc}")
+            break
+        if pending_fault[0] is not None:
+            fault = pending_fault[0]
+            pending_fault[0] = None
+            resumed = dispatch_seh_32(*fault)
+            if resumed is not None:
+                cur = resumed
+                continue
+            log.append(f"SEH32 dispatch failed at {fault[2]:#x}")
             break
         cur = mu.reg_read(UC_X86_REG_EIP)
         if cur == ret_sentinel:
             break
 
     mapped = bytes(mu.mem_read(image_base, image_size))
-    recovered_any = any(
-        any(mapped[s.rva:s.rva + min(s.virtual_size, 0x10000)])
-        for s in pe.sections if s.missing_file_data
-    )
+    if oep_va[0] is None and upack_candidate is not None:
+        candidate, initial_code = upack_candidate
+        current_code = mapped[candidate - image_base:candidate - image_base + 32]
+        if (sum(a != b for a, b in zip(current_code, initial_code)) >= 8 and
+                any(current_code)):
+            oep_va[0] = candidate
+            log.append(f"UPack header OEP candidate restored at {candidate:#x}")
     destination.mkdir(parents=True, exist_ok=True)
     network_artifact = network.write(destination)
     dumped = carve_dynamic_payloads(mu, dynamic_allocs, dyn_exec_hits, destination)
     (destination / "backend.log").write_bytes(("\n".join(log) + "\n").encode("utf-8"))
 
-    if not recovered_any and oep_va[0] is None and not dumped:
-        raise FormatError("Unicorn x86 emulation did not unpack sections, reach OEP, or dump stage-2 payloads")
+    if oep_va[0] is None and not dumped:
+        raise FormatError("Unicorn x86 emulation did not reach an OEP or dump a stage-2 payload")
 
     oep_rva = (oep_va[0] - image_base) if oep_va[0] is not None else pe.entry_rva
     rebuilt = rebuild_pe_image(mapped, pe, oep_rva=oep_rva)

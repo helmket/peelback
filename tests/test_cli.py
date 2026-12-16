@@ -107,6 +107,40 @@ class CliTest(unittest.TestCase):
         self.assertEqual([layer["format"] for layer in report["layers"]], ["hex", "gzip", "unknown"])
         self.assertEqual((output / report["layers"][-1]["path"]).read_bytes(), b"hex wrapped payload")
 
+    def test_stale_certificate_directory_in_packed_pe(self):
+        sample = pe_fixture()
+        struct.pack_into("<II", sample, 0x128, 0x100000, 0x200)
+        self.assertEqual(PE.parse(sample).certificate_size, 0)
+        source = self.root / "stale_cert.exe"
+        source.write_bytes(sample)
+        _, report = self.run_unpack(source, "stale_cert", "--no-backends")
+        self.assertEqual(report["status"], "inspected")
+
+    def test_x86_import_names_in_dos_header(self):
+        from unpack_unicorn_ext import _parse_import_dlls_32
+        sample = bytearray(0x400)
+        sample[:2] = b"MZ"
+        sample[2:14] = b"KERNEL32.DLL"
+        sample[0x10:0x1C] = b"LoadLibraryA"
+        sample[0x20:0x2E] = b"GetProcAddress"
+        struct.pack_into("<I", sample, 0x3C, 0x80)
+        sample[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", sample, 0x84, 0x14C, 1, 0, 0, 0, 0xE0, 0x102)
+        struct.pack_into("<H", sample, 0x98, 0x10B)
+        struct.pack_into("<I", sample, 0xA8, 0x1000)
+        struct.pack_into("<III", sample, 0xB4, 0x400000, 0x1000, 0x200)
+        struct.pack_into("<II", sample, 0xD0, 0x2000, 0x200)
+        struct.pack_into("<I", sample, 0xF4, 16)
+        struct.pack_into("<II", sample, 0x100, 0x1100, 20)
+        struct.pack_into("<8sIIIIIIHHI", sample, 0x178, b".text\0\0\0", 0x200,
+                         0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<IIIII", sample, 0x300, 0, 0, 0, 2, 0x1140)
+        struct.pack_into("<III", sample, 0x340, 0xE, 0x1E, 0)
+        pe = PE.parse(sample)
+        self.assertEqual(pe.file_offset(2, 12), 2)
+        self.assertEqual(_parse_import_dlls_32(sample, pe)["kernel32.dll"]["funcs"],
+                         ["LoadLibraryA", "GetProcAddress"])
+
     def test_automatic_renamed_packed_vmprotect(self):
         renamed = self.root / "renamed_vmp.exe"
         renamed.write_bytes(packed_renamed_vmp_fixture())
@@ -230,6 +264,38 @@ class CliTest(unittest.TestCase):
         self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
         self.assertTrue((out / "images" / "rebuilt.exe").is_file())
         self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b837130000c3"))
+
+    def test_named_packer_stubs_with_file_backed_code(self):
+        import unpack_unicorn
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        families = {
+            b".mpress1": "MPRESS", b".aspack": "ASPack",
+            b".pec1": "PECompact", b".petite": "Petite",
+            b".upack": "UPack", b".enigma1": "Enigma",
+        }
+        for section_name, family in families.items():
+            with self.subTest(family=family):
+                packed = bytearray(0x600)
+                packed[:0x200] = pe_fixture()[:0x200]
+                struct.pack_into("<H", packed, 0x86, 2)
+                struct.pack_into("<I", packed, 0xA8, 0x2000)
+                struct.pack_into("<I", packed, 0xD0, 0x3000)
+                struct.pack_into("<8sIIIIIIHHI", packed, 0x1B0, section_name, 0x200, 0x2000,
+                                 0x200, 0x400, 0, 0, 0, 0, 0x60000020)
+                packed[0x200:0x400] = b"\xcc" * 0x200
+                # Write fresh code into the file-backed .text and jump to it.
+                stub = bytes.fromhex("48bf001000400100000048b8b837130000c39090488907ffe7")
+                packed[0x400:0x400 + len(stub)] = stub
+                source = self.root / (family.replace(" ", "_") + ".exe")
+                source.write_bytes(packed)
+                out, report = self.run_unpack(source, family.replace(" ", "_") + "_out")
+                self.assertEqual(report["analysis_image"]["origin"], "unicorn")
+                self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
+                self.assertIn(family, [item["family"] for item in report["packer_candidates"]])
+                rebuilt = (out / "images" / "rebuilt.exe").read_bytes()
+                code_offset = PE.parse(rebuilt).sections[0].raw_offset
+                self.assertEqual(rebuilt[code_offset:code_offset + 6], bytes.fromhex("b837130000c3"))
 
     def test_unicorn_hardened_anti_env_checks(self):
         import unpack_unicorn

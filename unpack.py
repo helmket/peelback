@@ -40,7 +40,11 @@ MAX_CANDIDATES = 512
 QLZ_HEADER = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
 QML_START = re.compile(rb"(?:\xef\xbb\xbf)?import (?:Qt|\.)")
 GZIP_HEADER = re.compile(rb"\x1f\x8b\x08")
-PACKER_PREFIXES = (".themida", ".winlice", ".vmp", ".eac", "upx", ".upx")
+PACKER_PREFIXES = (
+    ".themida", ".winlice", ".vmp", ".eac", "upx", ".upx",
+    ".mpress", ".aspack", ".pec", ".petite", ".upack", ".enigma",
+)
+EMULATED_PACKER_PREFIXES = (".mpress", ".aspack", ".pec", ".petite", ".upack", ".enigma")
 
 
 @dataclass(frozen=True)
@@ -79,7 +83,9 @@ class PE:
         if len(headers) < 64 or headers[:2] != b"MZ":
             raise FormatError("Missing DOS header")
         nt = struct.unpack_from("<I", headers, 0x3C)[0]
-        if nt < 64 or nt + 24 > len(headers) or headers[nt:nt + 4] != b"PE\0\0":
+        # Some packed PEs place the NT header inside the DOS stub (as early as
+        # 0x10). The signature and all subsequent headers are still validated.
+        if nt < 16 or nt + 24 > len(headers) or headers[nt:nt + 4] != b"PE\0\0":
             raise FormatError("Invalid PE signature")
         machine, count, _, _, _, opt_size, flags = struct.unpack_from(
             "<HHIIIHH", headers, nt + 4
@@ -117,7 +123,7 @@ class PE:
             if rva + vsize > image_size:
                 raise FormatError("Section extends beyond the image")
             if raw_size and not mapped:
-                if raw_offset < headers_size or raw_offset + raw_size > available:
+                if (raw_offset < headers_size and nt >= 64) or raw_offset + raw_size > available:
                     raise FormatError("Truncated or invalid section data")
                 extent = max(extent, raw_offset + raw_size)
             sections.append(Section(name.rstrip(b"\0").decode("ascii", "replace"),
@@ -126,9 +132,11 @@ class PE:
         cli_rva = 0
         if directories > 4 and directory + 40 <= opt_size and not mapped:
             cert, certificate_size = struct.unpack_from("<II", headers, opt + directory + 32)
+            if certificate_size and (cert < extent or cert + certificate_size > available):
+                # Packers commonly copy a signed file's security directory
+                # without copying its certificate. Treat it as unsigned.
+                certificate_size = 0
             if certificate_size:
-                if cert < extent or cert + certificate_size > available:
-                    raise FormatError("Invalid PE certificate table")
                 extent = cert + certificate_size
         if directories > 14 and directory + 120 <= opt_size:
             cli_rva, cli_size = struct.unpack_from("<II", headers, opt + directory + 112)
@@ -140,6 +148,8 @@ class PE:
         )
 
     def file_offset(self, rva, length=1):
+        if 0 <= rva and length > 0 and rva + length <= self.headers_size:
+            return rva
         for section in self.sections:
             delta = rva - section.rva
             if 0 <= delta and delta + length <= section.raw_size:
@@ -594,6 +604,20 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
         entry != original.sections[0] and has_zero_raw_exec
     )
     protected_entry = (entry is not None and entry.name in indicators) or renamed_packed_entry
+    entry_offset = original.file_offset(original.entry_rva)
+    pecompact_entry_marker = (entry_offset is not None and
+                              b"PECompact2" in data[entry_offset:entry_offset + 128])
+    first_executable = next((s for s in original.sections if s.flags & 0x20000000), None)
+    compact_upack_stub = False
+    if first_executable is not None and first_executable.raw_offset < original.headers_size:
+        mapped_raw = first_executable.raw_offset - first_executable.raw_offset % original.file_alignment
+        stub_offset = mapped_raw + original.entry_rva - first_executable.rva
+        stub = data[stub_offset:stub_offset + 7]
+        compact_upack_stub = (stub[:1] == b"\xbe" and stub[5:7] == b"\xad\x50")
+    enigma_entry_marker = bool(entry and entry.raw_size and b"Enigma Protector" in data[
+        entry.raw_offset:entry.raw_offset + min(entry.raw_size, 65536)
+    ])
+    protected_entry = protected_entry or pecompact_entry_marker or compact_upack_stub or enigma_entry_marker
     needs_vmp_recovery = vmprotect and (
         (entry is not None and entry.name.lower().startswith(".vmp")) or
         renamed_packed_entry or
@@ -636,16 +660,29 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
         s.rva in {r.rva for r in static_lzma} for s in original.sections if s.missing_file_data
     )
 
-    # Automatic offline Unicorn x64/x86 section-recovery fallback for packed native PEs
+    # These packers can retain raw bytes in the original code section. An entry
+    # stub in a named packer section is enough to attempt bounded emulation;
+    # Unicorn still requires an observed OEP or recovered payload to succeed.
+    named_packer_stub = (entry is not None and first_executable is not None and
+                         entry.rva > first_executable.rva and
+                         entry.name.lower().startswith(EMULATED_PACKER_PREFIXES))
+    # Automatic offline Unicorn x64/x86 recovery for packed native PEs
     if ((auto_native or auto_x86) and not nested and opts.dump is None and not vmp_recovered and
-            not static_lzma_complete and has_zero_raw_exec and protected_entry and "unicorn" not in backend_records):
+            not static_lzma_complete and protected_entry and
+            (has_zero_raw_exec or named_packer_stub or pecompact_entry_marker or compact_upack_stub or
+             enigma_entry_marker) and
+            "unicorn" not in backend_records):
         u_prob = unpack_unicorn.unicorn_problem()
         if u_prob:
             backend_records["unicorn"] = {"backend": "unicorn", "status": "skipped", "reason": u_prob}
         else:
             backend_records["unicorn"] = {
                 "backend": "unicorn", "status": "pending",
-                "reason": "Packed native PE with missing executable section data",
+                "reason": ("Enigma Protector entry marker" if enigma_entry_marker else
+                           "UPack compact header stub" if compact_upack_stub else
+                           "PECompact entry stub marker" if pecompact_entry_marker else
+                           "Named packer entry stub" if named_packer_stub and not has_zero_raw_exec
+                           else "Packed native PE with missing executable section data"),
             }
 
     unicorn_recovered = False
@@ -762,7 +799,13 @@ def recover_pe(data, path, opts, stage, *, nested=False, allow_lift=True, rec_de
             except FormatError as exc:
                 choice = {"status": "skipped", "reason": f"Analysis image could not be lifted: {exc}"}
             else:
-                lift_packed = protected_entry if lifted_image is None else False
+                # A recovered image whose entry is still the packer stub (no OEP found) is not worth
+                # lifting: symbolic execution of protector code exhausts memory.
+                stub_entry = protected_entry or (
+                    entry is not None and entry != original.sections[0] and any(
+                        s.missing_file_data and s.flags & 0x20000020 and s.rva < entry.rva
+                        for s in original.sections))
+                lift_packed = stub_entry and (lifted_image is None or lift_pe.entry_rva == original.entry_rva)
                 choice = automatic_mergen(lift_pe, allow_lift, packed_entry=lift_packed)
             if choice:
                 backend_records["mergen"] = {"backend": "mergen", **choice}
@@ -1169,6 +1212,8 @@ def main():
                         help="override automatic PE backend selection; repeat to select more than one")
     parser.add_argument("--no-backends", action="store_true", help="skip optional PE analysis backends")
     parser.add_argument("--backend-timeout", type=int, default=300, help="seconds per backend")
+    parser.add_argument("--backend-memory", type=int, default=unpack_backends.DEFAULT_MEMORY_MB,
+                        help="resident-memory limit per external backend in MiB (0 disables it)")
     parser.add_argument("--mergen", type=Path, help="path to Mergen's lifter executable")
     parser.add_argument("--lift-va", type=address, help="Mergen function VA (defaults to the PE entry VA)")
     parser.add_argument("--novmp", type=Path, help="path to the NoVmp executable")
@@ -1222,6 +1267,8 @@ def main():
         opts.backend = configured
     if not 1 <= opts.backend_timeout <= 1800:
         parser.error("--backend-timeout must be between 1 and 1800 seconds")
+    if opts.backend_memory < 0:
+        parser.error("--backend-memory must be 0 or a positive number of MiB")
     if opts.vmpunpack_output and (opts.vmpunpack or opts.vmpunpack_oep):
         parser.error("--vmpunpack-output cannot be combined with --vmpunpack or --vmpunpack-oep")
     if ("vmpunpack" in opts.backend or "unicorn" in opts.backend) and opts.dump:

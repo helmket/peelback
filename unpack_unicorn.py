@@ -9,10 +9,14 @@ from unpack_formats import FormatError
 from unpack_triage import rebuild_pe_image
 import unpack_unicorn_ext
 import unpack_network
+import unpack_x64seh
+import unpack_win32ui
 
 
 MAX_EMU_IMAGE = 256 * 1024 * 1024
 MAX_VEH_DISPATCHES = 256
+MAX_SEH_EVENTS = 20000
+SEH_DEBUG = False
 MAX_WORKER_THREADS = 16
 
 # Authentic Windows 10 22H2 (Build 19045) x64 syscall numbers (SSNs).
@@ -256,6 +260,50 @@ BASE_DLL_EXPORTS = {
 }
 for _dll, _exports in unpack_network.DLL_EXPORTS.items():
     BASE_DLL_EXPORTS[_dll] = sorted(set(BASE_DLL_EXPORTS.get(_dll, ())) | set(_exports))
+
+SYSTEM_METRICS = {
+    0: 1920, 1: 1080, 2: 17, 3: 17, 4: 23, 5: 1, 6: 1, 7: 3, 8: 3, 9: 17, 10: 17, 11: 32, 12: 32,
+    13: 32, 14: 32, 15: 20, 16: 1920, 17: 1017, 19: 1, 20: 17, 21: 17, 28: 136, 29: 39, 30: 36,
+    31: 22, 32: 4, 33: 4, 34: 136, 35: 39, 36: 4, 37: 4, 38: 75, 39: 75, 40: 0, 41: 1, 43: 3,
+    45: 2, 46: 2, 47: 160, 48: 28, 49: 16, 50: 16, 51: 23, 52: 22, 53: 22, 54: 19, 55: 19,
+    56: 8, 57: 160, 58: 28, 59: 1940, 60: 1100, 61: 1936, 62: 1056, 63: 3, 75: 1, 76: 0, 77: 0,
+    78: 1920, 79: 1080, 80: 1, 81: 1, 83: 1, 84: 1, 92: 4,
+}
+DEVICE_CAPS = {
+    0: 0x4000, 2: 0, 4: 508, 6: 286, 8: 1920, 10: 1080, 12: 32, 14: 1, 16: -1 & 0xFFFFFFFF,
+    18: -1 & 0xFFFFFFFF, 20: -1 & 0xFFFFFFFF, 22: 0, 24: -1 & 0xFFFFFFFF, 26: 0, 28: 0, 30: 0,
+    32: 0, 34: 0, 36: 0, 38: 0x7E99, 40: 36, 42: 36, 44: 51, 88: 96, 90: 96, 104: 0, 106: 0,
+    108: 24, 110: 0, 112: 0, 114: 0, 116: 60, 117: 1080, 118: 1920, 119: 1, 120: 0,
+}
+
+USER_HOME = "C:\\Users\\Alex"
+SPECIAL_FOLDERS = {
+    0x00: USER_HOME + "\\Desktop", 0x02: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
+    0x05: USER_HOME + "\\Documents", 0x07: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+    0x0D: USER_HOME + "\\Music", 0x0E: USER_HOME + "\\Videos", 0x10: USER_HOME + "\\Desktop",
+    0x14: "C:\\Windows\\Fonts", 0x16: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu",
+    0x17: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs", 0x19: "C:\\Users\\Public\\Desktop",
+    0x1A: USER_HOME + "\\AppData\\Roaming", 0x1C: USER_HOME + "\\AppData\\Local",
+    0x20: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\INetCache",
+    0x21: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\INetCookies",
+    0x22: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\History",
+    0x23: "C:\\ProgramData", 0x24: "C:\\Windows", 0x25: "C:\\Windows\\System32",
+    0x26: "C:\\Program Files", 0x27: USER_HOME + "\\Pictures", 0x28: USER_HOME,
+    0x29: "C:\\Windows\\SysWOW64", 0x2A: "C:\\Program Files (x86)",
+    0x2B: "C:\\Program Files\\Common Files", 0x2C: "C:\\Program Files (x86)\\Common Files",
+    0x2E: "C:\\Users\\Public\\Documents", 0x2F: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools",
+    0x35: "C:\\Users\\Public\\Music", 0x36: "C:\\Users\\Public\\Pictures", 0x37: "C:\\Users\\Public\\Videos",
+}
+SYSTEM_DIR = "C:\\Windows\\System32"
+WINDOWS_DIR = "C:\\Windows"
+TEMP_DIR = USER_HOME + "\\AppData\\Local\\Temp"
+
+UI_PASSTHROUGH = frozenset((
+    "FindWindowA", "FindWindowW", "FindWindowExA", "FindWindowExW", "EnumWindows",
+    "EnumDisplayMonitors", "MonitorFromPoint", "MonitorFromWindow", "MonitorFromRect",
+    "GetMonitorInfoA", "GetMonitorInfoW", "GetSystemMetrics", "GetWindowThreadProcessId",
+))
+UI_OWN_WINDOW_ONLY = frozenset(("GetClassNameA", "GetClassNameW", "GetWindowTextA", "GetWindowTextW"))
 
 ANTI_ENV_DEVICE_MARKERS = (
     "titanhide", "sice", "ntice", "syser", "sharpod", "vbox", "vmware",
@@ -501,36 +549,6 @@ def _build_process_list_blob(target_name, dest_base=0):
     return bytes(out)
 
 
-def _find_pdata_handler(mu, image_base, pe, exc_rva):
-    """Best-effort x64 .pdata / UNWIND_INFO language-specific SEH handler lookup."""
-    nt_off = struct.unpack("<I", bytes(mu.mem_read(image_base + 0x3C, 4)))[0]
-    opt = image_base + nt_off + 24
-    exc_rva_dir, exc_size = struct.unpack("<II", bytes(mu.mem_read(opt + 112 + 3 * 8, 8)))
-    if not exc_rva_dir or exc_size < 12:
-        return None
-    n_entries = min(exc_size // 12, 8192)
-    try:
-        table = bytes(mu.mem_read(image_base + exc_rva_dir, n_entries * 12))
-    except Exception:
-        return None
-    for idx in range(n_entries):
-        begin_rva, end_rva, unwind_rva = struct.unpack_from("<III", table, idx * 12)
-        if begin_rva <= exc_rva < end_rva and unwind_rva:
-            try:
-                uw = bytes(mu.mem_read(image_base + unwind_rva, 4))
-                flags = uw[0] >> 3
-                code_cnt = uw[2]
-                if flags & 1:  # UNW_FLAG_EHANDLER
-                    aligned = code_cnt + (code_cnt & 1)
-                    h_rva = struct.unpack("<I", bytes(mu.mem_read(image_base + unwind_rva + 4 + aligned * 2, 4)))[0]
-                    if h_rva:
-                        return image_base + h_rva
-            except Exception:
-                return None
-            break
-    return None
-
-
 class _Sandbox:
     def __init__(self, mu, data, pe, filename, sys32_dir=None):
         from unicorn import UC_PROT_ALL
@@ -539,6 +557,7 @@ class _Sandbox:
         self.data = data
         self.pe = pe
         self.filename = filename
+        self.resource_sizes = {}
         self.sys32_dir = Path(sys32_dir) if sys32_dir else None
         self.image_base = pe.image_base
         self.image_size = _align_up(pe.image_size)
@@ -556,8 +575,10 @@ class _Sandbox:
         self.heaps_array_addr = 0x0000007F0000E000
         self.apiset_addr = 0x0000007F0000F000
         self.stack_base = 0x00100000
-        self.stack_size = 0x00100000
-        self.thread_stack_cursor = 0x00300000
+        nt = struct.unpack_from("<I", data, 0x3C)[0]
+        stack_reserve = struct.unpack_from("<Q", data, nt + 24 + 72)[0]
+        self.stack_size = _align_up(max(0x00100000, min(stack_reserve, 0x04000000)))
+        self.thread_stack_cursor = _align_up(self.stack_base + self.stack_size + 0x00100000)
         self.heap_base = 0x20000000
         self.heap_cursor = self.heap_base + 0x10000
         self.vm_cursor = 0x30000000
@@ -568,6 +589,7 @@ class _Sandbox:
         self.veh_return_sentinel = self.trap_base + self.trap_size - 0x20
         self.thread_return_sentinel = self.trap_base + self.trap_size - 0x30
         self.enum_return_sentinel = self.trap_base + self.trap_size - 0x40
+        self.seh_return_sentinel = self.trap_base + self.trap_size - 0x50
 
         self.trap_to_api = {}
         self.all_exports_va = {}
@@ -598,6 +620,10 @@ class _Sandbox:
         self.pending_exception = None
         self.pending_thread_wait = None
         self.pending_enum_windows = None
+        self.pending_enum_monitors = None
+        self.pending_seh = None
+        self.seh_events = 0
+        self.func_tables = None
         self.anti_checks = []
         self.stopped = False
         self.ssn_to_name = {}
@@ -628,6 +654,11 @@ class _Sandbox:
         self._track_region(self.heap_base, 0x04000000, self.heap_base, 0x04, 0x20000)
         mu.mem_map(self.trap_base, self.trap_size, UC_PROT_ALL)
         mu.mem_write(self.trap_base + self.trap_size - 0x50, b"\x90" * 0x50)
+        self.func_tables = unpack_x64seh.FunctionTables(mu, self.image_base, self.image_size)
+        self.ui = unpack_win32ui.Win32UI(self)
+        self.callback_links = {}
+        self.find_handles = {}
+        self._vfs_cache = None
 
         # Clean HEAP header at heap_base: Flags = HEAP_GROWABLE (0x2), ForceFlags = 0
         heap_hdr = bytearray(0x100)
@@ -678,9 +709,14 @@ class _Sandbox:
         # Populate RTL_USER_PROCESS_PARAMETERS (ImagePathName, CommandLine, Environment block)
         img_path = f"C:\\Users\\Alex\\Desktop\\{filename}".encode("utf-16le") + b"\x00\x00"
         path_addr = self.proc_params + 0x400
+        self.command_line_w = self.proc_params + 0x600
+        self.command_line_a = self.proc_params + 0x800
         mu.mem_write(path_addr, img_path)
+        command_w = f'"C:\\Users\\Alex\\Desktop\\{filename}"'.encode("utf-16le") + b"\x00\x00"
+        mu.mem_write(self.command_line_w, command_w)
+        mu.mem_write(self.command_line_a, f'"C:\\Users\\Alex\\Desktop\\{filename}"'.encode("ascii", "replace") + b"\x00")
         mu.mem_write(self.proc_params + 0x60, struct.pack("<HH4sQ", len(img_path) - 2, len(img_path), b"\x00" * 4, path_addr))
-        mu.mem_write(self.proc_params + 0x70, struct.pack("<HH4sQ", len(img_path) - 2, len(img_path), b"\x00" * 4, path_addr))
+        mu.mem_write(self.proc_params + 0x70, struct.pack("<HH4sQ", len(command_w) - 2, len(command_w), b"\x00" * 4, self.command_line_w))
         env_raw = "".join(f"{k}={v}\x00" for k, v in CLEAN_ENV.items()).encode("utf-16le") + b"\x00\x00"
         mu.mem_write(self.env_block_addr, env_raw)
         mu.mem_write(self.proc_params + 0x80, struct.pack("<Q", self.env_block_addr))
@@ -1020,6 +1056,135 @@ class _Sandbox:
                 self.on_dynamic_alloc(chosen, sz)
         return chosen
 
+    def _fill_font_metrics(self, ptr, action, narrow):
+        face = "Segoe UI"
+        def logfont(height):
+            lf = struct.pack("<iiiiiBBBBBBBB", height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0)
+            name = face.encode("latin-1") if narrow else face.encode("utf-16le")
+            return lf + name.ljust(32 if narrow else 64, b"\x00")
+        if action == 0x1F:
+            self.mu.mem_write(ptr, logfont(-12))
+            return
+        size = struct.unpack("<I", bytes(self.mu.mem_read(ptr, 4)))[0]
+        lf = logfont(-12)
+        body = struct.pack("<iiiiii", 1, 17, 17, 22, 22, 0) + lf + struct.pack("<ii", 22, 22) + lf
+        body += struct.pack("<ii", 19, 19) + lf + lf + lf + struct.pack("<i", 0)
+        raw = struct.pack("<I", size) + body
+        self.mu.mem_write(ptr, raw[:max(size, 4)] if size else raw[:4])
+
+    def _write_path_result(self, buf, size, path, wide):
+        """Write a path into a caller buffer with Win32 length rules."""
+        size &= 0xFFFFFFFF
+        if size <= len(path) or buf < 0x10000:
+            return len(path) + 1
+        mu = self.mu
+        mu.mem_write(buf, (path.encode("utf-16le") + b"\x00\x00") if wide else (path.encode("latin-1", "replace") + b"\x00"))
+        return len(path)
+
+    def _cwd(self):
+        return USER_HOME + "\\Desktop"
+
+    def _full_path(self, path):
+        path = path.replace("/", "\\")
+        cwd = self._cwd()
+        if len(path) >= 2 and path[1] == ":":
+            if len(path) == 2 or path[2] != "\\":
+                base = cwd if path[0].lower() == cwd[0].lower() else path[:2] + "\\"
+                path = base.rstrip("\\") + "\\" + path[2:]
+        elif path.startswith("\\\\"):
+            return path
+        elif path.startswith("\\"):
+            path = cwd[:2] + path
+        else:
+            path = cwd + "\\" + path
+        parts = []
+        for part in path[3:].split("\\"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if parts:
+                    parts.pop()
+                continue
+            parts.append(part)
+        trail = "\\" if path.endswith("\\") and parts else ""
+        return path[:3] + "\\".join(parts) + trail
+
+    def _vfs_paths(self):
+        if getattr(self, "_vfs_cache", None) is None:
+            files = {f"{USER_HOME}\\Desktop\\{self.filename}"}
+            files.update(f"{SYSTEM_DIR}\\{m['name']}" for m in self.dll_modules.values())
+            dirs = set(SPECIAL_FOLDERS.values()) | {SYSTEM_DIR, WINDOWS_DIR, TEMP_DIR}
+            known = {}
+            for path, kind in [(f, "file") for f in files] + [(d, "dir") for d in dirs]:
+                pieces = path.split("\\")
+                for index in range(1, len(pieces)):
+                    known.setdefault("\\".join(pieces[:index]).lower(), ("\\".join(pieces[:index]), "dir"))
+                known[path.lower()] = (path, kind)
+            self._vfs_cache = known
+        return self._vfs_cache
+
+    def _vfs_kind(self, path):
+        full = self._full_path(path).rstrip("\\").lower()
+        if len(full) == 2:
+            return "dir" if full == "c:" else None
+        low = full
+        if any(m in low for m in ANTI_ENV_DEVICE_MARKERS):
+            self._note_check(f"FileProbe({path})")
+            return None
+        hit = self._vfs_paths().get(low)
+        return hit[1] if hit else None
+
+    def _vfs_find(self, pattern):
+        full = self._full_path(pattern).rstrip("\\")
+        if "*" in full or "?" in full:
+            return None
+        if any(m in full.lower() for m in ANTI_ENV_DEVICE_MARKERS):
+            self._note_check(f"FileProbe({pattern})")
+            return None
+        hit = self._vfs_paths().get(full.lower())
+        if not hit:
+            return None
+        return hit[0].rsplit("\\", 1)[-1], hit[1]
+
+    def _find_data(self, name, kind, wide):
+        size = len(self.data) if kind == "file" else 0
+        attrs = 0x10 if kind == "dir" else 0x20
+        ft = 0x01D9A1B2C3D4E5F6
+        head = struct.pack("<IQQQIIII", attrs, ft, ft, ft, size >> 32, size & 0xFFFFFFFF, 0, 0)
+        if wide:
+            return head + name.encode("utf-16le").ljust(520, b"\x00") + b"\x00" * 28
+        return head + name.encode("latin-1", "replace").ljust(260, b"\x00") + b"\x00" * 14 + b"\x00" * 2
+
+    def _range_mapped(self, address, length):
+        end = address + max(1, length)
+        regions = sorted((begin, last) for begin, last, _perm in self.mu.mem_regions())
+        cur = address
+        for begin, last in regions:
+            if begin <= cur <= last:
+                cur = last + 1
+                if cur >= end:
+                    return True
+        return False
+
+    def scratch_alloc(self, size):
+        size = _align_up(max(size, 0x10), 0x10)
+        if self.heap_cursor + size > self.heap_base + 0x04000000:
+            return 0
+        block = self.heap_cursor
+        self.heap_cursor += size
+        self.mu.mem_write(block, b"\x00" * size)
+        return block
+
+    def api_address(self, dll, name):
+        mod = self.dll_modules.get(dll.lower())
+        if mod is None:
+            return 0
+        return self._resolve_export(mod, name)
+
+    def api_name(self, va):
+        hit = self.trap_to_api.get(va) or self.all_exports_va.get(va)
+        return hit[1] if hit else None
+
     def _note_check(self, label):
         if label not in self.anti_checks and len(self.anti_checks) < 64:
             self.anti_checks.append(label)
@@ -1067,6 +1232,65 @@ class _Sandbox:
             rem, reg["state"], reg["protect"], reg["type"], 0,
         )
 
+    def _find_resource(self, type_key, name_key):
+        """Resolve one PE resource to its mapped data VA and size."""
+        data, pe = self.data, self.pe
+        nt = struct.unpack_from("<I", data, 0x3C)[0]
+        opt = nt + 24
+        res_rva, res_size = struct.unpack_from("<II", data, opt + 112 + 2 * 8)
+        if not res_rva or res_size < 16:
+            return 0
+        base = pe.file_offset(res_rva, 16)
+        if base is None:
+            return 0
+
+        def entries(rel):
+            pos = base + rel
+            if rel >= res_size or pos + 16 > len(data):
+                return []
+            named, numbered = struct.unpack_from("<HH", data, pos + 12)
+            out = []
+            for i in range(min(named + numbered, 256)):
+                at = pos + 16 + i * 8
+                if at + 8 > len(data):
+                    break
+                key, target = struct.unpack_from("<II", data, at)
+                if key & 0x80000000:
+                    name_pos = base + (key & 0x7FFFFFFF)
+                    if name_pos + 2 > len(data):
+                        continue
+                    length = min(struct.unpack_from("<H", data, name_pos)[0], 128)
+                    label = data[name_pos + 2:name_pos + 2 + length * 2].decode("utf-16le", "ignore")
+                else:
+                    label = key
+                out.append((label, bool(target & 0x80000000), target & 0x7FFFFFFF))
+            return out
+
+        def matching(rel, key):
+            return next(((is_dir, target) for label, is_dir, target in entries(rel)
+                         if label == key or (isinstance(label, str) and isinstance(key, str)
+                                             and label.lower() == key.lower())), None)
+
+        type_node = matching(0, type_key)
+        if not type_node or not type_node[0]:
+            return 0
+        name_node = matching(type_node[1], name_key)
+        if not name_node or not name_node[0]:
+            return 0
+        lang_entries = entries(name_node[1])
+        data_node = next(((is_dir, target) for _, is_dir, target in lang_entries if not is_dir), None)
+        if data_node is None:
+            return 0
+        at = base + data_node[1]
+        if at + 16 > len(data):
+            return 0
+        value_rva, size = struct.unpack_from("<II", data, at)
+        if not size or pe.file_offset(value_rva, size) is None:
+            return 0
+        va = self.image_base + value_rva
+        self.resource_sizes[va] = size
+        return va
+
     def handle_api(self, dll, fn):
         from unicorn.x86_const import (
             UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9,
@@ -1091,19 +1315,36 @@ class _Sandbox:
                 args.append(struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x28 + (index - 4) * 8, 8)))[0])
             network_result = self.network.handle(dll, fn, args, ret_addr)
 
+        ui_result = NotImplemented
+        if (network_result is None and dll.lower() == "user32.dll" and fn not in UI_PASSTHROUGH
+                and not (fn in UI_OWN_WINDOW_ONLY and self.ui.window(rcx) is None)):
+            def ui_arg(index):
+                if index < 4:
+                    return (rcx, rdx, r8, r9)[index]
+                return struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x28 + (index - 4) * 8, 8)))[0]
+            ui_result = self.ui.handle(fn, ui_arg)
+
         if network_result is not None:
             rax = network_result
-        elif fn in ("HeapAlloc", "RtlAllocateHeap"):
-            sz = max(r8, 0x10)
+        elif ui_result is not NotImplemented:
+            if isinstance(ui_result, int):
+                rax = ui_result & 0xFFFFFFFFFFFFFFFF
+            else:
+                self.pending_seh = ("call", ui_result)
+                rax = 0
+        elif fn in ("HeapAlloc", "RtlAllocateHeap", "LocalAlloc", "GlobalAlloc"):
+            local = fn in ("LocalAlloc", "GlobalAlloc")
+            sz = max(rdx if local else r8, 0x10)
             aligned_sz = _align_up(sz, 0x10)
             if self.heap_cursor + aligned_sz > self.heap_base + 0x04000000:
                 rax = self.vm_alloc(0, sz, track_dynamic=False)
             else:
                 rax = self.heap_cursor
                 self.heap_cursor += aligned_sz
-            if rdx & 8:
+            zero_memory = (rcx & 0x40) if local else (rdx & 8)
+            if zero_memory:
                 mu.mem_write(rax, b"\x00" * min(sz, 0x400000))
-        elif fn in ("HeapFree", "RtlFreeHeap", "HeapSetInformation", "VirtualFree", "CloseHandle", "RegCloseKey"):
+        elif fn in ("HeapFree", "RtlFreeHeap", "HeapSetInformation", "VirtualFree", "CloseHandle", "RegCloseKey", "LocalFree", "GlobalFree"):
             if fn == "CloseHandle":
                 self.debug_handles.discard(rcx)
                 self.file_handles.pop(rcx, None)
@@ -1111,7 +1352,28 @@ class _Sandbox:
                 self.snap_handles.pop(rcx, None)
             elif fn == "RegCloseKey":
                 self.reg_handles.pop(rcx, None)
-            rax = 0 if fn == "RegCloseKey" else 1
+            rax = 0 if fn in ("RegCloseKey", "LocalFree", "GlobalFree") else 1
+        elif fn in ("LocalLock", "GlobalLock"):
+            rax = rcx
+        elif fn in ("LocalUnlock", "GlobalUnlock"):
+            rax = 0
+        elif fn in ("SysAllocString", "SysAllocStringLen"):
+            length = min(rdx & 0xFFFFFFFF, 0x100000) if fn == "SysAllocStringLen" else len(_read_wstr(mu, rcx, 1024))
+            byte_count = length * 2
+            alloc_size = _align_up(byte_count + 6, 0x10)
+            if self.heap_cursor + alloc_size <= self.heap_base + 0x04000000:
+                block = self.heap_cursor
+                self.heap_cursor += alloc_size
+                mu.mem_write(block, struct.pack("<I", byte_count))
+                if rcx and byte_count:
+                    mu.mem_write(block + 4, bytes(mu.mem_read(rcx, byte_count)))
+                mu.mem_write(block + 4 + byte_count, b"\x00\x00")
+                rax = block + 4
+        elif fn == "SysFreeString":
+            rax = 0
+        elif fn == "SysStringLen":
+            if rcx >= 4:
+                rax = struct.unpack("<I", bytes(mu.mem_read(rcx - 4, 4)))[0] // 2
         elif fn in ("VirtualProtect", "VirtualProtectEx"):
             if fn == "VirtualProtect":
                 old = self._apply_protect(rcx, rdx, r8 & 0xFFFFFFFF)
@@ -1125,6 +1387,29 @@ class _Sandbox:
             rax = 1
         elif fn == "GetProcessHeap":
             rax = self.heap_base
+        elif fn in ("RtlDosPathNameToNtPathName_U", "RtlDosPathNameToNtPathName_U_WithStatus"):
+            path = _read_wstr(mu, rcx, 32768)
+            if path and rdx >= 0x10000:
+                nt_path = ("\\??\\" + path).encode("utf-16le")
+                byte_count = len(nt_path)
+                alloc_size = _align_up(byte_count + 2, 0x10)
+                if self.heap_cursor + alloc_size <= self.heap_base + 0x04000000:
+                    buffer = self.heap_cursor
+                    self.heap_cursor += alloc_size
+                    mu.mem_write(buffer, nt_path + b"\x00\x00")
+                    mu.mem_write(rdx, struct.pack("<HHIQ", byte_count, byte_count + 2, 0, buffer))
+                    if r8 >= 0x10000:
+                        file_part = max(path.rfind("\\"), path.rfind("/")) + 1
+                        mu.mem_write(r8, struct.pack("<Q", buffer + (4 + file_part) * 2))
+                    if r9 >= 0x10000:
+                        mu.mem_write(r9, b"\x00" * 40)
+                    rax = 0 if fn.endswith("WithStatus") else 1
+                else:
+                    rax = 0xC0000017 if fn.endswith("WithStatus") else 0
+            else:
+                rax = 0xC000003A if fn.endswith("WithStatus") else 0
+        elif fn == "RtlFreeUnicodeString":
+            rax = 0
         elif fn in ("VirtualAlloc", "VirtualAllocEx"):
             if fn == "VirtualAlloc":
                 rax = self.vm_alloc(rcx, rdx, protect=(r9 & 0xFFFFFFFF) or 0x40)
@@ -1168,6 +1453,134 @@ class _Sandbox:
                     enc = full[:max(0, r8 - 1)].encode("ascii", "replace") + b"\x00"
                 mu.mem_write(rdx, enc)
                 rax = len(full)
+        elif fn in ("GetSystemDirectoryA", "GetSystemDirectoryW", "GetWindowsDirectoryA", "GetWindowsDirectoryW",
+                    "GetSystemWindowsDirectoryA", "GetSystemWindowsDirectoryW"):
+            path = SYSTEM_DIR if "SystemDirectory" in fn else WINDOWS_DIR
+            rax = self._write_path_result(rcx, rdx, path, fn.endswith("W"))
+        elif fn in ("GetTempPathA", "GetTempPathW", "GetTempPath2A", "GetTempPath2W"):
+            rax = self._write_path_result(rdx, rcx, TEMP_DIR + "\\", fn.endswith("W"))
+        elif fn in ("GetCurrentDirectoryA", "GetCurrentDirectoryW"):
+            rax = self._write_path_result(rdx, rcx, self._cwd(), fn.endswith("W"))
+        elif fn in ("GetFullPathNameA", "GetFullPathNameW"):
+            wide = fn.endswith("W")
+            src = _read_wstr(mu, rcx, 1024) if wide else _read_cstr(mu, rcx, 1024)
+            full = self._full_path(src)
+            rax = self._write_path_result(r8, rdx, full, wide)
+            if r9 >= 0x10000 and rax and rax < (rdx & 0xFFFFFFFF):
+                cut = full.rfind("\\") + 1
+                mu.mem_write(r9, struct.pack("<Q", (r8 + cut * (2 if wide else 1)) if cut < len(full) else 0))
+        elif fn in ("SHGetFolderPathA", "SHGetFolderPathW", "SHGetSpecialFolderPathA", "SHGetSpecialFolderPathW"):
+            wide = fn.endswith("W")
+            if fn.startswith("SHGetFolderPath"):
+                csidl, out_ptr = rdx & 0xFF, struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x28, 8)))[0]
+            else:
+                csidl, out_ptr = r8 & 0xFF, rdx
+            folder = SPECIAL_FOLDERS.get(csidl)
+            if folder and out_ptr >= 0x10000:
+                mu.mem_write(out_ptr, (folder.encode("utf-16le") + b"\x00\x00") if wide else (folder.encode("latin-1") + b"\x00"))
+                rax = 0 if fn.startswith("SHGetFolderPath") else 1
+            else:
+                rax = 0x80070057 if fn.startswith("SHGetFolderPath") else 0
+        elif fn in ("GetFileAttributesA", "GetFileAttributesW", "GetFileAttributesExA", "GetFileAttributesExW"):
+            path = _read_wstr(mu, rcx, 1024) if "W" in fn[-1] else _read_cstr(mu, rcx, 1024)
+            kind = self._vfs_kind(path)
+            if kind is None:
+                self.last_error = 2
+                rax = 0 if "Ex" in fn else 0xFFFFFFFF
+            else:
+                attrs = 0x10 if kind == "dir" else 0x20
+                if "Ex" in fn:
+                    if r8 >= 0x10000:
+                        size = len(self.data) if kind == "file" else 0
+                        mu.mem_write(r8, struct.pack("<IQQQII", attrs, *([0x01D9A1B2C3D4E5F6] * 3), size >> 32, size & 0xFFFFFFFF))
+                    rax = 1
+                else:
+                    rax = attrs
+        elif fn in ("FindFirstFileA", "FindFirstFileW", "FindFirstFileExA", "FindFirstFileExW"):
+            wide = fn.endswith("W")
+            pattern = _read_wstr(mu, rcx, 1024) if wide else _read_cstr(mu, rcx, 1024)
+            out = r8 if "Ex" in fn else rdx
+            hit = self._vfs_find(pattern)
+            if hit is None or out < 0x10000:
+                self.last_error = 2
+                rax = 0xFFFFFFFFFFFFFFFF
+            else:
+                name, kind = hit
+                mu.mem_write(out, self._find_data(name, kind, wide))
+                h = self.next_handle
+                self.next_handle += 4
+                self.find_handles[h] = True
+                rax = h
+        elif fn in ("FindNextFileA", "FindNextFileW"):
+            self.last_error = 18
+            rax = 0
+        elif fn == "FindClose":
+            rax = 1 if self.find_handles.pop(rcx, None) else 0
+        elif fn in ("FileTimeToLocalFileTime", "LocalFileTimeToFileTime"):
+            if rcx >= 0x10000 and rdx >= 0x10000:
+                mu.mem_write(rdx, bytes(mu.mem_read(rcx, 8)))
+            rax = 1
+        elif fn == "FileTimeToDosDateTime":
+            import datetime
+            ft = struct.unpack("<Q", bytes(mu.mem_read(rcx, 8)))[0] if rcx >= 0x10000 else 0
+            when = datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=ft // 10)
+            if when.year < 1980:
+                when = datetime.datetime(1980, 1, 1)
+            dos_date = ((when.year - 1980) << 9) | (when.month << 5) | when.day
+            dos_time = (when.hour << 11) | (when.minute << 5) | (when.second // 2)
+            if rdx >= 0x10000:
+                mu.mem_write(rdx, struct.pack("<H", dos_date))
+            if r8 >= 0x10000:
+                mu.mem_write(r8, struct.pack("<H", dos_time))
+            rax = 1
+        elif fn in ("CharLowerBuffA", "CharLowerBuffW", "CharUpperBuffA", "CharUpperBuffW"):
+            count = rdx & 0xFFFFFFFF
+            if rcx >= 0x10000 and count:
+                width = 2 if fn.endswith("W") else 1
+                raw = bytes(mu.mem_read(rcx, count * width))
+                text = raw.decode("utf-16le" if width == 2 else "latin-1", "replace")
+                text = text.lower() if "Lower" in fn else text.upper()
+                mu.mem_write(rcx, text.encode("utf-16le" if width == 2 else "latin-1", "replace")[:len(raw)])
+            rax = count
+        elif fn in ("CharLowerA", "CharLowerW", "CharUpperA", "CharUpperW"):
+            lower = "Lower" in fn
+            if rcx < 0x10000:
+                ch = chr(rcx & 0xFFFF)
+                rax = ord(ch.lower() if lower else ch.upper()) & 0xFFFF
+            else:
+                wide = fn.endswith("W")
+                text = _read_wstr(mu, rcx, 0x10000) if wide else _read_cstr(mu, rcx, 0x10000)
+                text = text.lower() if lower else text.upper()
+                mu.mem_write(rcx, text.encode("utf-16le") if wide else text.encode("latin-1", "replace"))
+                rax = rcx
+        elif fn in ("IsBadReadPtr", "IsBadWritePtr", "IsBadCodePtr", "IsBadStringPtrA", "IsBadStringPtrW"):
+            length = 1 if fn == "IsBadCodePtr" else max(1, rdx if not fn.startswith("IsBadString") else 1)
+            rax = 0 if self._range_mapped(rcx, min(length, 0x1000000)) else 1
+        elif fn in ("RtlInitString", "RtlInitAnsiString", "RtlInitUnicodeString"):
+            if rcx >= 0x10000:
+                if rdx >= 0x10000:
+                    if fn == "RtlInitUnicodeString":
+                        n = len(_read_wstr(mu, rdx, 0x7FFE)) * 2
+                        mu.mem_write(rcx, struct.pack("<HHIQ", n, n + 2, 0, rdx))
+                    else:
+                        n = len(_read_cstr(mu, rdx, 0xFFFE))
+                        mu.mem_write(rcx, struct.pack("<HHIQ", n, n + 1, 0, rdx))
+                else:
+                    mu.mem_write(rcx, struct.pack("<HHIQ", 0, 0, 0, 0))
+            rax = 0
+        elif fn == "LdrGetProcedureAddress":
+            mod = next((m for m in self.dll_modules.values() if m["base"] == rcx), None)
+            rax = 0xC0000135
+            if mod:
+                if rdx >= 0x10000:
+                    length, _max, _pad, buf = struct.unpack("<HHIQ", bytes(mu.mem_read(rdx, 16)))
+                    nm = bytes(mu.mem_read(buf, length)).decode("latin-1") if buf and length else ""
+                else:
+                    nm = f"__ord_{r8 & 0xFFFF}"
+                va = self._resolve_export(mod, nm)
+                if r9 >= 0x10000:
+                    mu.mem_write(r9, struct.pack("<Q", va))
+                rax = 0
         elif fn == "GetProcAddress":
             mod = next((m for m in self.dll_modules.values() if m["base"] == rcx), None)
             if mod:
@@ -1286,6 +1699,8 @@ class _Sandbox:
         elif fn in ("FindWindowA", "FindWindowW", "FindWindowExA", "FindWindowExW"):
             self._note_check(fn)
             rax = 0
+        elif fn in ("GetPropA", "GetPropW"):
+            rax = 0
         elif fn in ("GetClassNameA", "GetClassNameW", "GetWindowTextA", "GetWindowTextW"):
             win = next((w for w in BENIGN_WINDOWS if w[0] == rcx), None)
             if win and rdx >= 0x10000 and r8 > 0:
@@ -1317,50 +1732,105 @@ class _Sandbox:
             ]
             self.snap_handles[h] = {"procs": procs, "pidx": 0, "mods": mods, "midx": 0}
             rax = h
-        elif fn in ("Process32FirstW", "Process32NextW"):
+        elif fn in ("Process32FirstW", "Process32NextW", "Process32First", "Process32Next"):
             snap = self.snap_handles.get(rcx)
+            wide = fn.endswith("W")
             if snap and rdx >= 0x10000:
-                if fn == "Process32FirstW":
+                if fn.startswith("Process32First"):
                     snap["pidx"] = 0
                 if snap["pidx"] < len(snap["procs"]):
                     pid, ppid, pname = snap["procs"][snap["pidx"]]
                     snap["pidx"] += 1
-                    ent = bytearray(568)
-                    struct.pack_into("<IIIIIIII", ent, 0, 568, 0, pid, 0, 0, 0, 4, ppid)
-                    nb = pname.encode("utf-16le") + b"\x00\x00"
+                    size = 568 if wide else 304
+                    ent = bytearray(size)
+                    struct.pack_into("<IIIIQIIIiI", ent, 0, size, 0, pid, 0, 0, 0, 4, ppid, 8, 0)
+                    nb = (pname.encode("utf-16le") + b"\x00\x00") if wide else (pname.encode("latin-1") + b"\x00")
                     ent[44:44 + len(nb)] = nb
                     mu.mem_write(rdx, bytes(ent))
                     rax = 1
-        elif fn in ("Module32FirstW", "Module32NextW"):
+                else:
+                    self.last_error = 18  # ERROR_NO_MORE_FILES
+                    rax = 0
+        elif fn in ("Module32FirstW", "Module32NextW", "Module32First", "Module32Next"):
             snap = self.snap_handles.get(rcx)
+            wide = fn.endswith("W")
             if snap and rdx >= 0x10000:
-                if fn == "Module32FirstW":
+                if fn.startswith("Module32First"):
                     snap["midx"] = 0
                 if snap["midx"] < len(snap["mods"]):
                     mbase, msz, mname, mpath = snap["mods"][snap["midx"]]
                     snap["midx"] += 1
-                    ent = bytearray(1080)
-                    struct.pack_into("<IIIIQQIQ", ent, 0, 1080, 1, 4660, 0xFFFF, 0xFFFF, mbase, msz, mbase)
-                    nb = mname.encode("utf-16le") + b"\x00\x00"
-                    pb = mpath.encode("utf-16le") + b"\x00\x00"
-                    ent[48:48 + len(nb)] = nb
-                    ent[560:560 + len(pb)] = pb
+                    size = 1080 if wide else 568
+                    ent = bytearray(size)
+                    struct.pack_into("<IIIIQQI4xQ", ent, 0, size, 1, 4660, 0xFFFF, 0xFFFF, mbase, msz, mbase)
+                    if wide:
+                        nb = mname.encode("utf-16le") + b"\x00\x00"
+                        pb = mpath.encode("utf-16le") + b"\x00\x00"
+                        ent[48:48 + len(nb)] = nb
+                        ent[560:560 + len(pb)] = pb
+                    else:
+                        nb = mname.encode("latin-1") + b"\x00"
+                        pb = mpath.encode("latin-1") + b"\x00"
+                        ent[48:48 + len(nb)] = nb
+                        ent[304:304 + len(pb)] = pb
                     mu.mem_write(rdx, bytes(ent))
                     rax = 1
+                else:
+                    self.last_error = 18
+                    rax = 0
         elif fn == "RtlLookupFunctionEntry":
-            if self.image_base <= rcx < self.image_base + self.image_size:
+            found = self.func_tables.lookup(rcx)
+            if found:
                 if rdx >= 0x10000:
-                    mu.mem_write(rdx, struct.pack("<Q", self.image_base))
-                nt_off = struct.unpack("<I", bytes(mu.mem_read(self.image_base + 0x3C, 4)))[0]
-                exc_rva, exc_sz = struct.unpack("<II", bytes(mu.mem_read(self.image_base + nt_off + 24 + 112 + 24, 8)))
-                if exc_rva and exc_sz >= 12:
-                    pc_rva = rcx - self.image_base
-                    for idx in range(min(exc_sz // 12, 4096)):
-                        rf_va = self.image_base + exc_rva + idx * 12
-                        b_rva, e_rva, _ = struct.unpack("<III", bytes(mu.mem_read(rf_va, 12)))
-                        if b_rva <= pc_rva < e_rva:
-                            rax = rf_va
-                            break
+                    mu.mem_write(rdx, struct.pack("<Q", found[0]))
+                rax = found[1]
+        elif fn == "RtlCaptureContext":
+            if rcx >= 0x10000:
+                ctx = unpack_x64seh.read_context(mu)
+                ctx["rsp"] = rsp + 8
+                ctx["rip"] = ret_addr
+                unpack_x64seh.store_context(mu, rcx, ctx)
+            rax = 0
+        elif fn == "RtlVirtualUnwind":
+            ctx_ptr, data_ptr, frame_ptr = struct.unpack("<QQQ", bytes(mu.mem_read(rsp + 0x28, 24)))
+            rax = 0
+            if ctx_ptr >= 0x10000 and r9 >= 0x10000:
+                try:
+                    ctx = unpack_x64seh.load_context(mu, ctx_ptr)
+                    handler, data, frame = unpack_x64seh.virtual_unwind(mu, rcx & 0xFFFFFFFF, rdx, r8, r9, ctx)
+                    unpack_x64seh.store_context(mu, ctx_ptr, ctx)
+                    if data_ptr >= 0x10000:
+                        mu.mem_write(data_ptr, struct.pack("<Q", data))
+                    if frame_ptr >= 0x10000:
+                        mu.mem_write(frame_ptr, struct.pack("<Q", frame))
+                    rax = handler
+                except Exception as exc:
+                    self.log.append(f"RtlVirtualUnwind failed at {r8:#x}: {exc}")
+        elif fn in ("RtlUnwindEx", "RtlUnwind"):
+            if fn == "RtlUnwindEx":
+                ctx_buf, history = struct.unpack("<QQ", bytes(mu.mem_read(rsp + 0x28, 16)))
+            else:
+                ctx_buf, history = 0, 0
+            self.pending_seh = ("unwind", rcx, rdx, r8, r9, ctx_buf, history)
+        elif fn in ("RaiseException", "RtlRaiseException"):
+            if fn == "RaiseException":
+                count = min(r8 & 0xFFFFFFFF, 15)
+                params = ()
+                if count and r9 >= 0x10000:
+                    params = struct.unpack(f"<{count}Q", bytes(mu.mem_read(r9, count * 8)))
+                self.pending_seh = ("raise", rcx & 0xFFFFFFFF, rdx & 1, params)
+            elif rcx >= 0x10000:
+                self.pending_seh = ("raise_record", rcx)
+        elif fn == "RtlRestoreContext":
+            if rcx >= 0x10000:
+                self.pending_seh = ("restore", rcx)
+        elif fn == "RtlAddFunctionTable":
+            self.func_tables.add(rcx, rdx & 0xFFFFFFFF, r8)
+            rax = 1
+        elif fn == "RtlDeleteFunctionTable":
+            rax = 1 if self.func_tables.remove(rcx) else 0
+        elif fn == "RtlInstallFunctionTableCallback":
+            rax = 1
         elif fn in ("Sleep", "SleepEx"):
             self.tick_ms += min(rcx & 0xFFFFFFFF, 60000)
             self._sync_kuser_time()
@@ -1377,6 +1847,89 @@ class _Sandbox:
             rax = 1
         elif fn in ("GetEnvironmentStringsW",):
             rax = self.env_block_addr
+        elif fn in ("GetCommandLineA", "GetCommandLineW"):
+            rax = self.command_line_w if fn.endswith("W") else self.command_line_a
+        elif fn == "MultiByteToWideChar":
+            dest, capacity = struct.unpack("<QQ", bytes(mu.mem_read(rsp + 0x28, 16)))
+            count = r9 & 0xFFFFFFFF
+            if r8 >= 0x10000 and (count == 0xFFFFFFFF or count <= 0x100000):
+                try:
+                    raw = bytes(mu.mem_read(r8, 4096 if count == 0xFFFFFFFF else count))
+                    if count == 0xFFFFFFFF:
+                        raw = raw.split(b"\x00", 1)[0] + b"\x00"
+                    codec = "utf-8" if rcx == 65001 else "cp1252"
+                    wide = raw.decode(codec, "replace").encode("utf-16le")
+                    required = len(wide) // 2
+                    if not dest or not capacity:
+                        rax = required
+                    elif capacity >= required:
+                        mu.mem_write(dest, wide)
+                        rax = required
+                except Exception:
+                    rax = 0
+        elif fn == "WideCharToMultiByte":
+            dest, capacity = struct.unpack("<QQ", bytes(mu.mem_read(rsp + 0x28, 16)))
+            count = r9 & 0xFFFFFFFF
+            if r8 >= 0x10000 and (count == 0xFFFFFFFF or count <= 0x100000):
+                try:
+                    raw = bytes(mu.mem_read(r8, 8192 if count == 0xFFFFFFFF else count * 2))
+                    if count == 0xFFFFFFFF:
+                        end = next((i for i in range(0, len(raw) - 1, 2)
+                                    if raw[i:i + 2] == b"\x00\x00"), len(raw))
+                        raw = raw[:end] + b"\x00\x00"
+                    codec = "utf-8" if rcx == 65001 else "cp1252"
+                    narrow = raw.decode("utf-16le", "replace").encode(codec, "replace")
+                    if not dest or not capacity:
+                        rax = len(narrow)
+                    elif capacity >= len(narrow):
+                        mu.mem_write(dest, narrow)
+                        rax = len(narrow)
+                except Exception:
+                    rax = 0
+        elif fn in ("GetFileVersionInfoSizeA", "GetFileVersionInfoSizeW"):
+            if rdx >= 0x10000:
+                mu.mem_write(rdx, b"\x00" * 4)
+            rax = 0x100
+        elif fn in ("GetFileVersionInfoA", "GetFileVersionInfoW"):
+            if r9 >= 0x10000 and r8 >= 0x100:
+                mu.mem_write(r9, b"\x00" * 0x100)
+                rax = 1
+        elif fn in ("VerQueryValueA", "VerQueryValueW"):
+            if (r8 >= 0x10000 and r9 >= 0x10000 and
+                    self.heap_cursor + 0x100 <= self.heap_base + 0x04000000):
+                query = _read_wstr(mu, rdx) if fn.endswith("W") else _read_cstr(mu, rdx)
+                block = self.heap_cursor
+                self.heap_cursor += 0x100
+                if "Translation" in query:
+                    value = struct.pack("<HH", 0x0409, 0x04B0)
+                    length = 4
+                elif query == "\\":
+                    value = struct.pack("<13I", 0xFEEF04BD, 0x00010000, 0x00010000, 0,
+                                        0x00010000, 0, 0x3F, 0, 0x40004, 1, 0, 0, 0)
+                    length = len(value)
+                else:
+                    value = ("1.0.0.0".encode("utf-16le") + b"\x00\x00") if fn.endswith("W") else b"1.0.0.0\x00"
+                    length = len(value) // 2 if fn.endswith("W") else len(value)
+                mu.mem_write(block, value)
+                mu.mem_write(r8, struct.pack("<Q", block))
+                mu.mem_write(r9, struct.pack("<I", length))
+                rax = 1
+        elif fn in ("FindResourceA", "FindResourceW", "FindResourceExA", "FindResourceExW"):
+            if rcx in (0, self.image_base):
+                extended = fn.startswith("FindResourceEx")
+                type_arg, name_arg = (rdx, r8) if extended else (r8, rdx)
+                read_name = _read_wstr if fn.endswith("W") else _read_cstr
+                type_key = type_arg if type_arg < 0x10000 else read_name(mu, type_arg)
+                name_key = name_arg if name_arg < 0x10000 else read_name(mu, name_arg)
+                rax = self._find_resource(type_key, name_key)
+        elif fn == "LoadResource":
+            rax = rdx if rdx in self.resource_sizes else 0
+        elif fn == "LockResource":
+            rax = rcx if rcx in self.resource_sizes else 0
+        elif fn == "SizeofResource":
+            rax = self.resource_sizes.get(rdx, 0)
+        elif fn == "FreeResource":
+            rax = 0
         elif fn in ("GetEnvironmentVariableA", "GetEnvironmentVariableW"):
             nm = _read_wstr(mu, rcx) if fn.endswith("W") else _read_cstr(mu, rcx)
             val = next((v for k, v in CLEAN_ENV.items() if k.lower() == nm.lower()), None)
@@ -1420,9 +1973,62 @@ class _Sandbox:
                                  36 * (1 << 30), 26 * (1 << 30), 1 << 47, (1 << 47) - (1 << 30), 0)
                 mu.mem_write(rcx, bytes(mem))
             rax = 1
-        elif fn == "GetSystemMetrics":
-            metrics = {0: 1920, 1: 1080, 78: 1920, 79: 1080, 80: 1}
-            rax = metrics.get(rcx & 0xFFFFFFFF, 0)
+        elif fn in ("GetSystemMetrics", "GetSystemMetricsForDpi"):
+            rax = SYSTEM_METRICS.get(rcx & 0xFFFFFFFF, 0)
+        elif fn == "GetDeviceCaps":
+            rax = DEVICE_CAPS.get(rdx & 0xFFFFFFFF, 0) & 0xFFFFFFFF
+        elif fn in ("GetDpiForWindow", "GetDpiForSystem", "GetSystemDpiForProcess"):
+            rax = 96
+        elif fn == "GetDpiForMonitor":
+            for ptr in (r8, r9):
+                if ptr >= 0x10000:
+                    mu.mem_write(ptr, struct.pack("<I", 96))
+            rax = 0
+        elif fn in ("SystemParametersInfoA", "SystemParametersInfoW", "SystemParametersInfoForDpi"):
+            action = rcx & 0xFFFFFFFF
+            if r8 >= 0x10000:
+                if action == 0x30:  # SPI_GETWORKAREA
+                    mu.mem_write(r8, struct.pack("<iiii", 0, 0, 1920, 1040))
+                elif action in (0x29, 0x1F):  # SPI_GETNONCLIENTMETRICS, SPI_GETICONTITLELOGFONT
+                    self._fill_font_metrics(r8, action, fn.endswith("A"))
+                elif action in (0x0E, 0x10, 0x1A, 0x2002, 0x200A, 0x2012):
+                    mu.mem_write(r8, struct.pack("<I", 1 if action in (0x1A, 0x2002) else 0))
+                elif action == 0x68:  # SPI_GETWHEELSCROLLLINES
+                    mu.mem_write(r8, struct.pack("<I", 3))
+            rax = 1
+        elif fn in ("GetTextMetricsA", "GetTextMetricsW"):
+            if rdx >= 0x10000:
+                tm = bytearray(0x3C if fn.endswith("W") else 0x38)
+                struct.pack_into("<iiiiiiiiiii", tm, 0, 16, 13, 3, 3, 0, 7, 14, 400, 0, 96, 96)
+                mu.mem_write(rdx, bytes(tm))
+            rax = 1
+        elif fn in ("GetTextExtentPoint32A", "GetTextExtentPoint32W", "GetTextExtentPointA",
+                    "GetTextExtentPointW", "GetTextExtentExPointA", "GetTextExtentExPointW"):
+            out = r9
+            if fn.startswith("GetTextExtentExPoint"):
+                out = struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x38, 8)))[0]
+            if out >= 0x10000:
+                mu.mem_write(out, struct.pack("<ii", 7 * (r8 & 0xFFFFFFFF), 16))
+            rax = 1
+        elif fn == "MonitorFromPoint":
+            rax = 0x30000
+        elif fn in ("GetMonitorInfoA", "GetMonitorInfoW"):
+            if rcx == 0x30000 and rdx >= 0x10000:
+                size = struct.unpack("<I", bytes(mu.mem_read(rdx, 4)))[0]
+                if size >= 40:
+                    info = struct.pack("<IiiiiiiiiI", size, 0, 0, 1920, 1080,
+                                       0, 0, 1920, 1040, 1)
+                    mu.mem_write(rdx, info)
+                    rax = 1
+        elif fn == "EnumDisplayMonitors":
+            if r8 >= 0x10000:
+                self.pending_enum_monitors = (r8, r9)
+                mu.reg_write(UC_X86_REG_RAX, 1)
+                mu.reg_write(UC_X86_REG_RSP, rsp + 8)
+                mu.reg_write(UC_X86_REG_RIP, ret_addr)
+                mu.emu_stop()
+                return
+            rax = 0
         elif fn in ("GetComputerNameA", "GetComputerNameW"):
             host = "DESKTOP-7K4M9Q2"
             if rcx >= 0x10000:
@@ -1499,11 +2105,13 @@ class _Sandbox:
         else:
             rax = 1
 
-        if len(self.log) < 300:
+        if len(self.log) < 5000:
             self.log.append(f"API #{self.api_calls}: {dll}!{fn} -> {rax:#x}")
         mu.reg_write(UC_X86_REG_RAX, rax)
         mu.reg_write(UC_X86_REG_RSP, rsp + 8)
         mu.reg_write(UC_X86_REG_RIP, ret_addr)
+        if self.pending_seh is not None:
+            mu.emu_stop()
 
     def _create_thread(self, start_va, param, flags, tid_ptr=0):
         from unicorn import UC_PROT_ALL
@@ -1883,54 +2491,6 @@ def _restore_gp_state(mu, state):
         mu.reg_write(r, v)
 
 
-def _build_x64_context(state, rip_override=None, eflags_override=None):
-    from unicorn.x86_const import (
-        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
-        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
-        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
-        UC_X86_REG_RIP, UC_X86_REG_EFLAGS,
-    )
-    ctx = bytearray(0x4D0)
-    struct.pack_into("<I", ctx, 0x30, 0x0010001F)  # ContextFlags = CONTEXT_ALL
-    ef = state[UC_X86_REG_EFLAGS] if eflags_override is None else eflags_override
-    struct.pack_into("<I", ctx, 0x44, ef & 0xFFFFFFFF)
-    # DR0..DR7 at 0x48..0x78 remain zero (clean non-debugged context)
-    order = (
-        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
-        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
-        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
-    )
-    for idx, reg in enumerate(order):
-        struct.pack_into("<Q", ctx, 0x78 + idx * 8, state[reg])
-    rip = state[UC_X86_REG_RIP] if rip_override is None else rip_override
-    struct.pack_into("<Q", ctx, 0xF8, rip)
-    return bytes(ctx)
-
-
-def _apply_x64_context(mu, ctx_bytes):
-    from unicorn.x86_const import (
-        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
-        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
-        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
-        UC_X86_REG_RIP, UC_X86_REG_EFLAGS,
-    )
-    order = (
-        UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
-        UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
-        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
-        UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15,
-    )
-    mu.reg_write(UC_X86_REG_EFLAGS, struct.unpack_from("<I", ctx_bytes, 0x44)[0])
-    for idx, reg in enumerate(order):
-        mu.reg_write(reg, struct.unpack_from("<Q", ctx_bytes, 0x78 + idx * 8)[0])
-    new_rip = struct.unpack_from("<Q", ctx_bytes, 0xF8)[0]
-    mu.reg_write(UC_X86_REG_RIP, new_rip)
-    return new_rip
-
-
 def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=None):
     """Run bounded x86-64 or x86 offline emulation to recover missing sections, IAT, OEP, and stage-2 payloads."""
     prob = unicorn_problem()
@@ -1948,7 +2508,8 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
     )
     from unicorn.x86_const import (
         UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
-        UC_X86_REG_R8, UC_X86_REG_RBP, UC_X86_REG_RSP, UC_X86_REG_RIP,
+        UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RSI, UC_X86_REG_RDI,
+        UC_X86_REG_RBP, UC_X86_REG_RSP, UC_X86_REG_RIP,
         UC_X86_REG_EFLAGS, UC_X86_REG_GS_BASE, UC_X86_INS_CPUID, UC_X86_INS_SYSCALL,
     )
 
@@ -1963,7 +2524,8 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
     in_veh = [False]
 
     def hook_api(uc, addr, sz, ud):
-        if addr in (env.return_sentinel, env.veh_return_sentinel, env.thread_return_sentinel, env.enum_return_sentinel):
+        if addr in (env.return_sentinel, env.veh_return_sentinel, env.thread_return_sentinel,
+                    env.enum_return_sentinel, env.seh_return_sentinel):
             uc.emu_stop()
             return
         if addr in env.trap_to_api:
@@ -1976,10 +2538,25 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
 
     env.on_dynamic_alloc = lambda base, size: mu.hook_add(UC_HOOK_CODE, hook_dyn_exec, begin=base, end=base + size - 1)
 
+    tls_frame = [None]
+
     def hook_oep(uc, addr, sz, ud):
         if not watch_oep[0] or in_veh[0]:
             return
         if bytes(uc.mem_read(addr, 1)) == b"\xC3":
+            return
+        rsp = uc.reg_read(UC_X86_REG_RSP)
+        if tls_frame[0] is not None:
+            cb_addr, cb_rsp = tls_frame[0]
+            if rsp < cb_rsp or (rsp == cb_rsp and addr == cb_addr):
+                return
+            tls_frame[0] = None
+        # Protectors call the original TLS callbacks (hModule, DLL_PROCESS_ATTACH, NULL) before OEP.
+        ret = struct.unpack("<Q", bytes(uc.mem_read(rsp, 8)))[0]
+        if (uc.reg_read(UC_X86_REG_RCX) == env.image_base and uc.reg_read(UC_X86_REG_RDX) in (1, 2)
+                and uc.reg_read(UC_X86_REG_R8) == 0 and not target_start <= ret < target_end):
+            tls_frame[0] = (addr, rsp)
+            env.log.append(f"TLS callback at {addr:#x} called from {ret:#x}; still waiting for OEP")
             return
         oep_va[0] = addr
         env.log.append(f"OEP reached at {addr:#x}")
@@ -2009,6 +2586,17 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
 
     def hook_mem_invalid(uc, access, addr, size, val, ud):
         rip = uc.reg_read(UC_X86_REG_RIP)
+        if env.trap_base + env.trap_size - 0x60 <= rip < env.trap_base + env.trap_size:
+            return False  # fetch past a return sentinel's NOP sled after emu_stop
+        env.log.append(f"Invalid memory access {access} at {addr:#x}, size {size}, RIP {rip:#x}")
+        try:
+            regs = (UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
+                    UC_X86_REG_RSI, UC_X86_REG_RDI, UC_X86_REG_R8, UC_X86_REG_R9,
+                    UC_X86_REG_RSP, UC_X86_REG_RBP)
+            env.log.append("Fault registers: " + " ".join(f"{uc.reg_read(reg):#x}" for reg in regs)
+                           + f" code={bytes(uc.mem_read(rip, 16)).hex()}")
+        except Exception:
+            pass
         eflags = uc.reg_read(UC_X86_REG_EFLAGS)
         page = addr & ~0xFFF
         op = 1 if access == UC_MEM_WRITE_PROT else 8 if access == UC_MEM_FETCH_PROT else 0
@@ -2083,63 +2671,230 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
     t0 = time.monotonic()
     deadline = t0 + max(5, timeout)
 
-    def dispatch_exception(exc_tuple):
-        if env.veh_dispatches >= MAX_VEH_DISPATCHES:
-            return None
-        code, exc_rip, fault_addr, op, eflags = exc_tuple
-        handlers = [va for _, va in env.veh_handlers]
-        if not handlers and pe.image_base <= exc_rip < pe.image_base + env.image_size:
-            seh = _find_pdata_handler(mu, pe.image_base, pe, exc_rip - pe.image_base)
-            if seh:
-                handlers.append(seh)
-        if not handlers:
-            return None
+    seh = unpack_x64seh
 
-        env.veh_dispatches += 1
-        saved = _save_gp_state(mu)
-        ctx_bytes = _build_x64_context(saved, rip_override=exc_rip, eflags_override=eflags)
-        base_sp = (saved[UC_X86_REG_RSP] - 0x700) & ~0xF
-        if base_sp < env.stack_base + 0x1000:
-            base_sp = env.stack_base + 0x20000
+    class _Transfer(Exception):
+        def __init__(self, ctx):
+            super().__init__("context transfer")
+            self.ctx = ctx
 
-        exc_rec_va = base_sp + 0x40
-        ctx_va = base_sp + 0x100
-        ep_va = base_sp + 0x20
+    class _Abort(Exception):
+        pass
 
-        exc_rec = bytearray(0x98)
-        struct.pack_into("<IIQQI", exc_rec, 0x00, code, 0, 0, exc_rip, 2 if fault_addr else 0)
-        if fault_addr:
-            struct.pack_into("<QQ", exc_rec, 0x20, op, fault_addr)
-        mu.mem_write(exc_rec_va, bytes(exc_rec))
-        mu.mem_write(ctx_va, ctx_bytes)
-        mu.mem_write(ep_va, struct.pack("<QQ", exc_rec_va, ctx_va))
+    def in_trap(pc):
+        return env.trap_base <= pc < env.trap_base + env.trap_size
 
+    def call_guest(func, args, below_sp, link_ctx=None):
+        """Call guest code with the x64 convention, servicing its API events, and return RAX.
+
+        link_ctx is the context the frame walkers continue with once they unwind past the
+        callback's return sentinel (the API caller that is waiting for the callback).
+        """
+        base = (below_sp - 0x100) & ~0xF
+        call_sp = base - 0x40 - 8
+        if link_ctx is not None:
+            env.callback_links[call_sp + 8] = link_ctx
+        mu.mem_write(call_sp, struct.pack("<Q", env.seh_return_sentinel))
+        for index, value in enumerate(args[4:]):
+            mu.mem_write(call_sp + 0x28 + index * 8, struct.pack("<Q", value))
+        regs = (UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9)
+        for reg, value in zip(regs, list(args[:4]) + [0] * (4 - min(4, len(args)))):
+            mu.reg_write(reg, value)
+        mu.reg_write(UC_X86_REG_RSP, call_sp)
+        mu.reg_write(UC_X86_REG_EFLAGS, 0x202)
+        saved_in = in_veh[0]
         in_veh[0] = True
         try:
-            for handler_va in handlers:
-                call_sp = base_sp - 0x28
-                mu.mem_write(call_sp, struct.pack("<Q", env.veh_return_sentinel))
-                mu.reg_write(UC_X86_REG_RSP, call_sp)
-                mu.reg_write(UC_X86_REG_RCX, ep_va)
-                mu.reg_write(UC_X86_REG_EFLAGS, eflags & ~0x100)
-                hcur = handler_va
-                while time.monotonic() < deadline:
-                    try:
-                        mu.emu_start(hcur, 0, timeout=2_000_000)
-                    except Exception:
-                        break
-                    hcur = mu.reg_read(UC_X86_REG_RIP)
-                    if hcur == env.veh_return_sentinel:
-                        break
-                res = mu.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF
-                if res == 0xFFFFFFFF:  # EXCEPTION_CONTINUE_EXECUTION
-                    new_ctx = bytes(mu.mem_read(ctx_va, 0x4D0))
-                    new_rip = _apply_x64_context(mu, new_ctx)
-                    env.log.append(f"VEH #{env.veh_dispatches}: code={code:#x} @ {exc_rip:#x} -> resume {new_rip:#x}")
-                    return new_rip
+            cur = func
+            while True:
+                if time.monotonic() >= deadline or env.stopped:
+                    raise _Abort()
+                try:
+                    cur = step(cur)
+                except _Transfer as transfer:
+                    if transfer.ctx["rsp"] > call_sp:
+                        raise
+                    seh.write_context(mu, transfer.ctx)
+                    cur = transfer.ctx["rip"]
+                    continue
+                if cur is None:
+                    raise _Abort()
+                if cur == env.seh_return_sentinel:
+                    return mu.reg_read(UC_X86_REG_RAX)
         finally:
-            in_veh[0] = False
-        _restore_gp_state(mu, saved)
+            in_veh[0] = saved_in
+            env.callback_links.pop(call_sp + 8, None)
+
+    def run_vectored(rec_va, ctx_va, scratch):
+        if not env.veh_handlers or env.veh_dispatches >= MAX_VEH_DISPATCHES:
+            return None
+        env.veh_dispatches += 1
+        ep_va = scratch + 0x570
+        mu.mem_write(ep_va, struct.pack("<QQ", rec_va, ctx_va))
+        for _, handler_va in list(env.veh_handlers):
+            result = call_guest(handler_va, [ep_va], scratch) & 0xFFFFFFFF
+            if result == 0xFFFFFFFF:  # EXCEPTION_CONTINUE_EXECUTION
+                return seh.load_context(mu, ctx_va)
+        return None
+
+    def frame_dispatch(rec_va, ctx_va, ctx, scratch):
+        """Walk frames calling language handlers, as RtlDispatchException does."""
+        disp_va = scratch + 0x580
+        walk_va = scratch + 0x600
+        walk = seh.copy_context(ctx)
+        for _ in range(512):
+            pc = walk["rip"]
+            if pc == env.seh_return_sentinel and walk["rsp"] in env.callback_links:
+                walk = seh.copy_context(env.callback_links[walk["rsp"]])
+                continue
+            if not pc or in_trap(pc):
+                return None
+            nxt = seh.copy_context(walk)
+            try:
+                handler, data, frame, image_base, function_va = seh.unwind_frame(
+                    mu, env.func_tables, seh.UNW_FLAG_EHANDLER, nxt)
+            except Exception as exc:
+                env.log.append(f"SEH dispatch unwind failed at {pc:#x}: {exc}")
+                return None
+            if SEH_DEBUG:
+                env.log.append(f"dispatch pc={pc:#x} rsp={walk['rsp']:#x} frame={frame:#x} handler={handler:#x} "
+                               f"next={nxt['rip']:#x}/{nxt['rsp']:#x}")
+            if handler:
+                seh.store_context(mu, walk_va, walk)
+                mu.mem_write(disp_va, seh.pack_dispatcher_context(
+                    pc, image_base, function_va, frame, 0, walk_va, handler, data))
+                disposition = call_guest(handler, [rec_va, frame, ctx_va, disp_va], scratch) & 0xFFFFFFFF
+                if disposition == 0:  # ExceptionContinueExecution
+                    return seh.load_context(mu, ctx_va)
+            if nxt["rsp"] <= walk["rsp"]:
+                return None
+            walk = nxt
+        return None
+
+    def raise_exception(ctx, record):
+        """Dispatch an exception record raised in ctx. Raise _Transfer or return False."""
+        scratch = (ctx["rsp"] - 0x1000) & ~0xF
+        rec_va = scratch
+        ctx_va = scratch + 0xA0
+        mu.mem_write(rec_va, record)
+        mu.mem_write(ctx_va, seh.context_to_bytes(ctx))
+        code = struct.unpack_from("<I", record, 0)[0]
+        resumed = run_vectored(rec_va, ctx_va, scratch)
+        if resumed is None:
+            resumed = frame_dispatch(rec_va, ctx_va, ctx, scratch)
+        if resumed is None:
+            env.log.append(f"Unhandled exception {code:#x} at {struct.unpack_from('<Q', record, 0x10)[0]:#x}")
+            return False
+        env.log.append(f"SEH: exception {code:#x} at {ctx['rip']:#x} -> resume {resumed['rip']:#x}")
+        raise _Transfer(resumed)
+
+    def unwind_to(caller, target_frame, target_ip, rec_ptr, retval, ctx_buf, history):
+        """RtlUnwindEx: run termination handlers up to target_frame, then transfer to target_ip."""
+        scratch = (caller["rsp"] - 0x1000) & ~0xF
+        exit_flag = 0 if target_frame else seh.EXCEPTION_EXIT_UNWIND
+        if rec_ptr >= 0x10000:
+            rec_va = rec_ptr
+            flags = struct.unpack("<I", bytes(mu.mem_read(rec_va + 4, 4)))[0]
+            mu.mem_write(rec_va + 4, struct.pack("<I", flags | seh.EXCEPTION_UNWINDING | exit_flag))
+        else:
+            rec_va = scratch
+            mu.mem_write(rec_va, seh.pack_exception_record(
+                seh.STATUS_UNWIND, seh.EXCEPTION_UNWINDING | exit_flag, caller["rip"]))
+        ctx_va = ctx_buf if ctx_buf >= 0x10000 else scratch + 0xA0
+        disp_va = scratch + 0x580
+        cur = seh.copy_context(caller)
+        for _ in range(1024):
+            pc = cur["rip"]
+            if pc == env.seh_return_sentinel and cur["rsp"] in env.callback_links:
+                cur = seh.copy_context(env.callback_links[cur["rsp"]])
+                continue
+            if not pc or in_trap(pc):
+                break
+            nxt = seh.copy_context(cur)
+            handler, data, frame, image_base, function_va = seh.unwind_frame(
+                mu, env.func_tables, seh.UNW_FLAG_UHANDLER, nxt)
+            if SEH_DEBUG:
+                env.log.append(f"unwind pc={pc:#x} rsp={cur['rsp']:#x} frame={frame:#x} handler={handler:#x} "
+                               f"next={nxt['rip']:#x}/{nxt['rsp']:#x} target={target_frame:#x}")
+            if target_frame and frame > target_frame:
+                env.log.append(f"RtlUnwindEx: frame {frame:#x} passed target {target_frame:#x}")
+                break
+            if handler:
+                flags = struct.unpack("<I", bytes(mu.mem_read(rec_va + 4, 4)))[0]
+                flags &= ~(seh.EXCEPTION_TARGET_UNWIND | seh.EXCEPTION_COLLIDED_UNWIND)
+                if frame == target_frame:
+                    flags |= seh.EXCEPTION_TARGET_UNWIND
+                mu.mem_write(rec_va + 4, struct.pack("<I", flags))
+                seh.store_context(mu, ctx_va, cur)
+                mu.mem_write(disp_va, seh.pack_dispatcher_context(
+                    pc, image_base, function_va, frame, target_ip, ctx_va, handler, data, history))
+                call_guest(handler, [rec_va, frame, ctx_va, disp_va], scratch)
+                flags &= ~(seh.EXCEPTION_TARGET_UNWIND | seh.EXCEPTION_COLLIDED_UNWIND)
+                mu.mem_write(rec_va + 4, struct.pack("<I", flags))
+                after = seh.load_context(mu, ctx_va)
+                if SEH_DEBUG:
+                    changed = {k: (hex(cur[k]), hex(after[k])) for k in seh.GP_NAMES + ("rip",) if cur[k] != after[k]}
+                    env.log.append(f"unwind handler {handler:#x} ctx_va={ctx_va:#x} changed={changed}")
+                cur = after
+            if frame == target_frame:
+                cur["rax"] = retval
+                cur["rip"] = target_ip
+                raise _Transfer(cur)
+            if nxt["rsp"] <= cur["rsp"]:
+                break
+            cur = nxt
+        if not target_frame and target_ip:
+            cur = seh.copy_context(caller)
+        env.log.append(f"RtlUnwindEx: target frame {target_frame:#x} not found from {caller['rip']:#x}")
+        raise _Abort()
+
+    def handle_seh_event(event):
+        env.seh_events += 1
+        if env.seh_events > MAX_SEH_EVENTS:
+            env.log.append("SEH event limit reached")
+            raise _Abort()
+        caller = seh.read_context(mu)
+        kind = event[0]
+        if kind == "call":
+            env.seh_events -= 1
+            gen = event[1]
+            result = 0
+            try:
+                request = next(gen)
+                while True:
+                    func, args = request
+                    value = call_guest(func, args, caller["rsp"] - 8, link_ctx=caller)
+                    seh.write_context(mu, caller)
+                    request = gen.send(value)
+            except StopIteration as stop:
+                result = stop.value or 0
+            caller["rax"] = result & 0xFFFFFFFFFFFFFFFF
+            seh.write_context(mu, caller)
+            return
+        if kind == "unwind":
+            _, target_frame, target_ip, rec_ptr, retval, ctx_buf, history = event
+            unwind_to(caller, target_frame, target_ip, rec_ptr, retval, ctx_buf, history)
+        elif kind == "raise":
+            _, code, flags, params = event
+            record = seh.pack_exception_record(code, flags, caller["rip"], params)
+            raise_exception(caller, record)
+        elif kind == "raise_record":
+            record = bytes(mu.mem_read(event[1], seh.EXCEPTION_RECORD_SIZE))
+            raise_exception(caller, record)
+        elif kind == "restore":
+            raise _Transfer(seh.load_context(mu, event[1]))
+        raise _Abort()
+
+    def dispatch_exception(exc_tuple):
+        """Dispatch a CPU exception through VEH and frame handlers. Return the resume RIP or None."""
+        code, exc_rip, fault_addr, op, eflags = exc_tuple
+        ctx = seh.read_context(mu)
+        ctx["rip"] = exc_rip
+        ctx["eflags"] = eflags
+        params = (op, fault_addr) if fault_addr or code == 0xC0000005 else ()
+        record = seh.pack_exception_record(code, 0, exc_rip, params)
+        if not raise_exception(ctx, record):
+            return None
         return None
 
     def run_worker_thread(handle):
@@ -2203,6 +2958,99 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
             watch_oep[0] = saved_watch
             _restore_gp_state(mu, saved)
 
+    def run_enum_monitor_callback(cb_va, lparam):
+        saved = _save_gp_state(mu)
+        saved_stop = env.stopped
+        saved_watch = watch_oep[0]
+        watch_oep[0] = False
+        env.stopped = False
+        try:
+            cb_sp = (saved[UC_X86_REG_RSP] - 0x80) & ~0xF
+            rect_va = cb_sp + 0x30
+            mu.mem_write(cb_sp, struct.pack("<Q", env.enum_return_sentinel))
+            mu.mem_write(rect_va, struct.pack("<iiii", 0, 0, 1920, 1080))
+            mu.reg_write(UC_X86_REG_RSP, cb_sp)
+            mu.reg_write(UC_X86_REG_RCX, 0x30000)
+            mu.reg_write(UC_X86_REG_RDX, 0)
+            mu.reg_write(UC_X86_REG_R8, rect_va)
+            mu.reg_write(UC_X86_REG_R9, lparam)
+            cur = cb_va
+            while time.monotonic() < deadline and not env.stopped:
+                try:
+                    mu.emu_start(cur, 0, timeout=2_000_000)
+                except Exception as exc:
+                    env.log.append(f"Monitor callback exception at {mu.reg_read(UC_X86_REG_RIP):#x}: {exc}")
+                    break
+                cur = mu.reg_read(UC_X86_REG_RIP)
+                if cur == env.enum_return_sentinel:
+                    break
+        finally:
+            env.stopped = saved_stop
+            watch_oep[0] = saved_watch
+            _restore_gp_state(mu, saved)
+
+    sentinels = (env.return_sentinel, env.veh_return_sentinel, env.thread_return_sentinel,
+                 env.enum_return_sentinel, env.seh_return_sentinel)
+
+    def step(cur):
+        """Emulate from cur until a stop, then service pending events. Return next RIP or None."""
+        env.pending_exception = None
+        env.pending_thread_wait = None
+        env.pending_enum_windows = None
+        env.pending_enum_monitors = None
+        env.pending_seh = None
+        rem_us = max(250_000, int((deadline - time.monotonic()) * 1_000_000))
+        try:
+            mu.emu_start(cur, 0, timeout=min(rem_us, 15_000_000))
+        except Exception as exc:
+            if env.pending_exception is None and env.pending_seh is None:
+                errno = getattr(exc, "errno", None)
+                if errno == UC_ERR_INSN_INVALID:
+                    env._note_check("Exception:UD2")
+                    env.pending_exception = (
+                        0xC000001D, mu.reg_read(UC_X86_REG_RIP), 0, 0, mu.reg_read(UC_X86_REG_EFLAGS)
+                    )
+                elif mu.reg_read(UC_X86_REG_RIP) not in sentinels:
+                    env.log.append(f"Emulation exception at {mu.reg_read(UC_X86_REG_RIP):#x}: {exc}")
+                    return None
+
+        rip = mu.reg_read(UC_X86_REG_RIP)
+        if rip in sentinels:
+            # emu_stop takes effect at the end of the sentinel's NOP block; ignore the fetch past it.
+            env.pending_exception = None
+            if env.pending_seh is None:
+                return rip
+
+        if env.pending_enum_windows is not None:
+            cb_va, lparam = env.pending_enum_windows
+            env.pending_enum_windows = None
+            run_enum_windows_callbacks(cb_va, lparam)
+            return mu.reg_read(UC_X86_REG_RIP)
+
+        if env.pending_enum_monitors is not None:
+            cb_va, lparam = env.pending_enum_monitors
+            env.pending_enum_monitors = None
+            run_enum_monitor_callback(cb_va, lparam)
+            return mu.reg_read(UC_X86_REG_RIP)
+
+        if env.pending_thread_wait is not None:
+            th = env.pending_thread_wait
+            env.pending_thread_wait = None
+            run_worker_thread(th)
+            return mu.reg_read(UC_X86_REG_RIP)
+
+        if env.pending_seh is not None:
+            event = env.pending_seh
+            env.pending_seh = None
+            handle_seh_event(event)
+
+        if env.pending_exception is not None:
+            exc_info = env.pending_exception
+            env.pending_exception = None
+            return dispatch_exception(exc_info)
+
+        return mu.reg_read(UC_X86_REG_RIP)
+
     def run_from(start_va, rcx=0, rdx=0, r8=0, catch_oep=False):
         watch_oep[0] = catch_oep
         env.stopped = False
@@ -2216,49 +3064,19 @@ def run_unicorn_unpack(data, pe, filename, destination, timeout=60, sys32_dir=No
         mu.reg_write(UC_X86_REG_R8, r8)
         cur = start_va
         while time.monotonic() < deadline and not env.stopped:
-            env.pending_exception = None
-            env.pending_thread_wait = None
-            env.pending_enum_windows = None
-            rem_us = max(250_000, int((deadline - time.monotonic()) * 1_000_000))
             try:
-                mu.emu_start(cur, 0, timeout=min(rem_us, 15_000_000))
-            except Exception as exc:
-                if env.pending_exception is None:
-                    errno = getattr(exc, "errno", None)
-                    if errno == UC_ERR_INSN_INVALID:
-                        env._note_check("Exception:UD2")
-                        env.pending_exception = (
-                            0xC000001D, mu.reg_read(UC_X86_REG_RIP), 0, 0, mu.reg_read(UC_X86_REG_EFLAGS)
-                        )
-                    else:
-                        env.log.append(f"Emulation exception at {mu.reg_read(UC_X86_REG_RIP):#x}: {exc}")
-                        break
-
-            if env.pending_enum_windows is not None:
-                cb_va, lparam = env.pending_enum_windows
-                env.pending_enum_windows = None
-                run_enum_windows_callbacks(cb_va, lparam)
-                cur = mu.reg_read(UC_X86_REG_RIP)
+                nxt = step(cur)
+            except _Transfer as transfer:
+                if SEH_DEBUG:
+                    env.log.append(f"transfer -> rip={transfer.ctx['rip']:#x} rsp={transfer.ctx['rsp']:#x}")
+                seh.write_context(mu, transfer.ctx)
+                cur = transfer.ctx["rip"]
                 continue
-
-            if env.pending_thread_wait is not None:
-                th = env.pending_thread_wait
-                env.pending_thread_wait = None
-                run_worker_thread(th)
-                cur = mu.reg_read(UC_X86_REG_RIP)
-                continue
-
-            if env.pending_exception is not None:
-                exc_info = env.pending_exception
-                env.pending_exception = None
-                resumed = dispatch_exception(exc_info)
-                if resumed is not None:
-                    cur = resumed
-                    continue
-                env.log.append(f"Unhandled exception {exc_info[0]:#x} at {exc_info[1]:#x}")
+            except _Abort:
                 break
-
-            cur = mu.reg_read(UC_X86_REG_RIP)
+            if nxt is None:
+                break
+            cur = nxt
             if cur == env.return_sentinel:
                 break
 

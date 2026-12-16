@@ -171,7 +171,7 @@ def packer_evidence(data, pe):
         ("PECompact", {".pec1", ".pec2"}, (b"PECompact2",)),
         ("Petite", {".petite"}, ()),
         ("UPack", {".upack"}, ()),
-        ("Enigma Protector", {".enigma1", ".enigma2"}, ()),
+        ("Enigma", {".enigma1", ".enigma2"}, ()),
     )
     results = []
     for family, sections, markers in signatures:
@@ -181,6 +181,25 @@ def packer_evidence(data, pe):
             results.append({"family": family, "sections": matches, "markers": strings,
                             "confidence": "corroborated" if matches and (strings or len(matches) > 1)
                             else "tentative"})
+    has_layout = (hasattr(pe, "headers_size") and hasattr(pe, "entry_rva") and
+                  all(hasattr(s, "raw_offset") and hasattr(s, "rva") and
+                      hasattr(s, "virtual_size") and hasattr(s, "raw_size") for s in pe.sections))
+    if has_layout and not any(item["family"] == "UPack" for item in results) and pe.sections:
+        section = pe.sections[0]
+        if section.raw_offset < pe.headers_size and pe.entry_rva >= section.rva:
+            mapped_raw = section.raw_offset - section.raw_offset % pe.file_alignment
+            offset = mapped_raw + pe.entry_rva - section.rva
+            stub = data[offset:offset + 7]
+            if stub[:1] == b"\xbe" and stub[5:7] == b"\xad\x50":
+                results.append({"family": "UPack", "sections": [],
+                                "markers": ["compact header entry stub"], "confidence": "tentative"})
+    entry = (next((s for s in pe.sections if s.rva <= pe.entry_rva < s.rva + s.virtual_size), None)
+             if has_layout else None)
+    if entry is not None and entry.raw_size and b"Enigma Protector" in data[
+        entry.raw_offset:entry.raw_offset + min(entry.raw_size, 65536)
+    ]:
+        results.append({"family": "Enigma Protector", "sections": [entry.name] if entry.name else [],
+                        "markers": ["Enigma Protector in entry section"], "confidence": "corroborated"})
     return results
 
 
