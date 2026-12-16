@@ -31,6 +31,22 @@ Each run writes to a new output directory with both `report.json` and a human-re
 
 ## Integrity and format support
 
+### Executable compression and application bundles
+
+| Input | CLI | Local browser |
+| --- | --- | --- |
+| Stock UPX | Decompresses with the installed UPX program. Use `--upx` if it is outside PATH. | Review the saved output |
+| gzexe | Decompresses the embedded gzip stream without running the shell wrapper | Unpack |
+| .NET single-file bundle | Extracts stored and Deflate members from manifest versions 1.0, 2.0 and 6.0 | Unpack |
+
+For these formats, the CLI saves data in `layers/` and records the original names, output paths, sizes and hashes in `report.json`. The `extraction` field tracks the outer layer separately from any subsequent analysis. A blocked or partial outer extraction returns exit code 1 in single-file mode. The CLI enforces its existing 256-layer limit including the input, so large .NET distributions may be partial. Bundle members are saved as data without running each one through PE analysis.
+
+The .NET reader follows the runtime's [manifest layout](https://github.com/dotnet/runtime/blob/main/src/installer/managed/Microsoft.NET.HostModel/Bundle/Manifest.cs) and [entry format](https://github.com/dotnet/runtime/blob/main/src/installer/managed/Microsoft.NET.HostModel/Bundle/FileEntry.cs). Bundle versions refer to the file format, not the SDK version.
+
+Successful decompression alone cannot establish byte equality with a pre-packing build. Compare with the known original when available. The PE packer labels below are independent of these extraction results.
+
+### Verification
+
 Single and batch output directories include an `integrity.json` index with relative file paths, sizes, SHA-256 hashes, selected settings, installed library versions and Python script fingerprints. The CLI shows batch progress and an estimated time remaining on stderr.
 
 `--verify` checks the listed files and returns 0 for a match, 1 for mismatches or missing files, and 2 for invalid or empty reports. Pass a specific legacy report to check direct artifact references, including recorded section ranges. Directory mode prefers the index, which also covers nested outputs. Files added after indexing are outside the check. The index is unsigned and measures consistency with the snapshot.

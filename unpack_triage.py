@@ -1152,6 +1152,11 @@ def render_summary_markdown(report):
     lines.append(f"- **Input:** `{inp.get('name', '?')}` ({inp.get('size', 0):,} bytes)")
     lines.append(f"- **SHA-256:** `{inp.get('sha256', '?')}`")
     lines.append(f"- **Format:** `{report.get('format', '?')}` | **Status:** `{report.get('status', '?')}`")
+    if report.get("extraction"):
+        info = report["extraction"]
+        lines.append(f"- **Extraction** {info['status']} · {info['members']} files · {info['bytes']:,} bytes")
+        if info.get("reason"):
+            lines.append(f"- **Reason** {info['reason']}")
     for candidate in report.get("packer_candidates", ()):
         clues = ", ".join(candidate["sections"] + candidate["markers"])
         lines.append(f"- **Possible packer** {candidate['family']} ({candidate['confidence']}) · {clues}")
@@ -1166,12 +1171,12 @@ def render_summary_markdown(report):
         lines.append("")
         lines.append("## Unpacked Layers")
         lines.append("")
-        lines.append("| ID | Depth | Format | Status | Size | Name |")
-        lines.append("| --- | --- | --- | --- | --- | --- |")
+        lines.append("| ID | Depth | Format | Status | Size | Name | Saved path |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
         for layer in report["layers"]:
             lines.append(
                 f"| {layer['id']} | {layer['depth']} | `{layer['format']}` | `{layer['status']}` "
-                f"| {layer['size']:,} | `{layer['name']}` |"
+                f"| {layer['size']:,} | `{layer['name']}` | {layer.get('path', '')} |"
             )
     else:
         hints = report.get("fingerprints") or []

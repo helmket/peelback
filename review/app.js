@@ -189,7 +189,7 @@ function extractArchive(row) {
     const entries = await engine.extract(row.file, n => {
       if (cancelled) throw Error('Extraction cancelled');
       $('task').textContent = 'Extracting · ' + size(n);
-    });
+    }, row.archive);
     const items = entries.map(e => ({...e, extracted:true, path:row.path + '.contents/' + e.path}));
     if (items.some(i => rows.has(i.path))) throw Error('This output path is already in the workspace.');
     await add(items);
@@ -209,7 +209,8 @@ function filesView() {
       const r = group[0];
       const name = el('div','',r.path);
       if (r.error) name.append(text(r.error));
-      if (r.file && r.sha256 && /\.(zip|gz|tgz)$/i.test(r.path)) {
+      if (r.file && r.sha256 && (r.archive || /\.(zip|gz|tgz)$/i.test(r.path))) {
+        if (r.archive) name.append(text(r.archive.kind));
         name.append(el('div','',button('Unpack', () => extractArchive(r),'link')));
       }
       if (r.extracted) name.append(el('div','',button('Save file', () => download(r.file.name,r.file),'link')));
@@ -236,6 +237,10 @@ function reportsView() {
       ...engine.list(candidate?.markers)].map(String).join(' · ')));
   }
   if (doc.versions) header.append(details('Recorded versions', doc.versions));
+  if (doc.extraction) {
+    const x = doc.extraction;
+    header.append(text([x.format,x.status,String(x.members) + ' members',x.path,x.reason].filter(Boolean).join(' · ')));
+  }
   if (doc.settings) header.append(details('Recorded settings', doc.settings));
   if (doc.script_sha256) header.append(details('Script fingerprints', doc.script_sha256));
   if (doc.error) header.append(text(doc.error));

@@ -997,7 +997,7 @@ class LayerWalker:
         self.remaining = MAX_INPUT
         self.nested_lifts = 0
 
-    def visit(self, data, name, parent=None, depth=0, forced=None):
+    def visit(self, data, name, parent=None, depth=0, forced=None, *, member_only=False):
         layer_id = len(self.layers)
         digest = sha256(data).hexdigest()
         kind = forced or detect_format(data)
@@ -1018,6 +1018,12 @@ class LayerWalker:
             basename = re.sub(r"[^A-Za-z0-9._-]", "_", basename).strip(".")[:100] or "data.bin"
             entry.update(write_artifact(self.stage, f"layers/{layer_id:04d}-{basename}", data))
             self.remaining -= len(data)
+
+        if member_only:
+            # A framework bundle can contain hundreds of libraries. Preserve each
+            # member as data without dispatching a separate analysis for every DLL.
+            entry["status"] = "extracted"
+            return
 
         if kind == "pe":
             folder = self.stage / f"pe/{layer_id:04d}"
@@ -1067,19 +1073,22 @@ class LayerWalker:
                 elif kind == "xor":
                     table = bytes(value ^ self.opts.decode_xor for value in range(256))
                     plain = data.translate(table)
-                elif kind in STREAM_FORMATS:
+                elif kind in STREAM_FORMATS or kind == "gzexe":
                     plain = decode_stream(data, kind, limit)
                 elif automatic is not None:
                     plain = automatic
                 else:
                     plain = decode_text(data, kind, limit)
-                outputs = iter([("decoded.bin", plain)])
+                filename = "decoded.bin"
+                if kind in ("upx", "gzexe"):
+                    filename = "unpacked.exe" if plain.startswith(b"MZ") else "unpacked.bin"
+                outputs = iter([(filename, plain)])
             try:
                 for child_name, blob in outputs:
                     if len(self.layers) >= MAX_LAYER_FILES or len(blob) > self.remaining:
                         self.warnings.append("Layer-count or decoded-byte limit reached")
                         break
-                    self.visit(blob, child_name, layer_id, depth + 1)
+                    self.visit(blob, child_name, layer_id, depth + 1, member_only=kind == "dotnet-bundle")
                     children += 1
             finally:
                 if kind in ARCHIVE_FORMATS:
@@ -1097,10 +1106,19 @@ class LayerWalker:
             layer["status"] in incomplete - {"unsupported"} for layer in self.layers[1:]
         ):
             status = "partial"
-        return {
+        result = {
             "format": main["format"], "input": {key: main[key] for key in ("name", "size", "sha256")},
             "status": status, "layers": self.layers, "warnings": self.warnings,
         }
+        if main["format"] in {"upx", "gzexe", "dotnet-bundle"}:
+            files = [item for item in self.layers if item["parent"] == 0 and "path" in item]
+            result["extraction"] = {"format": main["format"], "status": main["status"],
+                                    "members": len(files), "bytes": sum(item["size"] for item in files)}
+            if len(files) == 1:
+                result["extraction"]["path"] = files[0]["path"]
+            if main.get("reason"):
+                result["extraction"]["reason"] = main["reason"]
+        return result
 
 
 def byte_key(value):
@@ -1342,7 +1360,15 @@ def main():
                 stage.rename(output)
     except (FormatError, OSError) as exc:
         parser.exit(2, f"unpack.py: {exc}\n")
-    if report.get("format") == "batch":
+    if report.get("extraction"):
+        extracted = report["extraction"]
+        print(f"{extracted['format']} {extracted['status']}: {extracted['members']} files, "
+              f"{extracted['bytes']} bytes")
+        if extracted.get("members"):
+            print(output / extracted.get("path", "layers"))
+        if extracted.get("reason"):
+            print(extracted["reason"], file=sys.stderr)
+    elif report.get("format") == "batch":
         print(f"{report['status']}: {report['total_files']} files processed")
     elif "layers" in report:
         print(f"{report['status']}: {len(report['layers'])} layers identified")
@@ -1356,6 +1382,8 @@ def main():
         print(f"{backend['backend']}: {backend['status']}{detail}")
     print(output / "report.json")
     print(output / "summary.md")
+    if report.get("extraction", {}).get("status") in {"blocked", "partial"}:
+        return 1
     if any(backend["status"] == "failed" for backend in report.get("backends", ())):
         return 1
     return 0

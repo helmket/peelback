@@ -10,9 +10,10 @@ function reviewEngine() {
   const isReport = doc => typeof doc?.format === 'string' && !!doc.input;
   const isSession = doc => doc?.schema === 'unpacker-review/1';
 
-  async function sha256(blob) {
+  async function sha256(blob, inspectBytes) {
     if (blob.size > maxBytes) throw Error('Exceeds the 512 MiB hashing limit');
     const bytes = await blob.arrayBuffer();
+    if (inspectBytes) inspectBytes(new Uint8Array(bytes));
     const hash = await crypto.subtle.digest('SHA-256', bytes);
     return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join('');
   }
@@ -27,7 +28,7 @@ function reviewEngine() {
   async function inspect(file, path) {
     const row = {path, size: file.size, file};
     try {
-      row.sha256 = await sha256(file);
+      row.sha256 = await sha256(file, bytes => { row.archive = identify(bytes); });
       if (/\.json$/i.test(path)) {
         if (file.size > 128 * 1024 * 1024) throw Error('JSON exceeds 128 MiB');
         const doc = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
@@ -204,7 +205,81 @@ function reviewEngine() {
     return summary;
   }
 
-  // Local browser extraction is deliberately limited to ordinary ZIP and gzip data.
+  // Recognize bundles from their bytes. A stock apphost template has a zero manifest offset.
+  const bundleMarker = Uint8Array.from([
+    139,18,2,185,106,97,32,56,114,123,147,2,20,215,160,50,
+    19,245,185,230,239,174,51,24,238,59,45,206,36,179,106,174
+  ]);
+  function identify(bytes) {
+    if (bytes.length < 4) return null;
+    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const magic = data.getUint32(0);
+    if ([0x504b0304,0x504b0506].includes(magic)) return {kind:'ZIP'};
+    if (magic >>> 8 === 0x1f8b08) return {kind:'gzip',offset:0};
+    if (magic >>> 16 === 0x2321) {
+      const prefix = bytes.subarray(0,65536);
+      const offset = prefix.indexOf(31);
+      if (offset > 0 && prefix[offset-1] === 10 && prefix[offset+1] === 139 && prefix[offset+2] === 8) {
+        const header = new TextDecoder().decode(prefix.subarray(0,offset));
+        if (header.includes('# compressed by gzexe') ||
+            (header.includes('tail ') && header.includes('gzip') && /^skip=\d+/m.test(header))) {
+          return {kind:'gzexe',offset};
+        }
+      }
+    }
+    if (magic >>> 16 !== 0x4d5a && ![0x7f454c46,0xcffaedfe,0xcefaedfe,0xfeedfacf,0xfeedface,
+                                      0xcafebabe,0xbebafeca,0xcafebabf,0xbfbafeca].includes(magic)) return null;
+    for (let i = bytes.indexOf(139,8); i >= 0; i = bytes.indexOf(139,i+1)) {
+      if (bytes[i+1] !== 18 || !bundleMarker.every((b,n) => bytes[i+n] === b)) continue;
+      const offset = Number(data.getBigUint64(i-8,true));
+      if (offset >= i + bundleMarker.length && offset <= bytes.length - 13) return {kind:'.NET bundle',offset};
+    }
+    return null;
+  }
+
+  async function extractBundle(file, offset, tick) {
+    const bytes = await file.slice(offset,offset+2*1024*1024).arrayBuffer();
+    const view = new DataView(bytes);
+    let at = 0, total = 0;
+    const read64 = () => {
+      const n = Number(view.getBigUint64(at,true));
+      at += 8;
+      return n;
+    };
+    function string() {
+      let length = view.getUint8(at++);
+      if (length & 128) length = (length & 127) + 128 * view.getUint8(at++);
+      if (!length || length > 4096 || at + length > bytes.byteLength) throw Error('Invalid bundle string');
+      const name = new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(bytes,at,length));
+      at += length;
+      return name;
+    }
+    const major = view.getUint32(0,true), count = view.getUint32(8,true);
+    if (![1,2,6].includes(major) || view.getUint32(4,true)) throw Error('Unsupported .NET bundle version');
+    if (!count || count > 256) throw Error('Expected 1 to 256 bundle members');
+    at = 12;
+    string();
+    if (major >= 2) at += 40;
+    const files = [], seen = new Set();
+    for (let i = 0; i < count; i++) {
+      const start = read64(), size = read64(), packed = major >= 6 ? read64() : 0;
+      at++; // member type
+      const path = localPath(string());
+      if (!path || seen.has(path)) throw Error('Invalid or repeated member path');
+      seen.add(path);
+      if (start + (packed || size) > offset || size > extractLimit - total) {
+        throw Error('Invalid .NET member range or output limit');
+      }
+      const raw = file.slice(start,start+(packed || size));
+      const blob = packed ? await inflate(raw,'deflate-raw',size,n => tick(total+n)) : raw;
+      if (blob.size !== size) throw Error('Size mismatch for ' + path);
+      files.push({path,file:new File([blob],path.split('/').pop())});
+      total += size;
+      tick(total);
+    }
+    return files;
+  }
+
   const extractLimit = 128 * 1024 * 1024;
   const crcTable = Uint32Array.from({length:256}, (_, n) => {
     for (let i = 0; i < 8; i++) n = n & 1 ? (n >>> 1) ^ 0xedb88320 : n >>> 1;
@@ -229,11 +304,14 @@ function reviewEngine() {
     }
   }
 
-  async function extract(file, tick = () => {}) {
-    const first = new Uint8Array(await file.slice(0,4).arrayBuffer());
-    if (first[0] === 31 && first[1] === 139) {
-      const name = file.name.replace(/\.tgz$/i,'.tar').replace(/\.gz$/i,'') || 'content';
-      return [{path:name, file:new File([await inflate(file,'gzip',extractLimit,tick)],name)}];
+  async function extract(file, tick = () => {}, archive) {
+    if (file.size > maxBytes) throw Error('Exceeds the 512 MiB input limit');
+    archive ??= identify(new Uint8Array(await file.arrayBuffer()));
+    if (archive?.kind === '.NET bundle') return extractBundle(file,archive.offset,tick);
+    if (archive?.kind === 'gzexe' || archive?.kind === 'gzip') {
+      const name = archive.kind === 'gzexe' ? 'unpacked.bin' :
+        file.name.replace(/\.tgz$/i,'.tar').replace(/\.gz$/i,'') || 'content';
+      return [{path:name, file:new File([await inflate(file.slice(archive.offset),'gzip',extractLimit,tick)],name)}];
     }
     const endStart = Math.max(0, file.size - 65557);
     const end = new DataView(await file.slice(endStart).arrayBuffer());

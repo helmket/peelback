@@ -2,6 +2,39 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const engine = require('../engine.js');
 
+test('extensionless gzexe extraction uses the gzip data only', async () => {
+  const file = new File(['#!/bin/sh -\n# compressed by gzexe\nlines=4\n',
+    require('node:zlib').gzipSync('example')], 'program');
+  const row = await engine.inspect(file,file.name);
+  assert.equal(row.archive.kind,'gzexe');
+  const [entry] = await engine.extract(file);
+  assert.equal(await entry.file.text(),'example');
+});
+
+test('single-file .NET bundle checks the length of each inflated member', async () => {
+  const payload = require('node:zlib').deflateRawSync('hello');
+  const host = Buffer.alloc(104);
+  host.write('MZ');
+  host.writeBigUInt64LE(BigInt(host.length + payload.length),64);
+  host.write('8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae',72,'hex');
+  const header = Buffer.alloc(55);
+  header.writeUInt32LE(6);
+  header.writeUInt32LE(1,8);
+  header.write('\x02id',12);
+  const entry = Buffer.alloc(25);
+  entry.writeBigUInt64LE(104n);
+  entry.writeBigUInt64LE(5n,8);
+  entry.writeBigUInt64LE(BigInt(payload.length),16);
+  const sample = () => new File([host,payload,header,entry,'\x05a.txt'],'app.exe');
+  const file = sample();
+  assert.equal((await engine.inspect(file,file.name)).archive.kind,'.NET bundle');
+  const [item] = await engine.extract(file);
+  assert.equal(item.path,'a.txt');
+  assert.equal(await item.file.text(),'hello');
+  entry.writeBigUInt64LE(7n,8);
+  await assert.rejects(engine.extract(sample()), /Size mismatch/);
+});
+
 test('a consolidated section verifies only against bytes in its own folder', async () => {
   const file = new Blob(['prefix-correct-suffix']);
   const section = {section:'example', path:'file.bin', size:7, file_offset:7,

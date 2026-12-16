@@ -4,6 +4,8 @@ Open [index.html](index.html) directly in a recent browser. There is no server, 
 
 ## Review a run
 
+For **.NET single-file bundles** and **gzexe** inputs, drop the file and choose **Unpack** in Files. The viewer recognizes the wrapper by content and extracts members in memory. It supports stored and Deflate .NET entries, up to 256 members and 128 MiB of total output. UPX requires the native CLI. The browser can review the resulting output folder.
+
 For ordinary `.zip`, `.gz` or `.tgz` files, choose **Unpack** in Files. Extracted files appear under a virtual `.contents/` folder. Use **Save file** to keep a member. The browser checks ZIP sizes and CRCs, supports Store and Deflate with UTF-8 names, and accepts up to 256 entries and 128 MiB of extracted content per archive. A gzip file yields one decompressed file. Use the CLI for other archive formats.
 
 Choose or drop the whole output folder to preserve relative paths. Selecting files individually works for comparisons and standalone logs. Use **Add folder** to bring in a second run with a different folder name. Adding the same path updates its record.

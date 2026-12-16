@@ -28,9 +28,9 @@ MAX_MEMBER = 128 * 1024 * 1024
 XZ_MEMORY_LIMIT = 128 * 1024 * 1024
 LIBARCHIVE_FORMATS = {"7z": ("7zip",), "rar": ("rar", "rar5"), "cab": ("cab",),
                       "ar": ("ar",), "cpio": ("cpio",), "xar": ("xar",)}
-ARCHIVE_FORMATS = {"zip", "tar", "asar", *LIBARCHIVE_FORMATS}
+ARCHIVE_FORMATS = {"zip", "tar", "asar", "dotnet-bundle", *LIBARCHIVE_FORMATS}
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
-INPUT_FORMATS = ("auto", "pe", "upx", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
+INPUT_FORMATS = ("auto", "pe", "upx", "gzexe", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
 DECODER_ERRORS = (
     FormatError, binascii.Error, EOFError, OSError, lzma.LZMAError, zlib.error,
     zipfile.BadZipFile, tarfile.TarError, subprocess.TimeoutExpired,
@@ -76,7 +76,38 @@ def has_zip_directory(data):
         return False
 
 
+# Microsoft.NET.HostModel.Bundle.Bundler apphost signature.
+BUNDLE_SIGNATURE = bytes.fromhex("8b1202b96a612038727b930214d7a03213f5b9e6efae3318ee3b2dce24b36aae")
+
+
+def bundle_offset(data):
+    marker = data.find(BUNDLE_SIGNATURE)
+    if marker < 8:
+        return None
+    offset = struct.unpack_from("<Q", data, marker - 8)[0]
+    # Unpublished apphost templates have the signature but a zero offset.
+    if marker + len(BUNDLE_SIGNATURE) <= offset <= len(data) - 13:
+        return offset
+    return None
+
+
+def gzexe_offset(data):
+    if not data.startswith(b"#!"):
+        return None
+    start = data.find(b"\n\x1f\x8b\x08", 0, 65536)
+    if start < 0:
+        return None
+    header = data[:start]
+    if b"# compressed by gzexe" in header or (
+        b"gzip" in header and b"tail " in header and re.search(rb"(?m)^skip=\d+", header)
+    ):
+        return start + 1
+    return None
+
+
 def detect_format(data):
+    if gzexe_offset(data) is not None:
+        return "gzexe"
     if data.startswith(b"MZ"):
         executable = "pe"
     elif data.startswith(b"\x7fELF"):
@@ -88,6 +119,8 @@ def detect_format(data):
     else:
         executable = None
     if executable:
+        if executable != "java-class" and bundle_offset(data) is not None:
+            return "dotnet-bundle"
         if executable != "java-class" and has_zip_directory(data):
             return "zip"
         prefix = data[:131072]
@@ -160,6 +193,11 @@ def _decode_members(data, kind, limit):
 
 
 def decode_stream(data, kind, limit):
+    if kind == "gzexe":
+        start = gzexe_offset(data)
+        if start is None:
+            raise FormatError("Missing gzexe header or gzip member")
+        data, kind = data[start:], "gzip"
     if kind == "gzip":
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
             return bounded_read(archive, limit)
@@ -226,8 +264,69 @@ def auto_base64(data, limit):
     return plain if detect_format(plain) != "unknown" else None
 
 
+def dotnet_members(data, limit):
+    """Read the published .NET single-file manifest and stored or raw Deflate members."""
+    header = bundle_offset(data)
+    if header is None:
+        raise FormatError("Missing .NET bundle manifest")
+    cursor = header
+
+    def read(fmt):
+        nonlocal cursor
+        size = struct.calcsize(fmt)
+        if cursor + size > len(data):
+            raise FormatError("Truncated .NET manifest")
+        values = struct.unpack_from(fmt, data, cursor)
+        cursor += size
+        return values
+
+    def string():
+        nonlocal cursor
+        length = 0
+        for shift in (0, 7):
+            byte, = read("<B")
+            length |= (byte & 127) << shift
+            if byte < 128:
+                break
+        else:
+            raise FormatError("Oversized .NET manifest string")
+        if not 0 < length <= 4096 or cursor + length > len(data):
+            raise FormatError("Invalid .NET manifest string length")
+        cursor += length
+        try:
+            return data[cursor - length:cursor].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise FormatError("Invalid UTF-8 in .NET bundle") from exc
+
+    major, minor, count = read("<III")
+    if major not in (1, 2, 6) or minor != 0:
+        raise FormatError(f"Unsupported .NET bundle version {major}.{minor}")
+    if not 1 <= count <= 65536:
+        raise FormatError("Invalid .NET bundle file count")
+    string()  # extraction ID
+    if major >= 2:
+        read("<QQQQQ")  # locations of the two JSON files and bundle flags
+    for _ in range(count):
+        offset, size = read("<QQ")
+        compressed = read("<Q")[0] if major >= 6 else 0
+        read("<B")  # file type
+        name = string()
+        stored = compressed or size
+        if offset + stored > header or size > limit:
+            raise FormatError(f"Invalid .NET member range or output limit: {name}")
+        blob = memoryview(data)[offset:offset + stored]
+        if compressed:
+            decoder = zlib.decompressobj(-zlib.MAX_WBITS)
+            blob = decoder.decompress(blob, size + 1)
+            if len(blob) != size or not decoder.eof or decoder.unused_data:
+                raise FormatError(f"Invalid .NET compressed member: {name}")
+        yield name, bytes(blob)
+
+
 def archive_members(data, kind, limit, password, warnings, archive_library=None):
-    if kind == "tar":
+    if kind == "dotnet-bundle":
+        yield from dotnet_members(data, limit)
+    elif kind == "tar":
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
             for member in archive:
                 if not member.isfile():
