@@ -54,10 +54,17 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
         self._init_files()
         self._init_children()
         self._init_watch()
-        for name, value in (("_acmdln", self.command_line_a), ("_wcmdln", self.command_line_w)):
-            for module in self.dll_modules.values():
-                if name in module["exports"]:
-                    self._wp(module["exports"][name], value)
+        for module in self.dll_modules.values():
+            self._export_data(module, module["exports"])
+
+    RUNTIME_DATA = {"_acmdln", "_wcmdln", "_iob", "__initenv", "_environ", "_fmode", "_commode", "__mb_cur_max", "_pctype", "_pwctype"}
+
+    def _export_data(self, module, names):
+        """Give the few exports that are data real contents, once the C runtime is there."""
+        for name in self.RUNTIME_DATA.intersection(names if self.crt_statics is not None else ()):
+            self._wp(module["exports"][name], self.command_line_a if name == "_acmdln" else
+                     self.command_line_w if name == "_wcmdln" else 1 if name == "__mb_cur_max" else
+                     self.crt_pctype_func(None) if name in ("_pctype", "_pwctype") else 0)
 
     # What the shared models need from an emulator
 

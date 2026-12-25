@@ -25,7 +25,9 @@ import unpack_diff
 import unpack_integrity
 import unpack_session
 import unpack_dotnet
-from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_itself, loaded_from, LOADED_ORIGINS, same_program
+from unpack_carve import (
+    LOADED_ORIGINS, changes_since_loading, find_pes, image_identity, is_dll, is_itself, loaded_from, repeats_loaded_image, same_program,
+)
 import unpack_child
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
@@ -835,10 +837,15 @@ def fit_emulator_output(folder, payloads, artifacts, room, files, warnings, imag
     if image_first:
         programs = sum(is_released_code(item) for item in ordered)
         names.insert(programs, names.pop(len(ordered)))
+    for temporary in list(folder.rglob(unpack_child.ATOMIC_DIR)):
+        shutil.rmtree(temporary, ignore_errors=True)
+    inventory = {path.relative_to(folder).as_posix(): path for path in sorted(folder.rglob("*")) if path.is_file()}
+    recorded = {item["name"]: item for item in artifacts}
+    artifacts.clear()
     omitted = []
-    for name in names:
-        path = folder / name
-        if not path.is_file():
+    for name in dict.fromkeys(chain(names, inventory)):
+        path = inventory.get(name)
+        if path is None:
             if name in paths:
                 paths[name]["retained"] = False
                 warnings.append(f"The emulator recorded {name} but its file is missing.")
@@ -847,6 +854,10 @@ def fit_emulator_output(folder, payloads, artifacts, room, files, warnings, imag
         if size <= room and files > 0:
             room -= size
             files -= 1
+            if name in recorded:
+                artifacts.append(recorded[name])
+            elif name not in paths:
+                artifacts.append({"name": name, "size": size, "sha256": unpack_integrity.file_digest(path)})
         else:
             omitted.append(name)
             path.unlink()
@@ -854,7 +865,6 @@ def fit_emulator_output(folder, payloads, artifacts, room, files, warnings, imag
                 paths[name]["retained"] = False
     if omitted:
         warnings.append(f"Emulator files left out because of the output limit: {', '.join(omitted)}")
-    artifacts[:] = [item for item in artifacts if (folder / item["name"]).is_file()]
 
 
 def program_name(stem, data):
@@ -1026,12 +1036,13 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             else:
                 uni_record.update(status="failed", error=fault_details.get("emulator_error") or str(exc))
             uni_record.update({k: v for k, v in fault_details.items() if v and k != "started_files"})
-            fit_emulator_output(uni_dir, [], [], room, files, warnings)
+            fit_emulator_output(uni_dir, [], uni_record.setdefault("artifacts", []), room, files, warnings)
         except RuntimeError as exc:
             uni_record.update(status="failed", error=str(exc))
-            fit_emulator_output(uni_dir, [], [], room, files, warnings)
+            fit_emulator_output(uni_dir, [], uni_record.setdefault("artifacts", []), room, files, warnings)
         else:
-            same = reopened and u_oep == original.entry_rva
+            same = reopened and u_oep == original.entry_rva and (
+                u_rebuilt == data[:original.extent] or repeats_loaded_image(data, original, u_mapped))
             interrupted = u_rebuilt is None and not same and (uni_dir / "unpacked.bin").is_file()
             if same:
                 u_rebuilt = None  # What the packer left behind ran again and led to the same program.

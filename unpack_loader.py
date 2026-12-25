@@ -15,11 +15,11 @@ import re
 import struct
 import uuid
 
-from unpack_carve import find_pes, load_image, pe_at, preferred_base, program_start
+from unpack_carve import changes_since_loading, find_pes, image_identity, load_image, pe_at, preferred_base, program_start
 from unpack_decode import lznt1, xpress, xpress_huffman
 from unpack_desktop import FIRST_THREAD, REGISTRY, SYSTEM_PROGRAMS, VM_NAMES, WINDOWS_FILES
 from unpack_formats import FormatError
-from unpack_memory import GRANULARITY, PAGE, RELEASE, SectionPages
+from unpack_memory import Block, GRANULARITY, PAGE, RELEASE, SectionPages
 from unpack_oep import dll_export_rva
 from unpack_pipes import Pipes, PREFIX
 from unpack_start import RUN_RANK, split_command_line, with_program, WRITTEN_TO
@@ -79,6 +79,8 @@ def _scanset(kind):
 
 class CRuntime:
     """C runtime functions as exported by msvcrt.dll, ucrtbase.dll and the api-ms-win-crt sets."""
+
+    crt_statics = None
 
     # Startup and locale calls whose only visible effect is a zero result.
     CRT_ZERO = frozenset((
@@ -804,6 +806,29 @@ class CRuntime:
 
     def crt_iob_func(self, a):
         return self.crt_acrt_iob_func([0])
+
+    crt_p__iob = crt_iob_func
+
+    def crt_p___mb_cur_max(self, a):
+        return self._static("mb_cur_max", 1)
+
+    def crt_pctype_func(self, a):
+        """The character table of the C locale. Its first entry is for EOF, and the pointer leads to the second."""
+        if "ctype" not in self.crt_statics:
+            table = struct.pack("<257H", 0, *(character_type(chr(char)) & 0x1FF for char in range(128)), *([0] * 128))
+            self.crt_statics["ctype"] = self._heap(len(table))
+            self.mu.mem_write(self.crt_statics["ctype"], table)
+        return self.crt_statics["ctype"] + 2
+
+    crt_pwctype_func = crt_pctype_func
+
+    def crt_isctype(self, a):
+        return character_type(chr(a[0])) & a[1] & DWORD if a[0] < 128 else 0
+
+    def crt_p__pctype(self, a):
+        return self._static("ctype pointer", self.crt_pctype_func(a))
+
+    crt_p__pwctype = crt_p__pctype
 
     def crt_onexit(self, a):
         return a[0]
@@ -1638,6 +1663,8 @@ class DroppedFiles(Pipes):
         if not 0 < size <= extent - offset:
             return self.win32.fail(87)
         rounded = (size + PAGE - 1) & -PAGE
+        if child and place and any(base < place + rounded and place < base + len(region) for base, region in child.regions.items()):
+            return self.win32.fail(487)
         data = mapping["data"]
         pages = None
         if not mapping["image"]:
@@ -1937,7 +1964,7 @@ class Child:
         self.shared = {}
         self.available = available
         self.written = False
-        self.starts = []
+        self.starts = []  # Used to bound early checkpoints.
         self.code_started = False
         self.exit_code = None
         self.first_thread = {"entry": entry, "suspend_count": 0, "started": True, "apcs": []}
@@ -2043,6 +2070,22 @@ class ChildProcesses:
         self.log.append(f"{child.name}: {how} at {address:#x}")
         child.code_started = True
         child.starts.append(address)
+        base = child._find(address)
+        if base is None or not (child.written or child.shared or any(
+                isinstance(target, tuple) and target[0] is child for *_, target in self.captured)):
+            return
+        size = len(child.regions[base])
+        snapshot = Block(base, size, contents=child.read(base, size), start=address)
+        for origin, place, blob, run in self._child_payloads(child, snapshot):
+            index = self._child_copy(child, place, blob, origin)
+            if index is not None:
+                old_origin, old_place, old_blob, target = self.captured[index]
+                if target[2] is True or target[2] == run:
+                    continue
+                self.captured.pop(index)
+                self.captured.append((old_origin, old_place, old_blob, (child, place, run)))
+            else:
+                self._keep_child_payloads(((origin, place, blob, (child, place, run)),))
 
     def _new_child_thread(self, child, entry, suspended):
         if child.exit_code is not None:
@@ -2234,8 +2277,8 @@ class ChildProcesses:
         if len(self.captured) >= MAX_CAPTURED:
             return
         found = pe_at(data, image_base=address, complete=True)
-        if found and not any(run == (child, address) and blob == found[0] for _, _, blob, run in self.captured):
-            self._keep_child_payloads(((f"written to {child.name}", address, found[0], (child, address)),))
+        if found and self._child_copy(child, address, found[0], "") is None:
+            self._keep_child_payloads(((f"written to {child.name}", address, found[0], (child, address, None)),))
 
     def _write_child(self, handle, address, source, size, written, patch_code=False):
         child = self._child(handle)
@@ -2391,6 +2434,7 @@ class ChildProcesses:
             first, address = (int.from_bytes(context[at:at + self.PTR], "little") for at in (start, ip))
             started = address == self._module_address("ntdll.dll", "RtlUserThreadStart")
             thread["entry"] = first if started else address
+            thread["entry_pending"] = True
             if thread is child.first_thread:
                 child.entry = thread["entry"]
             self.log.append(f"{child.name}: entry point set to {thread['entry']:#x}")
@@ -2448,12 +2492,14 @@ class ChildProcesses:
         thread["suspend_count"] = max(0, count - 1)
         if count != 1:
             return count
-        if not thread["started"]:
+        first_run = not thread["started"]
+        if first_run:
             for routine in thread["apcs"]:
                 self._child_start(child, routine, "APC")
             thread["apcs"].clear()
             thread["started"] = True
-        self._child_start(child, thread["entry"], "resumed")
+        if thread.pop("entry_pending", False) or first_run:
+            self._child_start(child, thread["entry"], "resumed")
         if thread is child.first_thread and child.launch:
             command, application, cwd, context = child.launch
             self.suspended_state_bytes -= len(context[0])
@@ -2534,7 +2580,7 @@ class ChildProcesses:
         entry = struct.unpack_from("<I", item["data"], struct.unpack_from("<I", item["data"], 0x3C)[0] + 40)[0]
         child = Child(name, self._new_id(), load_image(item["data"]), base, base + entry, self.PEB, self.PTR)
         if len(self.captured) < MAX_CAPTURED:
-            self._keep_child_payloads((("behind a new process", name, item["data"], (child, base)),))
+            self._keep_child_payloads((("behind a new process", name, item["data"], (child, base, None)),))
         self.log.append(f"Process {name!r} made from a section")
         self._wp(a[0], self._add_child(child)[0])
         return 0
@@ -2595,14 +2641,13 @@ class ChildProcesses:
         if base is None:
             return False
         if child.written or base in child.shared:
-            self._keep_child_payloads(self._child_payloads(child, base, child.read(base, len(child.regions[base]))))
+            self._keep_child_payloads(self._live_child_payloads(child, base))
         # Freeze evidence before another allocation can take the same addresses.
         end = base + len(child.regions[base])
         for index, item in enumerate(self.captured):
             target = item[3]
             if isinstance(target, tuple) and target[0] is child and base <= target[1] < end:
                 self.captured[index] = self._resolve_copy(item)
-        child.starts = [s for s in child.starts if not base <= s < end]
         view = child.shared.pop(base, None)
         if view is not None:
             view["pages"].sync()
@@ -2665,12 +2710,24 @@ class ChildProcesses:
 
     def _resolve_copy(self, item):
         origin, address, blob, target = item
-        if not isinstance(target, tuple):
-            return item
-        child, destination = target
-        base = child._find(destination)
-        starts = [s for s in child.starts if base <= s < base + len(child.regions[base])]
-        return origin, address, blob, program_start(starts, destination, blob)[0]
+        return (origin, address, blob, target[2]) if isinstance(target, tuple) else item
+
+    def _child_copy(self, child, address, blob, origin):
+        """Find the same program in this mapping, allowing the changes made by loading it."""
+        identity = image_identity(blob) if origin.startswith("process image in ") else None
+        matches = []
+        for index, (_, _, prior, target) in enumerate(self.captured):
+            if not isinstance(target, tuple) or target[:2] != (child, address):
+                continue
+            if prior == blob:
+                return index
+            if identity is not None and identity == image_identity(prior):
+                changed = changes_since_loading(prior, blob, ignore_bss=True)
+                if changed is not None:
+                    matches.append((changed, index))
+        matches.sort()
+        if matches and (len(matches) == 1 or matches[0][0] < matches[1][0]):
+            return matches[0][1]
 
     def collect_children(self):
         """Payloads that left the process, as (origin, address or file name, bytes, whether it was started or scheduled)."""
@@ -2681,18 +2738,25 @@ class ChildProcesses:
             child.written |= bool(child.shared)
             if not child.written:
                 continue
-            for base, region in list(child.regions.items()):
-                if base == child.peb:
-                    continue
-                payloads.extend(self._child_payloads(child, base, child.read(base, len(region))))
+            for base in child.regions:
+                payloads.extend(self._live_child_payloads(child, base))
         return payloads + [(WRITTEN_TO + file["path"], ntpath.basename(file["path"]), bytes(file["data"]),
                             max((launch.run for launch in file.get("launches", ())), key=RUN_RANK.get, default=None))
                            for file in self._changed_files()]
 
-    def _child_payloads(self, child, base, data):
+    def _live_child_payloads(self, child, base):
+        if base != child.peb:
+            size = len(child.regions[base])
+            block = Block(base, size, contents=child.read(base, size))
+            for origin, address, blob, run in self._child_payloads(child, block):
+                if self._child_copy(child, address, blob, origin) is None:
+                    yield origin, address, blob, run
+
+    def _child_payloads(self, child, block):
+        base, data = block.base, block.contents
         if base == child.peb or not data.rstrip(b"\0"):
             return
-        starts = [s for s in child.starts if base <= s < base + len(data)]
+        starts = () if block.start is None else (block.start,)
         found = False
         for offset, blob, layout in find_pes(data, address=base):
             found = True
@@ -2712,7 +2776,17 @@ class ChildProcesses:
     def _keep_child_payloads(self, payloads):
         used = sum(len(item[2]) for item in self.captured)
         for item in payloads:
-            if len(self.captured) >= MAX_CAPTURED or used + len(item[2]) > MAX_DECOMPRESSED:
-                break
-            self.captured.append(item)
-            used += len(item[2])
+            size = len(item[2])
+            if size > MAX_DECOMPRESSED:
+                continue
+            run = self._resolve_copy(item)[3]
+            if run is True:
+                for prior in reversed(self.captured[:]):
+                    if len(self.captured) < MAX_CAPTURED and used + size <= MAX_DECOMPRESSED:
+                        break
+                    if not self._resolve_copy(prior)[3]:
+                        self.captured.remove(prior)
+                        used -= len(prior[2])
+            if len(self.captured) < MAX_CAPTURED and used + size <= MAX_DECOMPRESSED:
+                self.captured.append(item)
+                used += size

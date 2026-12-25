@@ -2,26 +2,36 @@
 
 import ast
 import base64
-from itertools import islice
+from fnmatch import fnmatchcase
+from io import BytesIO
+from itertools import chain, islice
 import ntpath
 import operator
 import re
 from xml.etree import ElementTree
 
 from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, MAX_SHELLS, POWERSHELL_RUNS, PS_START, PS_TOKEN
-from unpack_start import RUNNERS, SHELLS, _ps_quote, _ps_start, _ps_value, _stem, shell_path, split_command_line
+from unpack_start import RUNNERS, SHELLS, _ps_quote, _ps_start, _ps_value, _stem, shell_path, split_command_line, start_target
 
 MAX_SCRIPT = 256 * 1024
 MAX_SCRIPT_LINES = 5000
 MAX_WORK = 4 * 1024 * 1024  # Characters that one launch may read from scripts and build from their variables.
+MAX_FILE, MAX_WRITES = 32 << 20, 64 << 20
 MAX_SCRIPT_STARTS = 8  # On one line.
 MAX_TOKENS = 2048  # Of one expression.
 MAX_NESTING = 16
 MAX_SCOPES = 32  # SETLOCAL inside SETLOCAL, as in cmd.exe.
 # What may stand in front of a command in cmd.exe.
 CMD_RUNS = re.compile(r'(?:"[^"]*?\bcmd(?:\.exe)?"|(?:[^\s"]*[\\/])?cmd(?:\.exe)?)((?:\s*/(?![ckr])[a-z](?::\w+)?)*)\s*/[ckr]\s*', re.I)
-PS_OPTION = re.compile(r"^-(?:(?:nop\w*|noe\w*|noni\w*|nol\w*|sta|mta)\s+|"
-                       r'(?:ep|ex|exec\w*|w(?:indowstyle)?|inputf\w*|outputf\w*)\s+(?:"[^"]*"|\S+)\s+)', re.I)
+# The parameters of powershell.exe in the order in which it compares them: name, shortest form, another form, takes a value.
+PS_PARAMETERS = (("noexit", "noe", "", False), ("noprofile", "nop", "", False), ("nologo", "nol", "", False),
+                 ("noninteractive", "noni", "", False), ("command", "c", "", False), ("windowstyle", "w", "", True),
+                 ("file", "f", "", False), ("executionpolicy", "ex", "ep", True), ("outputformat", "o", "of", True),
+                 ("inputformat", "i", "if", True), ("encodedcommand", "e", "ec", False), ("encodedarguments", "encodeda", "ea", True),
+                 ("sta", "s", "", False), ("mta", "m", "", False), ("version", "v", "", True), ("psconsolefile", "psc", "", True),
+                 ("configurationname", "config", "", True), ("workingdirectory", "wo", "wd", True), ("login", "l", "", False))
+PS_PARAMETER = re.compile(r"[-/\u2013-\u2015]{1,2}(\w+):?(?:\s+|$)")
+PS_PARAMETER_VALUE = re.compile(r'(?:"[^"]*"|\S+)\s*')
 SCRIPT_STARTS = re.compile(r"\.(run|exec|shellexecute|create)\b", re.I)  # Methods of WScript.Shell, Shell.Application and WMI.
 # A string of each language. One that nothing closes goes on to the end of its line or text, so that no quote is read twice.
 SCRIPT_STRINGS = {".ps1": r"""'(?:''|[^'])*'?|"(?:`.|""|[^"`])*"?""", ".vbs": r'"(?:""|[^"\n])*"?',
@@ -41,9 +51,18 @@ BATCH_PERCENT = re.compile(r"%(?:(?P<percent>%)|(?P<star>\*)|(?P<modifier>~[a-z]
 BATCH_DYNAMIC = {"cd", "cmdcmdline", "cmdextversion", "date", "errorlevel", "highestnumanodenumber", "random", "time"}
 BATCH_DELAYED = re.compile(r"!(?P<name>[^!:\n]+)(?::(?P<change>[^!\n]*))?!")
 BATCH_CARET = re.compile(r'("[^"\n]*"?)|\^(.?)')
-BATCH_REDIRECT = re.compile(r'"[^"\n]*"|\^.|(?:[0-9])?(?:(?:' + BATCH_DUP + r')|([<>])\1?\s*("[^"]*"|[^\s<>&|]+))')
+BATCH_ECHO = r"\becho\("
+BATCH_REDIRECT = re.compile(r'"[^"\n]*"|\^.|(?:(?<![^\s)])([0-9]))?(' + BATCH_DUP
+                            + r'|(>>?|<)\s*("[^"]*"|[^\s<>&|)]+))')
+FILE_VERBS = {"copy": "copy", "xcopy": "copy", "move": "move", "ren": "rename", "rename": "rename",
+              "del": "delete", "erase": "delete"}
+MODELED_TOOLS = {"cmd", "powershell", "pwsh", "certutil"}
+PS_FILES = {alias: verb for verb, aliases in {
+    "copy": "copy-item copy cp cpi", "move": "move-item move mv mi", "rename": "rename-item ren rni",
+    "delete": "remove-item del erase rd ri rm rmdir"}.items() for alias in aliases.split()}
+PS_FILE_METHOD = re.compile(r"\[(?:system\.)?io\.file\]\s*::\s*(copy|move|delete|writeallbytes|writealltext)\s*(?=\()", re.I)
+SCRIPT_CALLS = re.compile(SCRIPT_STARTS.pattern + r"|\.(copy|move|delete)file\b", re.I)
 PS_VARIABLE = re.compile(r"\$(?:\{(env:\w+)\}|(env:\w+|\w+))", re.I)
-PS_FILE = re.compile(r"^-(?:f|fi|fil|file)\s+", re.I)
 # A method that starts a program: of WScript.Shell, Shell.Application, WMI and .NET.
 PS_METHOD = re.compile(r"(?:\.(run|exec|shellexecute|create|start)|::(start))\s*(?=\()", re.I)
 # Another command that starts a program, given a value that was not written out.
@@ -60,8 +79,8 @@ EXPRESSION = {
 def _statements(text, kind):
     """Split command lists without splitting quotes or grouped statements."""
     batch = kind == ".bat"
-    quotes = SCRIPT_STRINGS[kind] + {".bat": r"|\^.", ".ps1": "|`.", ".js": ""}[kind]
-    tokens = re.compile(quotes + ("|" + BATCH_DUP if batch else "") + r"|(&&|\|\||[&|;\n(){}])", re.S)
+    quotes = SCRIPT_STRINGS[kind] + {".bat": r"|\^.|" + BATCH_ECHO + "|" + BATCH_DUP, ".ps1": "|`.", ".js": ""}[kind]
+    tokens = re.compile(quotes + r"|(&&|\|\||[&|;\n(){}])", re.S | (re.I if batch else 0))
     opens, closes = ("(", ")") if batch else ("({", ")}")
     nesting, before, start = 0, "", 0
     for match in tokens.finditer(text):
@@ -88,13 +107,14 @@ def _statements(text, kind):
                 yield before, part
                 before = token
             start = match.end()
-    yield before, text[start:].strip()
+    if part := text[start:].strip():
+        yield before, part
 
 
 def _group(text, left, right, kind=".ps1"):
     """The inside of the group that a text begins with, and what follows it. Nested groups stay whole."""
     masked = (_script_code(text, kind, mask_strings=True) if kind != ".bat"
-              else re.sub(r'"[^"]*"|\^.', lambda m: " " * len(m[0]), text))
+              else re.sub(r'"[^"]*"|\^.|' + BATCH_ECHO, lambda m: " " * len(m[0]), text, flags=re.I))
     depth = 0
     for match in re.finditer(re.escape(left) + "|" + re.escape(right), masked):
         depth += 1 if match[0] == left else -1
@@ -115,20 +135,58 @@ def _branches(text, left, right, kind=".ps1"):
 class World:
     """What scripts and command lines find around them. Each answer may be None for not known."""
 
-    def __init__(self, expand=str, exists=lambda _: None, glob=lambda _: None, directory=lambda _: None):
+    def __init__(self, expand=str, exists=lambda _: None, glob=lambda _: None, directory=lambda _: None,
+                 read=lambda _: None, write=lambda path, data: False):
         self.expand, self.exists, self.glob, self.directory = expand, exists, glob, directory
+        self.read, self.write = read, write
+        self.files, self.files_known = {}, True
+        self.write_room = MAX_WRITES
         self.work = MAX_WORK  # What all scripts of one launch have left together.
-        self.cut = False  # Whether a script was too long to read completely.
+        self.cuts = 0
+        self.active = True  # Scheduled commands have not changed the disk.
+
+    @property
+    def cut(self):
+        return bool(self.cuts)
 
     def spend(self, size):
         """Whether there is room for this many more characters of work."""
         self.work -= size
-        self.cut = self.cut or self.work < 0
-        return self.work >= 0
+        return self.within(self.work >= 0)
+
+    def within(self, allowed):
+        self.cuts += not allowed
+        return allowed
+
+    def limit(self, values, count):
+        """Read up to the limit and flag any omitted values."""
+        for index, value in enumerate(islice(values, count + 1)):
+            if not self.within(index < count):
+                break
+            yield value
+
+    def state(self, path, default=True, directory=False):
+        """File facts are absent (False), possible (None), readable (True) or 'changed'."""
+        return self.files.get((path.casefold(), directory), default if self.files_known else None)
 
 
 class _Unknown(Exception):
     """An expression that the model cannot work out."""
+
+
+class _Output:
+    def __init__(self, limit, target=None, append=False, doubtful=False):
+        self.data = bytearray()
+        self.limit = limit
+        self.target, self.append, self.doubtful = target, append, doubtful
+        self.flushed = False
+
+    def add(self, data):
+        if self.data is not None:
+            if data is None or len(self.data) + len(data) > self.limit:
+                self.data = None
+            else:
+                self.data.extend(data)
 
 
 def _text(value):
@@ -139,7 +197,7 @@ def _text(value):
 
 def _joined(values, separator=""):
     values = [_text(value) for value in values]
-    if sum(map(len, values)) + len(separator) * len(values) > MAX_COMMAND_LINE:
+    if sum(map(len, values)) + len(separator) * max(0, len(values) - 1) > MAX_SCRIPT:
         raise _Unknown
     return separator.join(values)
 
@@ -150,11 +208,14 @@ def _path(parts):
 
 
 def _replaced(value, old, new, flags=0, count=0):
-    """value with old replaced by new, or None when the result would be longer than a command line."""
-    old = re.escape(old)
-    if len(value) + (len(re.findall(old, value, flags)) if old else len(value)) * len(new) > MAX_COMMAND_LINE:
+    """Replace a literal without building an oversized value."""
+    if not old:
+        return value
+    pattern = re.compile(re.escape(old), flags)
+    hits = sum(1 for _ in islice(pattern.finditer(value), count or None))
+    if len(value) + hits * (len(new) - len(old)) > MAX_SCRIPT:
         return None
-    return re.sub(old, lambda _: new, value, count, flags) if old else value
+    return pattern.sub(lambda _: new, value, count)
 
 
 class _Value:
@@ -162,15 +223,18 @@ class _Value:
     not know, and _Unknown says that the whole cannot be told. Length, nesting and work are bounded."""
 
     def __init__(self, text, kind, shell):
-        self.text, self.kind, self.shell = text[:MAX_COMMAND_LINE], kind, shell
-        self.tokens = list(islice(EXPRESSION[kind].finditer(self.text), MAX_TOKENS))
+        before = shell.world.cuts
+        shell.world.within(len(text) <= MAX_SCRIPT)
+        self.text, self.kind, self.shell = text[:MAX_SCRIPT], kind, shell
+        self.tokens = list(shell.world.limit(EXPRESSION[kind].finditer(self.text), MAX_TOKENS))
+        self.complete = shell.world.cuts == before
         self.at = self.depth = 0
         self.work = 4 * MAX_TOKENS
 
     def made(self, value):
         """Every value that is read or built comes through here, which bounds its length and the memory of all together."""
         size = len(value) if isinstance(value, (str, bytes, list)) else 1
-        if size > MAX_COMMAND_LINE or not self.shell.world.spend(size):
+        if size > MAX_SCRIPT or not self.shell.world.spend(size):
             raise _Unknown
         return value
 
@@ -207,7 +271,7 @@ class _Value:
         while self.peek() == "+" or self.kind == ".vbs" and self.peek() == "&":
             sign, other = self.take(), self.formatted()
             if isinstance(value, list):
-                value = (value + (other if isinstance(other, list) else [other]))[:MAX_TOKENS]
+                value = list(self.shell.world.limit(value + (other if isinstance(other, list) else [other]), MAX_TOKENS))
             elif sign == "+" and isinstance(value, int) and isinstance(other, int) and abs(value + other) < 1 << 32:
                 value += other
             else:
@@ -228,7 +292,7 @@ class _Value:
     def term(self):
         self.depth += 1
         self.work -= 1
-        if self.depth > MAX_NESTING or self.work < 0:
+        if not self.shell.world.within(self.depth <= MAX_NESTING and self.work >= 0):
             raise _Unknown
         value, chain = self.primary()
         while True:
@@ -280,11 +344,11 @@ class _Value:
             if token[0] == "$":
                 return self.variable(token), ""
             raise _Unknown
+        if word in ("true", "false"):
+            return word == "true", ""
         if word == "new":
-            self.take()
-            if self.peek() == "(":
-                self.listed("(", ")")
-            return None, ""
+            name = self.take().casefold()
+            return (self.function(name, self.listed("(", ")")) if self.peek() == "(" else None), ""
         if self.peek() == "(":
             return self.function(word, self.listed("(", ")")), token
         name = word if self.kind == ".vbs" else token
@@ -321,7 +385,7 @@ class _Value:
         name = name.casefold()
         if name == "psscriptroot" and self.shell.path:
             return ntpath.dirname(self.shell.path)
-        value = "" if name == "null" else self.shell.names.get("$" + name)
+        value = {"null": "", "true": True, "false": False}.get(name, self.shell.names.get("$" + name))
         if value is None:
             raise _Unknown
         return value
@@ -352,13 +416,19 @@ class _Value:
         while (token := self.take()) != "]" and len(names) < 12:
             names.append(token.casefold())
         kind = "".join(names).removeprefix("system.")
+        if kind == "byte[" and self.peek() == "]":
+            self.take("]")
+            value = self.term()
+            if isinstance(value, (list, bytes)):
+                return bytes(value)
+            raise _Unknown
         if kind in ("char", "string") and self.peek() != "::":
             return chr(int(self.term())) if kind == "char" else _text(self.term())
         self.take("::")
         member = self.take().casefold()
         arguments = self.listed("(", ")") if self.peek() == "(" else None
         if kind == "text.encoding" and member in ("utf8", "unicode", "ascii", "default"):
-            return ("encoding", {"unicode": "utf-16le"}.get(member, "utf-8"))
+            return ("encoding", {"unicode": "utf-16le", "ascii": "ascii"}.get(member, "utf-8"))
         if arguments is None:
             raise _Unknown
         if kind == "io.path" and member == "combine" and arguments:
@@ -368,7 +438,7 @@ class _Value:
         if kind == "environment" and member == "getenvironmentvariable":
             return self.environment(_text(arguments[0]))
         if kind == "convert" and member == "frombase64string":
-            return base64.b64decode(_text(arguments[0]), validate=True)
+            return base64.b64decode(_text(arguments[0]).translate({ord(c): None for c in " \t\r\n"}), validate=True)
         if kind == "string" and member == "join":
             items = arguments[1] if len(arguments) == 2 and isinstance(arguments[1], list) else arguments[1:]
             return _joined(items, _text(arguments[0]))
@@ -385,8 +455,12 @@ class _Value:
         return self.shell.names.get(f"{chain}.{name}".casefold() if self.kind == ".vbs" else f"{chain}.{name}")
 
     def method(self, value, chain, name, arguments):
+        if name == "createobject":
+            return self.function(name, arguments)
         if name == "expandenvironmentstrings":
-            return re.sub(r"%[\w()]+%", lambda m: self.shell.expand(m[0]), _text(arguments[0]))[:MAX_COMMAND_LINE]
+            parts = re.split(r"(%[\w()]+%)", _text(arguments[0]))
+            parts[1::2] = map(self.shell.expand, parts[1::2])
+            return _joined(parts)
         if name == "getspecialfolder" and arguments == [2]:
             return self.shell.expand("%TEMP%")
         if name == "getparentfoldername":
@@ -396,7 +470,7 @@ class _Value:
         if name == "fromcharcode" and chain.casefold() == "string":
             return _joined([chr(code) for code in arguments])
         if name == "getstring" and isinstance(value, tuple) and isinstance(arguments[0], (bytes, list)):
-            return bytes(arguments[0]).decode(value[1])[:MAX_COMMAND_LINE]
+            return bytes(arguments[0]).decode(value[1])
         if isinstance(value, list) and name in ("join", "reverse"):
             return value[::-1] if name == "reverse" else _joined(value, _text(arguments[0]) if arguments else ",")
         if isinstance(value, str):
@@ -405,7 +479,7 @@ class _Value:
                 return _replaced(value, old, new, count=1 if self.kind == ".js" else 0)
             if name == "split":
                 separator = _text(arguments[0])
-                return (value.split(separator) if separator else list(value))[:MAX_TOKENS]
+                return list(self.shell.world.limit(value.split(separator, MAX_TOKENS) if separator else value, MAX_TOKENS))
             if name in ("tolower", "tolowercase", "toupper", "touppercase"):
                 return value.upper() if "upper" in name else value.lower()
             if name in ("tostring", "trim"):
@@ -414,6 +488,8 @@ class _Value:
 
     def function(self, name, arguments):
         """The built-in functions of VBScript. Another call gives an object the model does not know."""
+        if name in ("createobject", "activexobject") and arguments and isinstance(arguments[0], str):
+            return ("fso",) if arguments[0].casefold() == "scripting.filesystemobject" else None
         if self.kind != ".vbs":
             return None
         if name in ("chr", "chrw", "chrb"):
@@ -425,7 +501,8 @@ class _Value:
         if name in ("strreverse", "lcase", "ucase", "trim", "cstr", "split", "replace"):
             value = _text(arguments[0])
             if name == "split":
-                return value.split(_text(arguments[1]) if len(arguments) > 1 else " ")[:MAX_TOKENS]
+                return list(self.shell.world.limit(value.split(_text(arguments[1]) if len(arguments) > 1 else " ", MAX_TOKENS),
+                                                   MAX_TOKENS))
             if name == "replace":
                 return _replaced(value, _text(arguments[1]), _text(arguments[2]))
             return {"strreverse": value[::-1], "lcase": value.lower(), "ucase": value.upper(), "trim": value.strip()}.get(name, value)
@@ -438,6 +515,8 @@ def _value(text, kind, shell):
         return ""
     try:
         reader = _Value(text.strip(), kind, shell)
+        if not reader.complete:
+            return None
         value = reader.expression()
         return value if reader.at == len(reader.tokens) else None
     except (_Unknown, IndexError, TypeError, ValueError, OverflowError):
@@ -463,12 +542,12 @@ def _commas(text, kind):
 
 def _call_values(text, kind, shell):
     """The values that a method or procedure is given, with or without parentheses of its own."""
-    text = text.strip()[:MAX_COMMAND_LINE]
+    text = text.strip()
     if text.startswith("("):
         inside, rest = _group(text, "(", ")", kind)
         if not rest.lstrip().startswith(("&", "+", ".", ",")):
             text = inside
-    return [_value(part, kind, shell) for part in islice(_commas(text, kind), MAX_SCRIPT_STARTS)]
+    return [_value(part, kind, shell) for part in shell.world.limit(_commas(text, kind), MAX_SCRIPT_STARTS)]
 
 
 def _method_command(method, values):
@@ -547,25 +626,26 @@ def _changed(value, change):
 class _Shell:
     """Bounded interpretation of local shell control flow. An unmodeled result is unknown."""
 
-    def __init__(self, world, path="", arguments=(), cwd="", delayed=False):
+    def __init__(self, world, path="", arguments=(), cwd="", delayed=False, doubtful=False):
         self.world, self.expand = world, world.expand
         self.path, self.arguments = path, arguments
+        self.doubtful = doubtful
         # Location and its stack, variables and their scopes, file facts, last status and cmd options.
         self.cwd, self.locations = cwd, []
         self.names, self.names_known = {}, True
         self.owners = set()  # Names whose fields are among the names.
         self.wmi = False  # Whether the script names the WMI class whose Create method starts programs.
         self.scopes, self.scope_base, self.delayed = [], 0, delayed
-        self.files, self.files_known = {}, True
         self.status, self.ok = 0, True  # ERRORLEVEL, and what && and || go by.
         self.functions = {}
         self.steps = MAX_SCRIPT_LINES
         self.level = 0  # How many shells this one runs inside.
+        self.output = None  # Output for a file or pipe.
 
     def step(self, text):
         """Count one more statement. False when the script has had its share."""
         self.steps -= 1
-        return self.steps >= 0 and self.world.spend(len(text) + 16)
+        return self.world.within(self.steps >= 0) and self.world.spend(len(text) + 16)
 
     def result(self, success, doubtful=False):
         """Note how a built-in ended. One that the model cannot judge is taken to succeed for &&, as it ordinarily does,
@@ -577,19 +657,151 @@ class _Shell:
         path = shell_path(path, self.cwd) if path is not None else None
         if path is None:
             return None
-        key = path.casefold(), directory
-        if key in self.files:
-            return self.files[key]
-        return (self.world.directory if directory else self.world.exists)(path) if self.files_known else None
+        if not directory and ("*" in path or "?" in path):
+            matches = self.glob(path)
+            return None if matches is None else bool(matches)
+        state = self.world.state(path, "disk", directory)
+        return ((self.world.directory if directory else self.world.exists)(path) if state == "disk"
+                else None if state is None else bool(state))
 
-    def glob(self, path):
+    def glob(self, path, deleting=False):
         absolute = shell_path(path, self.cwd)
-        if absolute is None or not self.files_known or self.files:
+        if absolute is None or not self.world.files_known or not self.world.spend(len(self.world.files)):
             return None
         matches = self.world.glob(absolute)
+        pattern = ntpath.basename(absolute.casefold())
+        if pattern == "*.*":
+            pattern = "*"
+        # Add what the script made since then and leave out what it deleted.
+        changed = {name: there for (name, directory), there in self.world.files.items()
+                   if not directory and ntpath.dirname(name) == ntpath.dirname(absolute.casefold())
+                   and fnmatchcase(ntpath.basename(name), pattern)}
+        if changed and matches is not None:
+            if None in changed.values() and not deleting:
+                return None
+            seen = {item.strip('"').casefold(): item for item in matches}
+            kept = tuple(item for name, item in seen.items() if changed.get(name) is not False)
+            matches = kept + tuple(f'"{name}"' if " " in name else name for name, there in changed.items()
+                                   if name not in seen and there is not False)
         if not ntpath.dirname(path.strip('"')) and matches is not None:
-            return tuple(ntpath.basename(item.strip('"')) for item in matches)
+            return tuple(f'"{base}"' if " " in base else base for base in (ntpath.basename(item.strip('"')) for item in matches))
         return matches
+
+    def read_file(self, path):
+        path = shell_path(path, self.cwd) if path is not None else None
+        return self.world.read(path) if path and self.world.state(path) is True else None
+
+    def write_file(self, path, chunks, doubtful, append=False):
+        """Set the overlay even if the file's bytes cannot be saved."""
+        world = self.world
+        if not world.active:
+            return None
+        if path and path.strip('"').startswith("\\\\"):
+            return None
+        doubtful = doubtful or self.doubtful
+        path = shell_path(path, self.cwd) if path is not None else None
+        if not path or "*" in path or "?" in path:
+            world.files.clear()
+            world.files_known = False
+            return None
+        parent = self.exists(ntpath.dirname(path) or ".", directory=True)
+        if parent is False or self.exists(path, directory=True) is True:
+            return False
+        state = None
+        if parent and not doubtful:
+            state = "changed"
+            if append:
+                old = b"" if self.exists(path) is False else world.read(path) if world.state(path) is True else None
+                chunks = chain((old,), chunks)
+            parts, size = [], 0
+            for chunk in chunks:
+                if chunk is None:
+                    break
+                size += len(chunk)
+                if size > min(MAX_FILE, world.write_room):
+                    break
+                parts.append(chunk)
+            else:
+                world.write_room -= size
+                if world.write(path, b"".join(parts)):
+                    state = True
+        world.files[path.casefold(), False] = state
+        return True if state is not None else None
+
+    def change_files(self, verb, paths, doubtful, *, wildcard=True, folder=True, replace=True, join=False, ascii_copy=None):
+        """Apply copy, move, rename or delete after the language has bound its operands."""
+        if not self.world.active:
+            return None
+        if len(paths) < (1 if verb == "delete" else 2):
+            return False
+        sources, target = (paths, None) if verb == "delete" else (paths[:-1], paths[-1])
+        absolute, unknown = [], False
+        for source in sources:
+            path = shell_path(source, self.cwd) if isinstance(source, str) else None
+            if verb == "delete" and isinstance(source, str) and source.strip('"').startswith("\\\\"):
+                continue
+            if path and ("*" in path or "?" in path):
+                items = self.glob(path, deleting=verb == "delete") if wildcard else ()
+                unknown |= items is None
+                absolute.extend(item.strip('"') for item in items or ())
+            elif path:
+                absolute.append(path)
+            else:
+                unknown = True
+        if not self.world.spend(sum(len(path) + 16 for path in absolute)):
+            return None
+        if verb == "delete":
+            if unknown:
+                self.world.files.clear()
+                self.world.files_known = False
+            for path in absolute:
+                if self.exists(path, directory=True) is not True and self.exists(path) is not False:
+                    self.world.files[path.casefold(), False] = None if doubtful or self.doubtful else False
+            return None if unknown else True
+        if not absolute and not unknown:
+            return False
+        if not isinstance(target, str):
+            return self.write_file(None, (), doubtful)
+        concatenate = verb == "concat"
+        destination = shell_path(target, self.cwd)
+        to_folder = folder and destination and (target.endswith(("\\", "/")) or self.exists(destination, directory=True))
+        concatenate |= join and not to_folder and len(absolute) > 1
+        groups = [absolute] if concatenate or unknown else [[path] for path in absolute]
+        if len(groups) > 1 and verb != "rename" and not to_folder:
+            return False
+        result = []
+        for sources in groups:
+            source = sources[0] if sources else ""
+            path = destination
+            if verb == "rename" and source:
+                name = target
+                if wildcard and ("*" in name or "?" in name):
+                    parts = ntpath.basename(source).split(".", 1)
+                    mask = name.split(".", 1)
+                    name = ".".join("".join(part[index:] if char == "*" else part[index:index + 1] if char == "?" else char
+                                            for index, char in enumerate(pattern))
+                                    for pattern, part in zip(mask, (*parts, "")))
+                path = shell_path(name, ntpath.dirname(source)) if not ntpath.dirname(name) else None
+            if to_folder and verb != "rename":
+                path = ntpath.join(destination, ntpath.basename(source)) if source and not unknown else None
+                if path and concatenate:
+                    path = None
+            known = [self.exists(item) for item in sources]
+            occupied = self.exists(path) if not replace else False
+            if (False in known or occupied is True or not concatenate and source and path and source.casefold() == path.casefold()
+                    or not concatenate and len(sources) > 1):
+                result.append(False)
+                continue
+            guard = doubtful or unknown or None in known or occupied is None
+            chunks = (self.read_file(item) for item in sources)
+            if ascii_copy or ascii_copy is None and concatenate:
+                chunks = chain((data.split(b"\x1a", 1)[0] if data is not None else None for data in chunks), (b"\x1a",))
+            success = self.write_file(path, chunks, guard)
+            if verb in ("move", "rename") and success is not False:
+                for item in sources:
+                    self.world.files[item.casefold(), False] = False if success and not guard else None
+            result.append(success)
+        return None if None in result else all(result)
 
     def location(self, path, doubtful, push=False, pop=False):
         target = self.locations[-1] if pop and self.locations else shell_path(path, self.cwd)
@@ -631,6 +843,7 @@ class _Shell:
 
     def _batch_expand(self, text, pattern=BATCH_PERCENT):
         """Replace %names% or !names! in one pass. What is not known stays as written."""
+        self.world.within(len(text) <= MAX_COMMAND_LINE)
         text = text[:MAX_COMMAND_LINE]
         parts, size, done, position = [], 0, 0, 0
         while size <= MAX_COMMAND_LINE and (match := pattern.search(text, position)):
@@ -641,7 +854,9 @@ class _Shell:
             parts += text[done:match.start()], value
             size += match.start() - done + len(value)
             done = position = match.end()
-        expanded = ("".join(parts) + text[done:])[:MAX_COMMAND_LINE]
+        expanded = "".join(parts) + text[done:]
+        self.world.within(len(expanded) <= MAX_COMMAND_LINE)
+        expanded = expanded[:MAX_COMMAND_LINE]
         return expanded if self.world.spend(len(expanded)) else text
 
     def _batch_reference(self, match):
@@ -681,8 +896,8 @@ class _Shell:
     def batch(self, code):
         """Follow labels and the common built-ins that govern execution."""
         code = re.sub(r"\^\r?\n", "", code)
-        code = "\n".join("" if BATCH_COMMENT.match(line) else line for line in code.splitlines()[:MAX_SCRIPT_LINES])
-        parts = list(islice(_statements(code, ".bat"), MAX_SCRIPT_LINES))
+        code = "\n".join("" if BATCH_COMMENT.match(line) else line for line in self.world.limit(code.splitlines(), MAX_SCRIPT_LINES))
+        parts = list(self.world.limit(_statements(code, ".bat"), MAX_SCRIPT_LINES))
         labels = {part[1:].casefold(): index for index, (_, part) in enumerate(parts)
                   if re.fullmatch(r":[^\s:]+", part)}
         yield from self._batch_frame(parts, labels, False, 0)
@@ -697,10 +912,10 @@ class _Shell:
             self.scope_base = previous
 
     def _batch_list(self, parts, labels, doubtful, depth, position=0, root=None):
-        if depth > MAX_SHELLS * 2:
+        if not self.world.within(depth <= MAX_SHELLS * 2):
             return
         jumps, before_jump, meet = set(), doubtful, None
-        expanded, end = {}, 0
+        expanded, end, pipe = {}, 0, None
         while position < len(parts) and self.step(parts[position][1]):
             if meet is not None and position >= meet:
                 doubtful, meet = before_jump, None
@@ -720,7 +935,16 @@ class _Shell:
             if gated and self.ok in (True, False) and self.ok != (before == "&&"):
                 continue
             guard = doubtful or gated and (self.ok is None or self.ok == "assumed" and before == "||")
-            flow = yield from self._batch_statement(part, guard, depth, parts if root is None else root, labels)
+            outgoing = position < len(parts) and parts[position][0] == "|"
+            outer = self.output
+            if outgoing:
+                self.output = _Output(min(MAX_FILE, max(0, self.world.work)))
+            try:
+                flow = yield from self._batch_statement(part, guard, depth, parts if root is None else root, labels,
+                                                        pipe=pipe if before == "|" else None)
+                pipe = self.output.data if outgoing else None
+            finally:
+                self.output = outer
             if flow:
                 if guard or flow.startswith("?"):
                     label = flow.lstrip("?")
@@ -739,17 +963,87 @@ class _Shell:
                     end = 0
         return "?" + (jumps.pop() if len(jumps) == 1 else "") if jumps else None
 
-    def _batch_statement(self, line, doubtful, depth, parts, labels):
-        if depth > MAX_SHELLS * 2 or not self.world.spend(len(line)):
+    def _batch_statement(self, line, doubtful, depth, parts, labels, pipe=None):
+        if not self.world.within(depth <= MAX_SHELLS * 2) or not self.world.spend(len(line)):
             return
-        if line.startswith("("):
-            block, _ = _branches(line, "(", ")")
-            group = list(islice(_statements(block, ".bat"), MAX_SCRIPT_LINES))
-            return (yield from self._batch_list(group, labels, doubtful, depth + 1, root=parts))
+        line = line.lstrip("@ ")
         if not line:
             return
-        if not re.match(r"(?:if|for)\b", line, re.I):
+        if self.output is not None and self.output.target and not re.match(r"echo(?=[.:(\s]|$)", line, re.I):
+            self._flush_output()  # A later command can read the redirected output before the group closes.
+        control = re.match(r"(if|for|call)\b", line, re.I)
+        if control:
+            if control[1].casefold() == "call":
+                line = self._delayed(line)
+            return (yield from self._batch_command(line, doubtful, depth, parts, labels, None))
+        redirects = []
+
+        def strip_redirect(match):
+            if not match[2]:
+                return match[0]
+            redirects.append((match[1], match[2], match[3], match[4]))
+            return ""
+
+        # Remove leading redirections before identifying a group, then read only its trailing ones.
+        while (leading := BATCH_REDIRECT.match(line)) and leading[2]:
+            strip_redirect(leading)
+            line = line[leading.end():].lstrip()
+        if line.startswith("("):
+            body, tail = _group(line, "(", ")", ".bat")
+            BATCH_REDIRECT.sub(strip_redirect, tail)
+        else:
+            body = None
             line = self._delayed(line)
+            line = BATCH_CARET.sub(lambda m: m[1] or m[2] or "", BATCH_REDIRECT.sub(strip_redirect, line)).lstrip("@ ")
+        outer = self.output
+        stdout = next((index for index in range(len(redirects) - 1, -1, -1)
+                       if redirects[index][0] in (None, "1") and redirects[index][1].startswith(">")), -1)
+        failed, target, append = False, None, False
+        for index, (channel, _, mode, name) in enumerate(redirects):
+            if not mode or not mode.startswith(">"):
+                continue
+            name = self._delayed(name)
+            if name.strip('"').casefold() in ("nul", "con", "prn", "aux"):
+                continue
+            if index == stdout:
+                target, append = shell_path(name, self.cwd), mode == ">>"
+                if target:
+                    failed |= (self.exists(ntpath.dirname(target) or ".", directory=True) is False
+                               or self.exists(target, directory=True) is True)
+                else:
+                    self.write_file(None, (), doubtful)
+            elif channel in (None, "1"):
+                failed |= self.write_file(name, (b"",), doubtful, mode == ">>") is False
+            else:
+                failed |= self.write_file(name, (None,), doubtful, mode == ">>") is False
+        if failed:
+            self.result(False, doubtful)
+            return
+        source = next((target for _, _, mode, target in reversed(redirects) if mode == "<"), None)
+        stdin = (b"" if source.strip('"').casefold() == "nul" else self.read_file(source)) if source else pipe
+        if stdout >= 0:
+            self.output = _Output(min(MAX_FILE, self.world.write_room), target, append, doubtful) if target else None
+        files, cuts = self.world.files, self.world.cuts
+        key = (target.casefold(), False) if target and self.world.active and not append else None
+        if key:
+            files[key] = None if doubtful or self.doubtful else "changed"
+        finished = False
+        try:
+            if body is not None:
+                group = list(self.world.limit(_statements(body, ".bat"), MAX_SCRIPT_LINES))
+                flow = yield from self._batch_list(group, labels, doubtful, depth + 1, root=parts)
+            else:
+                flow = (yield from self._batch_command(line, doubtful, depth, parts, labels, stdin)) if line else None
+            finished = True
+            return flow
+        finally:
+            if target and self.output is not None:
+                if not finished or cuts != self.world.cuts:
+                    self.output.data = None
+                self._flush_output()
+            self.output = outer
+
+    def _batch_command(self, line, doubtful, depth, parts, labels, stdin):
         word, *args = line.split(None, 1)
         verb, rest = word.casefold(), args[0] if args else ""
         if verb == "if":
@@ -781,10 +1075,12 @@ class _Shell:
             if known is not None and head[2]:
                 known = not known
             yes, no = _branches(tail, "(", ")")
+            if tail.startswith("(") and not no and BATCH_REDIRECT.match(_group(tail, "(", ")", ".bat")[1].lstrip()):
+                yes = tail
             possible_flow = None
             for result, block in ((True, yes), (False, no)):
                 if block and (known is None or known == result):
-                    group = list(islice(_statements(block, ".bat"), MAX_SCRIPT_LINES))
+                    group = list(self.world.limit(_statements(block, ".bat"), MAX_SCRIPT_LINES))
                     flow = yield from self._batch_list(group, labels, doubtful or known is None, depth + 1, root=parts)
                     if flow:
                         possible_flow = flow if known is not None else (
@@ -794,14 +1090,14 @@ class _Shell:
             loop = re.fullmatch(r"(.*?)\s+%{1,2}([a-z])\s+in\s+\((.*?)\)\s+do\s+(.+)", " " + rest, re.I | re.S)
             if loop:
                 options, variable, values, body = loop.groups()
-                elements = list(islice((match[0] for match in re.finditer(r'"[^"]*"|[^\s,;]+', values)), MAX_MENTIONS))
+                elements = list(self.world.limit((match[0] for match in re.finditer(r'"[^"]*"|[^\s,;]+', values)), MAX_MENTIONS))
                 simple = not options.strip() and "%" not in values
                 if simple and any("*" in value or "?" in value for value in elements):
                     found = [self.glob(value) if "*" in value or "?" in value else (value,) for value in elements]
                     simple = all(matches is not None for matches in found)
                     if simple:
                         elements = [match for matches in found for match in matches]
-                for value in islice(elements if simple else ("",), MAX_MENTIONS):
+                for value in self.world.limit(elements if simple else ("",), MAX_MENTIONS):
                     if not self.step(body):
                         break
                     command = body if not simple else re.sub(
@@ -833,28 +1129,14 @@ class _Shell:
             self.names_known = self.names_known and ".exe" in rest.casefold()  # Another batch file may set some.
             return (yield from self._batch_statement(self._batch_expand(rest), doubtful, depth + 1, parts, labels))
 
-        def redirect(match):
-            if match[1] == ">" and match[2].strip('"').casefold() not in ("nul", "con", "prn", "aux"):
-                target = shell_path(match[2], self.cwd)
-                if target is not None:
-                    created = not doubtful and self.exists(ntpath.dirname(target), directory=True)
-                    self.files[target.casefold(), False] = created or None
-                else:
-                    self.files.clear()
-                    self.files_known = False
-            return match[0] if match[0][0] in '"^' else ""
-
-        line = BATCH_CARET.sub(lambda m: m[1] or m[2] or "", BATCH_REDIRECT.sub(redirect, line)).strip()
-        if not line:
-            return
-        word, *args = line.split(None, 1)
-        verb, rest = word.casefold(), args[0] if args else ""
         if re.match(r"set(?![\w.])", verb):
+            if prompt := re.fullmatch(r'/p\s+"?=([^"]*)"?\s*', rest, re.I):
+                self._batch_output(prompt[1], doubtful or stdin != b"")
             self._batch_set(line[3:].strip(), doubtful)
             return
         if verb in ("setlocal", "endlocal"):
             if verb == "setlocal":
-                if len(self.scopes) - self.scope_base >= MAX_SCOPES:
+                if not self.world.within(len(self.scopes) - self.scope_base < MAX_SCOPES):
                     return
                 self.scopes.append((self.names.copy(), self.delayed))
                 for option in rest.casefold().split():
@@ -884,17 +1166,35 @@ class _Shell:
                 self.cwd = None  # Another drive's remembered directory is outside this model.
             self.result(None if self.cwd is None else True, doubtful)
             return
-        if verb in ("echo", "echo.", "title", "cls", "color", "pause"):
+        if echo := re.fullmatch(r"echo(?:[.:(](.*)|[ \t](.*))?", line, re.I):
+            text = echo[1] if echo[1] is not None else echo[2]
+            if echo[2] is None or echo[2].strip().casefold() not in ("on", "off"):
+                self._batch_output(None if text is None else text + "\r\n", doubtful)
+            self.ok = None if doubtful else True
+            return
+        if verb in ("title", "cls", "color", "pause"):
+            if verb == "pause":
+                self._batch_output(None, doubtful)
             self.ok = None if doubtful else True
             return
         if verb in ("ver", "timeout", "chcp") or verb == "ping" and re.search(r"\s(?:127\.0\.0\.1|localhost)\b", line, re.I):
+            self._batch_output(None, doubtful)
             self.result(True, doubtful)
             return
-        if verb in ("attrib", "copy", "del", "erase", "md", "mkdir", "move", "rd", "ren", "rename", "rmdir", "type", "xcopy"):
+        if verb == "type" or _stem(verb) == "findstr":
+            self._batch_text(verb, rest, stdin, doubtful)
+            return
+        if _stem(split_command_line(line)[0]) == "certutil" and self.certutil(line, doubtful):
+            self._batch_output(None, doubtful)
+            return
+        if verb in FILE_VERBS or verb in ("attrib", "md", "mkdir", "rd", "rmdir"):
             self._batch_files(verb, rest, doubtful)
+            if verb in ("copy", "xcopy", "move", "attrib"):
+                self._batch_output(None, doubtful)
             return
         self.status = self.ok = None
-        yield line, doubtful or self.delayed is None and "!" in line, self.cwd
+        self._batch_output(None, doubtful)
+        yield line.rstrip(), doubtful or self.delayed is None and "!" in line, self.cwd
 
     def _batch_set(self, rest, doubtful):
         flag = re.match(r"/([ap])\s*", rest, re.I)
@@ -915,45 +1215,169 @@ class _Shell:
         if not doubtful:
             self.ok = True
 
+    def _batch_output(self, text, doubtful):
+        if self.output is not None:
+            data = text.encode("cp1252", "replace") if isinstance(text, str) else text
+            self.output.add(None if doubtful else data)
+
+    def _flush_output(self):
+        output = self.output
+        if output is None or output.target is None or output.flushed and output.data == b"":
+            return
+        self.write_file(output.target, (output.data,), output.doubtful, output.append or output.flushed)
+        output.data = bytearray()
+        output.flushed = True
+
+    def _batch_text(self, verb, rest, stdin, doubtful):
+        args = re.findall(r'"[^"]*"|[^\s"]+', rest)
+        if verb == "type":
+            if self.output is not None:
+                for path in args:
+                    if path.casefold() != "nul" and self.exists(path) is not False:
+                        self._batch_output(self.read_file(path), doubtful)
+            known = [self.exists(path) for path in args if path.casefold() != "nul"]
+            self.result(None if None in known else all(known), doubtful)
+            return
+        args = split_command_line("findstr " + rest)[1:]
+        opts = {arg.casefold() for arg in args if arg.startswith("/") and not arg.casefold().startswith("/c:")}
+        operands = [arg[3:] if arg.casefold().startswith("/c:") else arg for arg in args
+                    if not arg.startswith("/") or arg.casefold().startswith("/c:")]
+        data = self.read_file(operands[1]) if len(operands) == 2 else stdin if len(operands) == 1 else None
+        word = operands[0] if operands else ""
+        if data is None or not re.fullmatch(r"[\w-]+", word) or opts - {"/v", "/i", "/l", "/r"} or not self.world.spend(len(data)):
+            self._batch_output(None, doubtful)
+            self.status = self.ok = None
+            return
+        needle = word.encode("cp1252", "replace")
+        if "/i" in opts:
+            needle = needle.lower()
+        inverse = "/v" in opts
+        result = bytearray()
+        for line in BytesIO(data):
+            if (needle in (line.lower() if "/i" in opts else line)) != inverse:
+                result.extend(line)
+        self._batch_output(result, doubtful)
+        self.result(bool(result), doubtful)
+
+    def certutil(self, line, doubtful):
+        parts = split_command_line(line)
+        flags = ("-decode", "-decodehex")
+        mode = next((arg.casefold() for arg in parts[1:] if arg.casefold() in flags), "")
+        if not mode:
+            return False
+        operands = [arg for arg in parts[1:] if not arg.startswith("-")]
+        if len(operands) not in (2, 3):
+            self.result(False, doubtful)
+            return True
+        source, target = operands[:2]
+        known = self.exists(source)
+        overwrite = any(arg.casefold() == "-f" for arg in parts[1:])
+        occupied = False if overwrite else self.exists(target)
+        if known is False or occupied is True:
+            self.result(False, doubtful)
+            return True
+        data = self.read_file(source) if not doubtful else None
+        if data is not None and self.world.spend(len(data)):
+            try:
+                if mode == "-decode":
+                    data = data.strip()
+                    if data.startswith(b"-----BEGIN "):
+                        data = data.split(b"\n", 1)[-1].partition(b"-----END ")[0]
+                    data = base64.b64decode(data.translate(None, b" \t\r\n"), validate=True)
+                else:
+                    fmt = int(operands[2], 16 if operands[2].lower().startswith("0x") else 10) if len(operands) == 3 else 4
+                    data = bytes.fromhex(data.decode("ascii")) if fmt in (4, 12) else None
+            except ValueError:
+                self.result(False, doubtful)
+                return True
+        else:
+            data = None
+        self.result(self.write_file(target, (data,), doubtful or known is None or occupied is None), doubtful)
+        return True
+
     def _batch_files(self, verb, rest, doubtful):
-        # Use the built-in's success status for && and || when its file operands are known.
-        args = [arg for arg in split_command_line("cmd " + rest)[1:] if not arg.startswith("/")
+        # Batch quotes don't escape a backslash at the end of a folder name.
+        pattern = r'"[^"]*"|\+|[^\s"+]+' if verb == "copy" else r'"[^"]*"|[^\s"]+'
+        args = [arg.strip('"') for arg in re.findall(pattern, rest) if not arg.startswith("/")
                 and not (verb == "attrib" and re.fullmatch(r"[+-][a-z]", arg, re.I))]
-        paths = [shell_path(arg, self.cwd) for arg in args]
-        success, changes = None, {}
-        if paths and all(path and not re.search(r"[*?+]", path) for path in paths):
-            src = paths[0]
-            directory = verb in ("md", "mkdir", "rd", "rmdir")
-            if verb in ("md", "mkdir"):
-                known = [self.exists(path, directory=True) for path in paths]
-                success = None if None in known else not any(known) and not any(self.exists(path) for path in paths)
-                changes = {(path.casefold(), True): True for path in paths}
-            elif verb in ("del", "erase"):
-                success = True  # DEL reports success also when it finds nothing.
-                changes = {(path.casefold(), False): False for path in paths}
-            elif verb in ("type", "attrib", "rd", "rmdir"):
-                known = [self.exists(path, directory=directory) for path in paths]
-                success = None if None in known else all(known)
-                if directory:
-                    changes = {(path.casefold(), True): False for path in paths}
-            elif len(paths) == 2 and verb != "xcopy":
-                target = ntpath.join(ntpath.dirname(src), args[1]) if verb in ("ren", "rename") else paths[1]
-                if self.exists(target, directory=True) is True:
-                    target = ntpath.join(target, ntpath.basename(src))
-                source = self.exists(src)
-                parent = self.exists(ntpath.dirname(target), directory=True)
-                occupied = self.exists(target) if verb in ("ren", "rename") else False  # COPY and MOVE overwrite.
-                success = False if source is False or parent is False or occupied is True else (
-                    True if source and parent and occupied is False and src.casefold() != target.casefold() else None)
-                changes[target.casefold(), False] = True
-                if verb != "copy":
-                    changes[src.casefold(), False] = False
-        if success is not False:
-            self.files.update((key, None if doubtful or success is None else value) for key, value in changes.items())
-            if not changes and verb not in ("attrib", "type"):
-                self.files.clear()
-                self.files_known = False
+        if verb in FILE_VERBS:
+            op = FILE_VERBS[verb]
+            if verb == "copy" and "+" in args:
+                args = [arg for arg in args if arg != "+"]
+                op = "concat"
+                tokens = [m[0] for m in re.finditer(pattern, rest) if not m[0].startswith("/")]
+                if len(tokens) > 2 and tokens[-2] == "+":
+                    args.append(args[0])  # With no destination, COPY concatenates into its first operand.
+            modes = re.findall(r'"[^"]*"|(?<!\S)/([ab])(?=\s|$)', rest, re.I) if verb == "copy" else []
+            mode = next((mode.casefold() for mode in reversed(modes) if mode), None)
+            success = self.change_files(op, args, doubtful, replace=op != "rename", join=verb == "copy",
+                                        ascii_copy=mode == "a" if mode else None)
+            self.result(success, doubtful)
+            return
+        directory = verb != "attrib"
+        create = verb in ("md", "mkdir")
+        known = [self.exists(path, directory) for path in args]
+        success = None if None in known or not args else not any(known) if create else all(known)
+        if directory and success is not False and self.world.active:
+            for arg in args:
+                if path := shell_path(arg, self.cwd):
+                    self.world.files[path.casefold(), True] = None if doubtful or self.doubtful or success is None else create
         self.result(success, doubtful)
+
+    def ps_file(self, call, part, doubtful):
+        method = call[1].casefold()
+        values = _call_values(part[call.end():], ".ps1", self)
+        if not method.startswith("write"):
+            overwrite = len(values) > 2 and values[2] is True
+            self.change_files(method, values[:1 if method == "delete" else 2], doubtful, wildcard=False, folder=False,
+                              replace=overwrite)
+            return
+        if len(values) < 2:
+            return
+        target, value = values[:2]
+        data = value if isinstance(value, bytes) and method == "writeallbytes" else None
+        if method == "writeallbytes" and isinstance(value, list) and all(type(item) is int and 0 <= item <= 255 for item in value):
+            data = bytes(value)
+        if method == "writealltext" and isinstance(value, str):
+            encoding = ("encoding", "utf-8") if len(values) == 2 else values[2]
+            if isinstance(encoding, tuple) and encoding[0] == "encoding":
+                data = value.encode(encoding[1], "replace")
+                if len(values) > 2:
+                    data = {"utf-8": b"\xef\xbb\xbf", "utf-16le": b"\xff\xfe"}.get(encoding[1], b"") + data
+        self.write_file(target if isinstance(target, str) else None, (data,), doubtful)
+
+    def ps_item(self, verb, rest, doubtful):
+        tokens = iter(PS_TOKEN.findall(rest))
+        position, named = [], {}
+        switches = ("force", "recurse", "confirm", "whatif", "passthru", "verbose", "debug")
+        parameters = ("path", "literalpath", "destination" if verb != "rename" else "newname", "erroraction",
+                      "warningaction", "filter", "include", "exclude")
+        for token in tokens:
+            if not token.startswith("-"):
+                position.append(_ps_value(token))
+                continue
+            flag, _, inline = token[1:].casefold().partition(":")
+            flag = {"lp": "literalpath", "pspath": "literalpath", "ea": "erroraction"}.get(flag, flag)
+            names = [name for name in (*switches, *parameters) if name.startswith(flag)]
+            flag = flag if flag in names else names[0] if len(names) == 1 else ""
+            if flag == "whatif" and inline != "$false":
+                return
+            if flag in parameters:
+                # Keep the spelling of inline paths.
+                named[flag] = _ps_value(token.partition(":")[2] if inline else next(tokens, "$unknown"))
+        for path in ("literalpath", "path"):
+            if path in named:
+                position.insert(0, named[path])
+                break
+        if verb != "delete":
+            target = named.get("newname", named.get("destination"))
+            if target is not None:
+                position.append(target)
+            if len(position) < 2 and verb == "copy":
+                position.append(".")
+        if position:
+            self.change_files(verb, position, doubtful or any(key in named for key in ("filter", "include", "exclude")),
+                              wildcard="literalpath" not in named, replace=verb != "rename")
 
     def ps_expand(self, text):
         def variable(match):
@@ -976,31 +1400,33 @@ class _Shell:
             value = PS_VARIABLE.sub(variable, inner)
             return _ps_quote(value) if value != inner else raw
 
-        return re.sub(r"""'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|\x60.|\$(?:\{env:\w+\}|[\w:]+)[\\/\w.-]*""",
-                      token, text)[:MAX_COMMAND_LINE]
+        value = re.sub(r"""'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|\x60.|\$(?:\{env:\w+\}|[\w:]+)[\\/\w.-]*""", token, text)
+        self.world.within(len(value) <= MAX_COMMAND_LINE)
+        return value[:MAX_COMMAND_LINE]
 
     def ps_assigned(self, expression, depth=0):
         """What an assignment stores: a text, a number, a list or a table. None when a command gives it or it is unknown."""
         expression = expression.strip()
-        if depth > MAX_NESTING:
+        if not self.world.within(depth <= MAX_NESTING):
             return None
         if expression.startswith("@{"):
             inside, _ = _group(expression[1:], "{", "}")
             entries = (re.fullmatch(r"(\w+)\s*=\s*(.*)", part, re.S)
-                       for _, part in islice(_statements(inside, ".ps1"), MAX_MENTIONS))
+                       for _, part in self.world.limit(_statements(inside, ".ps1"), MAX_MENTIONS))
             return {entry[1]: self.ps_assigned(entry[2], depth + 1) for entry in entries if entry}
         if span := re.fullmatch(r"(-?\d{1,9})\s*\.\.\s*(-?\d{1,9})", expression):
             first, last = int(span[1]), int(span[2])
             step = 1 if last >= first else -1
-            return list(range(first, last + step, step)[:MAX_MENTIONS])
+            return range(first, last + step, step)
         value = _value(expression, ".ps1", self) if expression else None
-        if value is None and len(parts := list(islice(_commas(expression, ".ps1"), MAX_MENTIONS))) > 1:
+        if value is None and len(parts := list(self.world.limit(_commas(expression, ".ps1"), MAX_MENTIONS))) > 1:
             values = [_value(part, ".ps1", self) for part in parts]
             return None if None in values else values
         return value
 
     def ps_literals(self, part):
         """The statement with each value that can be told written in its place."""
+        self.world.within(len(part) <= MAX_COMMAND_LINE)
         part = part[:MAX_COMMAND_LINE]
         reader = _Value(part, ".ps1", self)
         pieces, done = [], 0
@@ -1021,7 +1447,7 @@ class _Shell:
                     value = reader.expression()
                     end = reader.tokens[reader.at - 1].end()
                     plain = reader.at == start + 1 and token[0] in "'\"" and "$(" not in token and "`" not in token
-                    if isinstance(value, (str, int)) and not plain and part[end:end + 1] in ("", " ", "\t", "\n", "\r", ")", ",", ";"):
+                    if type(value) in (str, int) and not plain and part[end:end + 1] in ("", " ", "\t", "\n", "\r", ")", ",", ";"):
                         written = _ps_quote(str(value))
                 except (_Unknown, IndexError, TypeError, ValueError, OverflowError):
                     pass
@@ -1065,17 +1491,16 @@ class _Shell:
 
     def ps_run(self, command, doubtful, folder):
         """A program that PowerShell starts, also through the shells that it starts it in."""
-        for part, unsure, child in command_contexts(command, self.world, folder or "", self.level + 1):
-            yield part, doubtful or unsure, child
+        yield from command_contexts(command, self.world, folder, self.level + 1, doubtful or self.doubtful)
 
     def powershell(self, code, doubtful=False, depth=0):
         """Follow conditions, blocks and functions. Returns how the code may have ended early."""
-        if depth > MAX_SHELLS * 2 or not self.world.spend(len(code)):
+        if not self.world.within(depth <= MAX_SHELLS * 2) or not self.world.spend(len(code)):
             return
         self.wmi = self.wmi or "win32_process" in code.casefold()
         leaving, previous = None, ""
         code = re.sub(r"\x60\r?\n", " ", code)
-        for before, part in islice(_statements(code, ".ps1"), MAX_SCRIPT_LINES):
+        for before, part in self.world.limit(_statements(code, ".ps1"), MAX_SCRIPT_LINES):
             if part.startswith("}"):
                 part = part.lstrip("} ")
             if not self.step(part):
@@ -1090,8 +1515,8 @@ class _Shell:
                 key, value = assignment[1].casefold(), self.ps_assigned(assignment[3])
                 if assignment[2]:
                     old = self.names.get(key)
-                    value = (old + value if isinstance(old, str) and isinstance(value, str)
-                             and len(old) + len(value) <= MAX_COMMAND_LINE else None)
+                    size = len(old) + len(value) if isinstance(old, str) and isinstance(value, str) else 0
+                    value = old + value if size and size <= MAX_SCRIPT and self.world.spend(size) else None
                 if key in self.owners:  # A new object under this name has none of the old fields.
                     for name in [name for name in self.names if name.startswith(key + ".")]:
                         del self.names[name]
@@ -1120,9 +1545,12 @@ class _Shell:
             word = word[0].casefold() if word else ""
             if word in ("exit", "return"):
                 return "maybe " + word if guard else word
-            if re.match(r"(?i)^(?:remove|new|move|copy|set|add|rename)-(?:item|content)\b|^out-file\b", part):
-                self.files.clear()
-                self.files_known = False
+            if word in PS_FILES:
+                self.ps_item(PS_FILES[word], self.ps_literals(part[len(word):]), guard)
+                continue
+            if self.world.active and re.match(r"(?i)^(?:new|set|add)-(?:item|content)\b|^out-file\b", part):
+                self.world.files.clear()
+                self.world.files_known = False
             if word in ("set-location", "sl", "cd", "chdir", "push-location", "pushd", "pop-location", "popd"):
                 path = re.sub(r"^\S+\s*(?:-(?:path|literalpath)\s+)?", "", part, flags=re.I)
                 value = self.ps_assigned(path)
@@ -1147,11 +1575,17 @@ class _Shell:
                 if loop := re.fullmatch(r"foreach\s*\(\s*(\$\w+)\s+in\s+(.+)\)", head, re.I | re.S):
                     items = self.ps_assigned(loop[2])
                     items = [items] if isinstance(items, (str, int)) else items
-                    certain = isinstance(items, list) and bool(items)
+                    if isinstance(items, (list, range)) and not items:
+                        continue
+                    certain = isinstance(items, (list, range))
                     rounds = items if certain else [None]
-                    if not re.search(re.escape(loop[1]) + r"\b", body, re.I):
-                        rounds = rounds[:1]  # Every round does the same.
-                for item in islice(rounds, MAX_MENTIONS):
+                    simple = body.strip()
+                    if PS_START.match(simple) and not re.search(r"[;|&\n]|" + re.escape(loop[1]) + r"\b", simple, re.I):
+                        target, _ = _ps_start(self.ps_literals(simple))
+                        program = split_command_line(target)[0]
+                        if program.casefold().endswith(".exe") and _stem(program) not in MODELED_TOOLS:
+                            rounds = rounds[:1]  # Every round starts the same executable.
+                for item in self.world.limit(rounds, MAX_MENTIONS):
                     if loop:
                         self.names[loop[1].casefold()] = item
                     ended = yield from self.powershell(body, guard or not certain, depth + 1)
@@ -1168,6 +1602,9 @@ class _Shell:
                 if ended == "maybe exit":
                     leaving, doubtful = ended, True
                 continue
+            if file_call := PS_FILE_METHOD.match(part):
+                self.ps_file(file_call, part, guard)
+                continue
             part = self.ps_literals(part)
             piped, previous = previous if before == "|" else "", part
             call = self.ps_call(part, guard)
@@ -1179,7 +1616,7 @@ class _Shell:
             part = part.removeprefix("&").removeprefix(". ").lstrip()
             if evaluated := re.match(r"(?:iex|invoke-expression)(?![\w-])\s*(?:-command\s+)?(.*)", part, re.I | re.S):
                 text = _value(evaluated[1] or piped, ".ps1", self) if evaluated[1] or piped else None
-                if isinstance(text, str) and depth < MAX_SHELLS * 2:
+                if isinstance(text, str) and self.world.within(depth < MAX_SHELLS * 2):
                     yield from self.powershell(text, guard, depth + 1)
                 else:
                     yield _unknown_start(part), True, self.cwd
@@ -1199,12 +1636,16 @@ class _Shell:
                 if target and re.match(r"[$@(]", split_command_line(target)[0]):
                     yield _unknown_start(target), True, self.cwd
                     continue
+                if target and _stem(split_command_line(target)[0]) in MODELED_TOOLS:
+                    current = shell_path(folder, self.cwd) if folder else self.cwd
+                    yield from self.ps_run(target, guard or current is None, current)
+                    continue
             elif re.match(r"[$@(]", program) or PS_UNKNOWN_TARGET.match(part):
                 yield _unknown_start(part), True, self.cwd
                 continue
             if (called or re.match(r"(?i)\.{0,2}[\\/]|[a-z]:", program)
                     or program.casefold().endswith((".exe", ".com", ".bat", ".cmd"))
-                    or _stem(program) in (RUNNERS | SHELLS | {"reg"}) - {"call", "sc"}):
+                    or _stem(program) in (RUNNERS | SHELLS | {"reg", "certutil"}) - {"call", "sc"}):
                 yield from self.ps_run(part, guard, self.cwd)
             else:
                 yield "powershell " + part, guard, self.cwd
@@ -1215,18 +1656,54 @@ class _Shell:
         return leaving
 
 
+def _powershell_code(line):
+    """What follows the options of powershell.exe, and whether that is a command, a file or an encodedcommand."""
+    while option := PS_PARAMETER.match(line):
+        word = option[1].casefold()
+        name, takes_value = next(((name, value) for name, shortest, other, value in PS_PARAMETERS
+                                  if word == other or name.startswith(word) and word.startswith(shortest)), ("", False))
+        if not name:
+            break  # The first word that is no parameter begins the command.
+        line = line[option.end():]
+        if name in ("command", "file", "encodedcommand"):
+            return name, line
+        if takes_value:
+            line = PS_PARAMETER_VALUE.sub("", line, 1)
+    return "command", line
+
+
 def command_steps(command, *world):
     """Yield commands and whether their execution is uncertain."""
     return ((part, doubtful) for part, doubtful, _ in command_contexts(command, World(*world)))
 
 
-def command_contexts(command, world, cwd="", depth=0):
+def _commands(steps, world, doubtful=False):
+    """Keep the emitted commands within the Windows command line limit."""
+    for command, guard, cwd in steps:
+        world.within(len(command) <= MAX_COMMAND_LINE)
+        yield command[:MAX_COMMAND_LINE], doubtful or guard, cwd
+
+
+def command_contexts(command, world, cwd="", depth=0, doubtful=False):
     """Yield commands, uncertainty and the directory at each invocation."""
-    command = command.strip()[:MAX_COMMAND_LINE]
+    yield from _commands(_command_contexts(command, world, cwd, depth, doubtful), world)
+
+
+def _command_contexts(command, world, cwd, depth, doubtful):
+    command = command.strip()
+    world.within(len(command) <= MAX_COMMAND_LINE)
+    command = command[:MAX_COMMAND_LINE]
     if not command:
         return
-    if depth >= MAX_SHELLS:
+    if not world.within(depth < MAX_SHELLS):
         yield _unknown_start(command), True, cwd
+        return
+    inner, folder = start_target(command)
+    if inner != command and _stem(split_command_line(inner)[0]) in MODELED_TOOLS:
+        current = shell_path(folder, cwd) if folder else cwd
+        if current and folder and world.state(current, world.directory(current), directory=True) is not True:
+            current = None
+        yield from command_contexts(inner, world, current, depth + 1, doubtful or current is None)
         return
     shell = CMD_RUNS.match(command)
     if shell:
@@ -1236,45 +1713,41 @@ def command_contexts(command, world, cwd="", depth=0):
             before, _, after = rest[1:].rpartition('"')
             rest = before + after
         delayed = shell[1].casefold().rfind("/v:on") > shell[1].casefold().rfind("/v:off")
-        for part, doubtful, folder in _Shell(world, cwd=cwd, delayed=delayed).batch(rest):
-            for inner, uncertain, child_dir in command_contexts(part, world, folder, depth + 1):
-                yield inner, doubtful or uncertain, child_dir
+        for part, guard, folder in _Shell(world, cwd=cwd, delayed=delayed, doubtful=doubtful).batch(rest):
+            yield from command_contexts(part, world, folder, depth + 1, doubtful or guard)
         return
     shell = POWERSHELL_RUNS.match(command)
     if shell:
-        code = command[shell.end():].strip()
-        for _ in range(MAX_MENTIONS):
-            option = PS_OPTION.match(code)
-            if not option:
-                break
-            code = code[option.end():]
-        reader = _Shell(world, cwd=cwd)
+        kind, code = _powershell_code(command[shell.end():].strip())
+        reader = _Shell(world, cwd=cwd, doubtful=doubtful)
         reader.level = depth
-        if encoded := re.match(r"-(?:e|ec|en[a-z]*)\s+(\S+)", code, re.I):
+        if kind == "encodedcommand":
             try:
-                code = base64.b64decode(encoded[1].strip("\"'"), validate=True).decode("utf-16le")
-            except ValueError:
+                code = base64.b64decode(code.split(None, 1)[0].strip("\"'"), validate=True).decode("utf-16le")
+            except (ValueError, IndexError):
                 yield _unknown_start(command), True, cwd
                 return
-            yield from reader.powershell(_script_code(code, ".ps1"))
-            return
-        code = re.sub(r"^-(?:c|co|com|comm|comma|comman|command)\s+", "", code, flags=re.I)
-        if file_option := PS_FILE.match(code):
-            target = split_command_line(code[file_option.end():])[0]
+            yield from _commands(reader.powershell(_script_code(code, ".ps1")), world, doubtful)
+        elif kind == "file":
+            target = split_command_line(code)[0]
             if target.casefold().endswith(".ps1"):
-                yield "powershell " + code, False, cwd
+                yield "powershell -File " + code, doubtful, cwd
             elif "$" in target or "%" in target:
-                yield "powershell " + code, True, cwd
+                yield "powershell -File " + code, True, cwd
+        elif code == "-":
+            yield _unknown_start(command), True, cwd  # The code comes from another program.
         else:
             if len(code) >= 2 and code[0] == code[-1] == '"':
                 code = code[1:-1]
-            yield from reader.powershell(_script_code(code, ".ps1"))
+            yield from _commands(reader.powershell(_script_code(code, ".ps1")), world, doubtful)
+        return
+    if _stem(split_command_line(command)[0]) == "certutil" and _Shell(world, cwd=cwd).certutil(command, doubtful):
         return
     if re.match(r'(?:"[^"]*?|[^"\s]*?)\bschtasks(?:\.exe)?"?\s', command, re.I):
         # SCHTASKS reads quotes inside the quotes of /tr as quotes around the program.
         command = re.sub(r"""(/tr\s+")(?:'([^'"]*)'|\\"([^"\\]*(?:\\(?!")[^"\\]*)*)\\")""",
                          lambda m: m[1] + (m[2] or m[3] or ""), command, flags=re.I)
-    yield command, False, cwd
+    yield command, doubtful, cwd
 
 
 def command_parts(command, exists=lambda _: None):
@@ -1284,8 +1757,7 @@ def command_parts(command, exists=lambda _: None):
 
 def _script_string(data):
     raw = bytes(data[:MAX_SCRIPT])
-    text = raw.decode("utf-16", "replace") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig", "replace")
-    return re.sub(r"\s{9,}", lambda gap: "\n" if "\n" in gap[0] else " ", text)  # Long gaps only take time.
+    return raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "replace")
 
 
 def _script_code(text, kind, mask_strings=False):
@@ -1297,11 +1769,11 @@ def _script_code(text, kind, mask_strings=False):
 
 def _js_statements(text, world, doubtful=False, depth=0, functions=None):
     """Yield statements in the order they run. A function runs where it is called."""
-    if depth > MAX_SHELLS or not world.spend(len(text)):
+    if not world.within(depth <= MAX_SHELLS) or not world.spend(len(text)):
         return
     parts, top = [], functions is None
     functions = {} if top else functions
-    for before, part in islice(_statements(text, ".js"), MAX_SCRIPT_LINES):
+    for before, part in world.limit(_statements(text, ".js"), MAX_SCRIPT_LINES):
         while True:
             declared = re.match(r"function\s+(\w+)\s*\([^()]*\)\s*(?=\{)", part) or re.match(
                 r"(?:(?:var|let|const)\s+)?(\w+)\s*=\s*function\b[^{]*(?=\{)", part)
@@ -1345,7 +1817,7 @@ def _js_statements(text, world, doubtful=False, depth=0, functions=None):
 def _vbs_statements(text, world):
     """Yield lines in the order they run. A procedure runs where it is called."""
     main, procedures, inside = [], {}, None
-    for line in islice((part.strip() for line in text.splitlines() for part in _vbs_parts(line)), MAX_SCRIPT_LINES):
+    for line in world.limit((part.strip() for line in text.splitlines() for part in _vbs_parts(line)), MAX_SCRIPT_LINES):
         begin = re.match(r"(?:(?:public|private)\s+)?(?:default\s+)?(?:sub|function)\s+(\w+)", line, re.I)
         if begin:
             inside = procedures[begin[1].casefold()] = [[], False]
@@ -1360,7 +1832,7 @@ def _vbs_statements(text, world):
                 return
             called = re.match(r"(?:call\s+)?(\w+)(?!\s*=)(?=[\s(]|$)|\w+\s*=\s*(\w+)\s*(?=\(|$)", line, re.I)
             name = (called[1] or called[2]).casefold() if called else ""
-            if name in procedures and depth < MAX_SHELLS:
+            if name in procedures and world.within(depth < MAX_SHELLS):
                 procedures[name][1] = True
                 yield from follow(procedures[name][0], depth + 1)
             else:
@@ -1408,14 +1880,19 @@ def script_steps(path, data, expand, command="", *files):
     return ((part, doubtful) for part, doubtful, _ in script_contexts(path, data, World(expand, *files), command))
 
 
-def script_contexts(path, data, world, command="", cwd=""):
+def script_contexts(path, data, world, command="", cwd="", doubtful=False):
+    yield from _commands(_script_contexts(path, data, world, command, cwd, doubtful), world, doubtful)
+
+
+def _script_contexts(path, data, world, command, cwd, doubtful):
     kind = ntpath.splitext(path)[1].lower()
     if kind not in (".bat", ".cmd", ".ps1", ".vbs", ".js"):
         return
     arguments = split_command_line(command)[1:]
     text = _script_string(data)
-    world.cut = world.cut or len(data) > MAX_SCRIPT or text.count("\n") >= MAX_SCRIPT_LINES
-    shell = _Shell(world, path, arguments, cwd)
+    if not world.within(len(data) <= MAX_SCRIPT):
+        text = text[:text.rfind("\n") + 1]
+    shell = _Shell(world, path, arguments, cwd, doubtful=doubtful)
     if kind in (".bat", ".cmd"):
         yield from shell.batch(text)
         return
@@ -1440,7 +1917,7 @@ def _script_lines(text, kind, shell, unsure=False, depth=0):
     blocks, ended = [], False
     shell.wmi = shell.wmi or "win32_process" in text.casefold()
     statements = (_js_statements if kind == ".js" else _vbs_statements)(text, shell.world)
-    for line, doubtful in islice(statements, MAX_SCRIPT_LINES):
+    for line, doubtful in shell.world.limit(statements, MAX_SCRIPT_LINES):
         doubtful = doubtful or unsure
         if not shell.step(line):
             break
@@ -1479,14 +1956,14 @@ def _script_lines(text, kind, shell, unsure=False, depth=0):
                 continue
             doubtful = doubtful or active is None or None in guards
         doubtful = doubtful or ended
-        _assign(line[:MAX_COMMAND_LINE], kind, shell, doubtful)
+        _assign(line, kind, shell, doubtful)
         if line:
             code = _script_code(line, kind, mask_strings=True)
             quit_call = re.search(r"\bwscript\.quit\b", code, re.I)
             evaluated = re.search(r"(?<![\w.])(?:execute(?:global)?|eval)\b", code, re.I)
             if evaluated:
                 source = _call_values(line[evaluated.end():], kind, shell)[0]
-                if not isinstance(source, str) or depth >= MAX_SHELLS:
+                if not isinstance(source, str) or not shell.world.within(depth < MAX_SHELLS):
                     yield "$unknown " + line, True, shell.cwd
                 else:
                     end = yield from _script_lines(_script_code(source, kind), kind, shell, doubtful, depth + 1)
@@ -1494,11 +1971,20 @@ def _script_lines(text, kind, shell, unsure=False, depth=0):
                         return True
                     ended = ended or bool(end)
                 continue
-            for match in islice(SCRIPT_STARTS.finditer(code), MAX_SCRIPT_STARTS):
+            for match in shell.world.limit(SCRIPT_CALLS.finditer(code), MAX_SCRIPT_STARTS):
                 if quit_call and quit_call.start() < match.start():
                     break
-                method = match[1].lower()
                 values = _call_values(line[match.end():], kind, shell)
+                method = (match[1] or match[2]).casefold()
+                if match[2]:
+                    owner = re.search(r"([\w$]+)\s*$", code[:match.start()])
+                    name = owner[1].casefold() if owner and kind == ".vbs" else owner[1] if owner else ""
+                    if shell.names.get(name) == ("fso",) or not owner and re.search(
+                            r"""(?:CreateObject|ActiveXObject)\s*\(["']Scripting\.FileSystemObject["']\s*\)\s*$""",
+                            line[:match.start()], re.I):
+                        shell.change_files(method, values[:1 if method == "delete" else 2], doubtful,
+                                           replace=method == "copy" and (len(values) < 3 or values[2] is not False))
+                    continue
                 if not isinstance(values[0], str):
                     yield line, True, shell.cwd
                     continue
@@ -1518,7 +2004,8 @@ def _script_lines(text, kind, shell, unsure=False, depth=0):
 def _assign(line, kind, shell, doubtful):
     """Note the variables that a statement of VBScript or JScript sets."""
     declared = re.match(r"\s*(?:var|let|const|dim|set)\s+", line, re.I)
-    parts = islice(_commas(line[declared.end() if declared else 0:], kind), MAX_MENTIONS if declared else 1)
+    parts = _commas(line[declared.end() if declared else 0:], kind)
+    parts = shell.world.limit(parts, MAX_MENTIONS) if declared else islice(parts, 1)
     for part in parts:
         assignment = re.match(r"\s*([\w.]+)\s*([+&]?)=(?!=)(.*)", part, re.S)
         if not assignment:
@@ -1527,8 +2014,8 @@ def _assign(line, kind, shell, doubtful):
         value = _value(assignment[3], kind, shell)
         if assignment[2]:
             old = shell.names.get(key)
-            value = (old + value if isinstance(old, str) and isinstance(value, str)
-                     and len(old) + len(value) <= MAX_COMMAND_LINE else None)
+            size = len(old) + len(value) if isinstance(old, str) and isinstance(value, str) else 0
+            value = old + value if size and size <= MAX_SCRIPT and shell.world.spend(size) else None
         if key.casefold().endswith(".currentdirectory"):
             shell.location(value if isinstance(value, str) else "$unknown", doubtful)
         elif doubtful or value is None:

@@ -141,7 +141,7 @@ class ExecutableTests(unittest.TestCase):
         mapped = load_image(source)
         rebuilt, _ = rebuild_with_imports(mapped, pe, pe.entry_rva, {})
         mapped = mapped[:0x2000] + b"runtime data" * 8 + mapped[0x2060:]
-        block = SimpleNamespace(base=pe.image_base, size=len(mapped), contents=mapped)
+        block = SimpleNamespace(base=pe.image_base, size=len(mapped), contents=mapped, start=None)
         captured = [("program started from memory", pe.image_base, rebuilt, True)]
         with tempfile.TemporaryDirectory() as folder:
             found, missed = carve_dynamic_payloads(None, [block], [pe.image_base + pe.entry_rva], Path(folder), captured)

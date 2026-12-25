@@ -9,13 +9,11 @@ import re
 import struct
 
 from unpack_carve import image_identity
-from unpack_script import MAX_SCRIPT, SCRIPT_STARTS, World, command_contexts, script_contexts, task_commands
-from unpack_start import Launch, MAX_WAYS, RUN_RANK, USER_HOME, dll_invocation, process_candidates, shell_path, split_command_line
+from unpack_script import MAX_FILE, MAX_SCRIPT, SCRIPT_STARTS, World, command_contexts, script_contexts, task_commands
+from unpack_start import Launch, MAX_WAYS, RUNNERS, RUN_RANK, _stem, USER_HOME, dll_invocation, process_candidates, shell_path, split_command_line
 from unpack_start import start_target, started_as, with_program
 
 PROGRAMS = (".exe", ".com", ".scr", ".pif", ".dll", ".bat", ".cmd", ".vbs", ".js", ".ps1")
-# What in a script gives a file another name.
-COPIES = re.compile(r"\b(?:copy|xcopy|move|ren|rename|copyfile|movefile|copy-item|move-item|rename-item)\b", re.I)
 SPECIAL_FOLDERS = {
     0x00: USER_HOME + "\\Desktop", 0x02: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
     0x05: USER_HOME + "\\Documents", 0x07: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
@@ -249,10 +247,10 @@ class Win32IO:
         item["version"] = digest, self.file_versions[key]
         return digest
 
-    def _files_at_launch(self, target):
-        saved = [(self.program, "")]
+    def _files_at_launch(self, target, world):
+        saved = [(self.program, "")] if world.state(self.program) is True else []
         for item in reversed(self.disk.values()):
-            if item is target or not item["data"]:
+            if item is target or not item["data"] or world.state(item["path"]) is not True:
                 continue
             path = item["path"]
             digest = "" if item.get("readonly") else self._remember_file(item)
@@ -262,7 +260,7 @@ class Win32IO:
                 break
         return tuple(saved)
 
-    def scheduled_actions(self, part, certain=True):
+    def scheduled_actions(self, part, certain=True, read=None):
         """Resolve local schtasks, sc and reg commands that schedule or start another program."""
         program, *args = split_command_line(part.lstrip())
         program = ntpath.basename(program).casefold().removesuffix(".exe")
@@ -303,8 +301,9 @@ class Win32IO:
         if verb != "/create":
             return ()
         if "/xml" in options:
-            definition = self.created(self.expand(options["/xml"]))
-            commands = task_commands(definition["data"]) if definition else ()
+            path = self.expand(options["/xml"])
+            definition = read(path) if read else (self.created(path) or {}).get("data")
+            commands = task_commands(definition) if definition else ()
         else:
             commands = (options["/tr"],) if options.get("/tr") else ()
         if certain and commands and (task in self.tasks or len(self.tasks) < MAX_SCRIPT_STEPS):
@@ -315,20 +314,26 @@ class Win32IO:
                      context=None, child_pid=0):
         """Resolve each command from the parent folder and record the folder its child will inherit."""
         def matches(part, folder):
+            """The files that a command runs, and whether only their names tell so."""
             invocation = dll_invocation(part)
             calls = ()
             if invocation:
                 target, calls = invocation
-                target = shell_path(expand(target), folder)
-                if target:
-                    item = self.process_file(target)
-                    return ((item, f'"{item["path"]}"', "started", calls),) if item else ()
-                return [(item, f'"{item["path"]}"', "started", calls) for item in self.disk.values()
-                        if ntpath.basename(item["path"]).casefold() == ntpath.basename(invocation[0]).casefold()]
+                resolved = shell_path(expand(target), folder)
+                if resolved:
+                    item = self.process_file(resolved)
+                    found = (item,) if item else ()
+                else:  # A file on another computer is none of these.
+                    found = () if target.startswith("\\\\") else [
+                        item for item in self.disk.values()
+                        if ntpath.basename(item["path"]).casefold() == ntpath.basename(target).casefold()]
+                return [(item, f'"{item["path"]}"', "started", calls, not resolved or world.state(item["path"]) is not True)
+                        for item in found if world.state(item["path"]) is not False]
             elif ntpath.basename(split_command_line(part)[0]).casefold().removesuffix(".exe") in ("regsvr32", "rundll32"):
                 return ()
-            return [(item, *match, calls) for item in (self.own_file, *self.disk.values())
-                    if (match := started_as(part, item["path"], folder, allow_relative=folder is None))]
+            return [(item, *match, calls, world.state(item["path"]) is not True) for item in (self.own_file, *self.disk.values())
+                    if world.state(item["path"]) is not False
+                    and (match := started_as(part, item["path"], folder, allow_relative=folder is None))]
 
         def expand(text):
             if environment is None:
@@ -345,16 +350,18 @@ class Win32IO:
                 key = key[:-2]
             candidates = (self.own_file["path"], *(item["path"] for item in self.disk.values()),
                           *(self.directories.values() if directories else ()))
+            if not world.spend(len(candidates)):
+                return None
             matches = (item for item in candidates
                        if ntpath.dirname(item.casefold()) == ntpath.dirname(key) and fnmatchcase(item.casefold(), key))
-            return tuple(f'"{item}"' if " " in item else item for item in islice(matches, MAX_SNAPSHOT_FILES))
+            return tuple(f'"{item}"' if " " in item else item for item in matches)
 
         def known(path, found):
             """Windows and installed programs have more files than the model, so one that is missing there says nothing."""
             return found or (None if path.casefold().startswith(SYSTEM_TREES) else False)
 
         def directory(path):
-            return known(path, path.rstrip("\\").casefold() in self.directories)
+            return known(path, ntpath.normpath(path).casefold() in self.directories)
 
         def exists(path):
             key = path.rstrip("\\").casefold()
@@ -362,15 +369,42 @@ class Win32IO:
                 return known(path, bool(glob(path, directories=True)))
             return known(path, key in self.disk or key in self.directories or key == self.program.casefold())
 
+        def read(path):
+            item = self.process_file(path)
+            return bytes(item["data"]) if item and len(item["data"]) <= MAX_FILE else None
+
+        used = None
+        def write(path, data):
+            nonlocal used
+            key = path.casefold()
+            item = self.disk.get(key)
+            if key == self.program.casefold() or item and item.get("readonly"):
+                return False
+            if any(char in ntpath.splitdrive(path)[1] for char in ':<>|?*"'):
+                return False
+            if used is None:
+                used = self._disk_bytes()
+            if item is None:
+                item = {"path": path, "data": bytearray()}
+            contents = item["data"]
+            size = used + len(data) - (len(contents) if isinstance(contents, bytearray) else 0)
+            if size > MAX_DISK:
+                return False
+            if not isinstance(contents, bytearray):
+                item["data"] = bytearray(data)
+            else:
+                contents[:] = data
+            self.disk[key] = item
+            used = size
+            return True
+
         def named_in(text):
             """Dropped files that a script names: what a start may mean whose target the model cannot tell."""
-            if text not in named:
-                folded = text.casefold()
-                programs = ((ntpath.basename(item["path"]).casefold(), item) for item in self.disk.values()
-                            if item["path"].casefold().endswith(PROGRAMS) or item["data"][:2] == b"MZ")
-                named[text] = [item for name, item in programs
-                               if name in folded and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", folded)]
-            return named[text]
+            folded = text.casefold()
+            programs = ((ntpath.basename(item["path"]).casefold(), item) for item in self.disk.values()
+                        if world.state(item["path"]) is not False
+                        and (item["path"].casefold().endswith(PROGRAMS) or item["data"][:2] == b"MZ"))
+            return [item for name, item in programs if name in folded and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", folded)]
 
         def not_followed(line, folder):
             entry = line[:1024], folder or ""
@@ -380,69 +414,102 @@ class Win32IO:
         def unfollowed(part, text, folder):
             """The files that a script's start may run although it names none that the model has."""
             program = split_command_line(part)[0]
-            if not (re.search(r"\$\w|^@\w|%\w+%|!\w+!", program) or SCRIPT_STARTS.search(part)):
-                # A program that is not there may be a copy under another name.
-                target = shell_path(program, folder)
-                if not (target and target.casefold().endswith(PROGRAMS) and not exists(target)
-                        and not target.casefold().startswith(SYSTEM_TREES) and COPIES.search(text)):
-                    return []
-            else:
+            if re.search(r"\$\w|^@\w|%~?\w|!\w+!", program) or SCRIPT_STARTS.search(part):
                 not_followed(part, folder)
-            return named_in(text)
+                return named_in(text)
+            if any(not directory and state in (None, "changed") and started_as(part, path, folder, allow_relative=folder is None)
+                   for (path, directory), state in world.files.items()):
+                not_followed(part, folder)
+            return ()
 
         def actions_for(part, folder, doubtful, target_dir, script=""):
             part, start_dir = start_target(part)
             if start_dir:
                 folder = target_dir = shell_path(start_dir, folder)
-                if folder is not None and not directory(folder):
+                if folder is not None and world.state(folder, directory(folder), directory=True) is not True:
                     folder = target_dir = None
             if not part:
                 return
             doubtful = doubtful or folder is None or target_dir is None
-            actions = self.scheduled_actions(part, not doubtful)
+
+            def read_action(path):
+                target = shell_path(path, folder)
+                return read(target) if target and world.state(target) is True else None
+
+            actions = self.scheduled_actions(part, not doubtful and world.active, read_action)
             if actions is None:
                 found = matches(part, folder)
                 if not found and script:
                     program = re.sub(r"^powershell (?=\S)", "", part)
-                    found = [(item, f'"{item["path"]}"', "started", ()) for item in unfollowed(program, script, folder)]
-                    doubtful = doubtful or bool(found)
-                for item, args, kind, calls in found:
-                    yield item, args, kind, False, calls, doubtful, target_dir
+                    found = [(item, f'"{item["path"]}"', "started", (), True) for item in unfollowed(program, script, folder)]
+                for item, args, kind, calls, unsure in found:
+                    yield item, args, kind, False, calls, doubtful or unsure, target_dir
                 return
             for action, kind, as_service in actions:
-                for line, uncertain, child_dir in command_contexts(expand(action), world, target_dir):
-                    line, working = start_target(line)
-                    if working:
-                        child_dir = shell_path(working, child_dir)
-                    for item, args, _, calls in matches(line, child_dir):
-                        yield item, args, kind, as_service, calls, doubtful or uncertain or child_dir is None, child_dir
+                active = world.active
+                world.active = active and kind != "scheduled"
+                try:
+                    for line, uncertain, child_dir in command_contexts(expand(action), world, target_dir, doubtful=doubtful):
+                        line, working = start_target(line)
+                        if working:
+                            child_dir = shell_path(working, child_dir)
+                        for item, args, _, calls, unsure in matches(line, child_dir):
+                            yield item, args, kind, as_service, calls, uncertain or unsure or child_dir is None, child_dir
+                finally:
+                    world.active = active
 
-        def script_runs(item, line, uncertain, folder):
+        def script_runs(item, line, uncertain, folder, run):
+            if world.state(item["path"]) == "changed":
+                return
+            active = world.active
+            world.active = active and run != "scheduled"
+            cuts = world.cuts
             powershell = item["path"].casefold().endswith(".ps1")
             text = bytes(item["data"][:MAX_SCRIPT]).replace(b"\0", b"").decode("latin-1")
-            steps = script_contexts(item["path"], item["data"], world, line, folder)
-            for command, doubtful, current in steps:
-                if not self.script_steps:
-                    break
-                self.script_steps -= 1
-                actions = ((command, False, current),) if powershell else command_contexts(command, world, current)
-                for part, conditional, child_dir in actions:
-                    yield from actions_for(part, child_dir, uncertain or doubtful or conditional, child_dir, script=text)
-            if world.cut or not self.script_steps:
-                not_followed(f"{ntpath.basename(item['path'])} is too long to be read to its end", folder)
+            steps = script_contexts(item["path"], item["data"], world, line, folder, uncertain)
+            try:
+                for command, doubtful, current in steps:
+                    if not world.within(self.script_steps > 0):
+                        break
+                    self.script_steps -= 1
+                    actions = (((command, doubtful, current),) if powershell
+                               else command_contexts(command, world, current, doubtful=doubtful))
+                    for part, conditional, child_dir in actions:
+                        yield from actions_for(part, child_dir, conditional, child_dir, script=text)
+                if world.cuts != cuts:
+                    not_followed(f"{ntpath.basename(item['path'])} was not read to its end", folder)
+            finally:
+                steps.close()
+                world.active = active
 
-        world, named = World(expand, exists, glob, directory), {}
+        world = World(expand, exists, glob, directory, read, write)
+        world.active = run != "scheduled"
         cwd = self.full_path(cwd) if cwd else self.cwd
         exact, line = self.resolve_process(command, application)
         if exact:  # A separate application name takes precedence over argv[0].
             found = [(exact, line or f'"{exact["path"]}"', run, False, (), False, cwd)]
         else:
             shown = with_program(application, command)
-            plain = command_contexts(shown, world, cwd)
-            found = (match for part, doubtful, folder in plain
-                     for match in actions_for(part, self.cwd if part == shown else folder, doubtful, folder,
-                                              script=shown if part != shown else ""))
-        empty = tuple(islice((item["path"] for item in reversed(self.disk.values()) if not item["data"]), MAX_EMPTY_FILES))
+            # Windows looks for the program from the folder of the parent, and a tool for its file from its own folder.
+            tool = _stem(split_command_line(shown)[0]) in RUNNERS
+
+            def command_runs():
+                plain = command_contexts(shown, world, cwd)
+                cut = False
+                while True:
+                    before = world.cuts
+                    step = next(plain, None)
+                    cut |= before != world.cuts
+                    if step is None:
+                        break
+                    part, doubtful, folder = step
+                    yield from actions_for(part, self.cwd if part == shown and not tool else folder, doubtful, folder,
+                                           script=shown if part != shown else "")
+                if cut:
+                    name = ntpath.basename(split_command_line(shown)[0])
+                    not_followed(f"{name} was not read to its end", cwd)
+
+            found = command_runs()
         steps = [(iter(found), run, service)]
         snapshots = {}
         while steps:
@@ -463,7 +530,9 @@ class Win32IO:
             program_digest = ""
             if item["data"] and item is not self.own_file:
                 program_digest = self._remember_file(item) or sha256(item["data"]).hexdigest()
-            files = self._files_at_launch(item)
+            files = self._files_at_launch(item, world)
+            empty = tuple(islice((file["path"] for file in reversed(self.disk.values())
+                                  if not file["data"] and world.state(file["path"]) is True), MAX_EMPTY_FILES))
             launch = Launch(item["path"], line, target_dir or "", kind, service or as_service,
                             order=self.launch_count, empty_files=empty, dll_calls=calls, mapped_dll=mapped_dll, context=snapshot, changes=changes,
                             program_digest=program_digest, files=files, named_changes=named_changes,
@@ -484,7 +553,10 @@ class Win32IO:
             self.launch_state_bytes += len(snapshot)
             self.launch_count += 1
             if self.script_steps:
-                steps.append((script_runs(item, line, doubtful, target_dir), launch.run, False))
+                steps.append((script_runs(item, line, doubtful, target_dir, launch.run), launch.run, False))
+            elif item["path"].casefold().endswith((".bat", ".cmd", ".ps1", ".vbs", ".js")):
+                world.within(False)
+                not_followed(f"{ntpath.basename(item['path'])} was not read to its end", target_dir)
 
     def is_sample(self, data):
         own = self.own_file["data"]
@@ -521,9 +593,7 @@ class Win32IO:
         if file.get("discards"):
             return True
         contents, start = file["data"], file["pos"]
-        used = sum({id(item["data"]): len(item["data"]) for items in (self.disk.values(), self.files.values())
-                    for item in items if isinstance(item.get("data"), bytearray) and not item.get("mapping")}.values())
-        if used + max(start + len(data) - len(contents), 0) > MAX_DISK:
+        if self._disk_bytes() + max(start + len(data) - len(contents), 0) > MAX_DISK:
             self.last_error = 112
             return False
         if start > len(contents):
@@ -531,6 +601,10 @@ class Win32IO:
         contents[start:start + len(data)] = data
         file["pos"] = start + len(data)
         return True
+
+    def _disk_bytes(self):
+        return sum({id(item["data"]): len(item["data"]) for items in (self.disk.values(), self.files.values())
+                    for item in items if isinstance(item.get("data"), bytearray) and not item.get("mapping")}.values())
 
     def print(self, text):
         self.printed = (self.printed + text)[:MAX_PRINTED]

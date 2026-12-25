@@ -34,11 +34,11 @@ def _up(value, step=PAGE):
 
 class Block:
     """One allocation. When the program frees it, its last contents stay here because they may be a payload."""
-    __slots__ = "base", "size", "protect", "contents", "program"
+    __slots__ = "base", "size", "protect", "contents", "program", "start"
 
-    def __init__(self, base, size, protect=0x40, contents=None, program=False):
+    def __init__(self, base, size, protect=0x40, contents=None, program=False, start=None):
         self.base, self.size, self.protect, self.contents = base, size, protect, contents
-        self.program = program
+        self.program, self.start = program, start
 
 
 class SectionPages:
@@ -198,7 +198,9 @@ class VirtualMemory:
 
     def _execution_span(self, base, address):
         block = self._block(base)
-        return next((first, last - first) for first, last in self._committed(base, base + block.size) if first <= address < last)
+        first, last = next((first, last) for first, last in self._committed(base, base + block.size) if first <= address < last)
+        self._last_contents(first, last - first, block.protect, address)
+        return first, last - first
 
     def _payload_blocks(self):
         for block in self.allocations:
@@ -223,6 +225,9 @@ class VirtualMemory:
             return self.win32.fail(8 if exc.errno == self.uc.UC_ERR_NOMEM else 487)
         self._clear_reserved(start, end)
         self._protect(start, end - start, protect)
+        block = self._block(start)
+        if fresh and block is not None and block.base not in self.watched_blocks:
+            self.watched_blocks[block.base] = self._watch_block(block.base, block.size)
         return start
 
     def _address_ranges(self):
@@ -336,7 +341,7 @@ class VirtualMemory:
         if hook is not None:
             self.mu.hook_del(hook)
 
-    def _last_contents(self, start, size, protect=None):
+    def _last_contents(self, start, size, protect=None, executed=None):
         """Keep programs before reuse. Released pages may also hold shellcode or damaged headers."""
         if protect is None and size < 0x100:
             return
@@ -348,10 +353,10 @@ class VirtualMemory:
             contents = contents.rstrip(b"\0")
         if not contents:
             return
-        self.allocations.append(Block(start, size, protect or 4, bytes(contents), program))
+        self.allocations.append(Block(start, size, protect or 4, bytes(contents), program, executed))
         freed = [block for block in self.allocations if block.contents]
         kept = sum(len(block.contents) for block in freed)
-        for index, block in enumerate(sorted(freed, key=lambda block: block.program)):
+        for index, block in enumerate(sorted(freed, key=lambda block: (block.start is not None, block.program))):
             if kept <= MAX_KEPT and len(freed) - index <= MAX_BLOCKS:
                 break
             kept -= len(block.contents)

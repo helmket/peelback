@@ -1,4 +1,5 @@
 import datetime
+import ntpath
 import struct
 import unittest
 from unittest.mock import patch
@@ -352,7 +353,7 @@ class SystemModelTests(unittest.TestCase):
         host._close_pipe(writer)
         self.assertEqual((host.api_GetOverlappedResult(result), self.io.last_error), (0, BROKEN_PIPE))
 
-    def followed(self, name, script, *paths):
+    def followed(self, name, script, *paths, created=()):
         """How a script in C:\\Work starts each of the files at these paths."""
         io = unpack_win32io.Win32IO(self.mu, 8, Start.first(b"", "sample.exe"), 0x140000000, {})
         go = f"C:\\Work\\{name}"
@@ -363,11 +364,16 @@ class SystemModelTests(unittest.TestCase):
         runner = {"bat": "cmd /c ", "ps1": "powershell -File ", "vbs": "wscript ", "js": "wscript "}[name.rpartition(".")[2]]
         io.note_started(runner + go, cwd=r"C:\Work")
         launches = (io.disk[path.casefold()].get("launches", ()) for path in paths)
+        for path, data in created:
+            item = io.disk[path.casefold()]
+            self.assertEqual(item["data"], data)
+            self.assertTrue(any(launch.run == "started" for launch in item["launches"]))
         return ["".join(sorted({"?" if launch.uncertain else launch.run for launch in ways})) for ways in launches]
 
     def test_a_script_starts_what_its_folder_and_variables_name(self):
         here, below = r"C:\Work\a.exe", r"C:\Work\Bin\a.exe"
-        for name, script, expected in (
+        made = r"C:\Work\b.exe"
+        for name, script, expected, *created in (
                 ("go.bat", "cd /d C:\\Work\\Bin\na.exe", ["", "started"]),
                 ("go.bat", "pushd Bin\npopd\na.exe", ["started", ""]),
                 ("go.bat", "cd %random%\na.exe", ["?", "?"]),
@@ -378,7 +384,31 @@ class SystemModelTests(unittest.TestCase):
                 ("go.bat", "del C:\\Work\\old >nul 2>&1 && a.exe", ["started", ""]),
                 ("go.bat", "mkdir %random% && a.exe", ["started", ""]),
                 ("go.bat", "md Bin && a.exe", ["", ""]),
-                ("go.bat", "copy a.exe b.exe && C:\\Work\\b.exe", ["?", "?"]),
+                ("go.bat", "copy a.exe b.exe && C:\\Work\\b.exe", ["", ""], (made, b"MZ")),
+                ("go.bat", "del C:\\Work\\a.exe && a.exe", ["", ""]),
+                ("go.bat", "del *.exe && a.exe & Bin\\a.exe", ["", "started"]),
+                ("go.bat", "move a.exe b.exe & a.exe & b.exe", ["", ""], (made, b"MZ")),
+                ("go.bat", "ren a.exe b.exe & b.exe", ["", ""], (made, b"MZ")),
+                ("go.bat", "ren a.* b.* & b.exe", ["", ""], (made, b"MZ")),
+                ("go.bat", 'copy /b /y "a.exe"+"Bin\\a.exe"+a.exe b.exe & b.exe', ["", ""], (made, b"MZMZMZ")),
+                ("go.bat", 'copy a.exe+a.exe b.exe & b.exe', ["", ""], (made, b"MZMZ\x1a")),
+                ("go.bat", "xcopy /y Bin\\a.exe . & a.exe", ["started", ""]),
+                ("go.bat", 'copy /y a.exe "Bin\\" & Bin\\a.exe', ["", "started"]),
+                ("go.bat", 'if %random% equ 0 del a.exe & a.exe', ["?", ""]),
+                ("go.bat", 'whoami >a.exe & a.exe', ["?", ""]),
+                ("go.bat", '>go.vbs echo s.Run "a.exe"\nwscript go.vbs', ["started", ""]),
+                ("go.bat", '(echo.&echo:&echo(s.Run "a.exe")>go.vbs\nwscript go.vbs', ["started", ""]),
+                ("go.bat", '(echo s.Run "a.exe"&wscript go.vbs)>go.vbs', ["started", ""]),
+                ("go.bat", 'echo ignore>one.vbs\n>>one.vbs echo s.Run "a.exe"\ntype one.vbs | findstr /v ignore >two.vbs'
+                           '\nfindstr Run two.vbs >go.vbs\nwscript go.vbs', ["started", ""]),
+                ("go.bat", '>prompt.js set /p "=s.Run(\'a.exe\')"<nul\nwscript prompt.js', ["started", ""],
+                 (r"C:\Work\prompt.js", b"s.Run('a.exe')")),
+                ("go.bat", 'echo TVo=>b64.txt\ncertutil -decode b64.txt b.exe && b.exe', ["", ""], (made, b"MZ")),
+                ("go.bat", 'echo 4d 5a>hex.txt\ncertutil -decodehex hex.txt b.exe && b.exe', ["", ""], (made, b"MZ")),
+                ("go.bat", 'cmd /c del a.exe & a.exe', ["", ""]),
+                ("go.bat", 'start "" cmd /c del a.exe & a.exe', ["", ""]),
+                ("go.bat", 'if %random% equ 0 cmd /c del a.exe & a.exe', ["?", ""]),
+                ("go.bat", 'schtasks /create /tn demo /tr "cmd /c del a.exe" & a.exe', ["started", ""]),
                 ("go.bat", "copy C:\\Windows\\unknown.exe C:\\Work\\b.exe && a.exe", ["started", ""]),
                 ("go.bat", "if exist C:\\Windows\\unknown.exe a.exe", ["?", ""]),
                 ("go.ps1", "$p = Start-Process a.exe -PassThru", ["started", ""]),
@@ -386,14 +416,46 @@ class SystemModelTests(unittest.TestCase):
                 ("go.ps1", "switch ($x) { 1 { exit } }\na.exe", ["?", ""]),
                 ("go.ps1", "Start-Process ($PSScriptRoot + '\\Bin\\a.exe')", ["", "started"]),
                 ("go.ps1", "Start-Process $unknown", ["", ""]),
+                ("go.ps1", "Copy-Item -Destination b.exe -LiteralPath a.exe; & '.\\b.exe'", ["", ""], (made, b"MZ")),
+                ("go.ps1", "mi -Path a.exe -Dest b.exe; a.exe; b.exe", ["", ""], (made, b"MZ")),
+                ("go.ps1", "rni a.exe -NewName b.exe; b.exe", ["", ""], (made, b"MZ")),
+                ("go.ps1", "rm -Path *.exe; a.exe; Bin\\a.exe", ["", "started"]),
+                ("go.ps1", "rm -WhatIf a.exe; a.exe", ["started", ""]),
+                ("go.ps1", "Start-Process cmd -ArgumentList '/c del a.exe'; a.exe", ["", ""]),
+                ("go.ps1", "[IO.File]::Copy('a.exe','b.exe'); b.exe", ["", ""], (made, b"MZ")),
+                ("go.ps1", "[IO.File]::Move('a.exe','b.exe'); [IO.File]::Delete('b.exe'); a.exe; b.exe", ["", ""]),
+                ("go.ps1", "[IO.File]::WriteAllText('go.vbs', 's.Run \"a.exe\"'); wscript go.vbs", ["started", ""]),
+                ("go.ps1", "$b = [Convert]::FromBase64String('" + "TVpN" * 3000 +
+                           "'); [IO.File]::WriteAllBytes('b.exe', $b); b.exe", ["", ""], (made, b"MZM" * 3000)),
                 ("go.vbs", 's.CurrentDirectory = "C:\\Work\\Bin"\ns.Run "a.exe"', ["", "started"]),
                 ("go.vbs", 'For i = 1 To n\n WScript.Quit\nNext\ns.Run "a.exe"', ["?", ""]),
                 ("go.vbs", 's.Run unknown & "\\a.exe"', ["?", "?"]),
+                ("go.vbs", 'Set f = CreateObject("Scripting.FileSystemObject")\nf.CopyFile "a.exe", "b.exe"\ns.Run "b.exe"',
+                 ["", ""], (made, b"MZ")),
+                ("go.vbs", 'Set f = CreateObject("Scripting.FileSystemObject")\nf.DeleteFile "a.exe"\ns.Run "a.exe"', ["", ""]),
+                ("go.bat", "echo 1 > log.txt\nfor %%f in (*.exe) do start %%f", ["started", ""]),
+                ("go.bat", "for %%f in (*.exe) do del %%f\nfor %%f in (*.exe) do start %%f", ["", ""]),
+                ("go.bat", "powershell -win hidden -exe bypass -Version 2 -c a.exe", ["started", ""]),
+                ("go.bat", "powershell -of text /nop a.exe -x", ["started", ""]),
                 ("go.ps1", "$x.Create('a.exe')", ["?", ""]),
                 ("go.ps1", "([wmiclass]'Win32_Process').Create('a.exe')", ["started", ""]),
+                ("go.js", "var f = new ActiveXObject('Scripting.FileSystemObject'); f.MoveFile('a.exe','b.exe');"
+                          "s.Run('a.exe');s.Run('b.exe');", ["", ""], (made, b"MZ")),
                 ("go.js", 'while (n) WScript.Quit();\ns.Run("a.exe");', ["?", ""])):
-            with self.subTest(script=script):
-                self.assertEqual(self.followed(name, script, here, below), expected)
+            with self.subTest(script=script[:100]):
+                self.assertEqual(self.followed(name, script, here, below, created=created), expected)
+
+    def test_direct_certutil_and_script_deletion_of_the_sample(self):
+        io = unpack_win32io.Win32IO(self.mu, 8, Start.first(b"MZ", "sample.exe"), 0x140000000, {})
+        source = ntpath.join(io.cwd, "source.txt")
+        io.disk[source.casefold()] = {"path": source, "data": b"TVo="}
+        io.note_started("certutil -decode source.txt next.exe", cwd=io.cwd)
+        self.assertEqual(io.created("next.exe")["data"], b"MZ")
+        io.note_started(f'cmd /c del "{io.program}" && "{io.program}"')
+        self.assertFalse(io.restarts)
+        self.assertIs(io.process_file(io.program), io.own_file)
+        io.note_started("cmd /c " + "echo x&" * 2000 + "next.exe")
+        self.assertIn(("cmd was not read to its end", io.cwd), io.unresolved_launches)
 
     def test_scripts_cannot_make_the_analysis_endless(self):
         """Text that doubles with every line, and hundreds of scripts that start each other."""
@@ -404,22 +466,25 @@ class SystemModelTests(unittest.TestCase):
             self.io.disk[path] = {"path": path, "data": f"C:\\t\\{number + 1}.bat".encode()}
         self.io.note_started("C:\\t\\0.bat")
         self.assertEqual(sum("launches" in item for item in self.io.disk.values()), unpack_win32io.MAX_SCRIPT_STEPS + 1)
-        self.assertIn("too long", self.io.unresolved_launches[0][0])
+        self.assertIn("was not read to its end", self.io.unresolved_launches[0][0])
 
     def test_oversized_scripts_stay_within_one_budget(self):
         """What asks for too much is unknown, and what follows it is still read, or the script is marked as cut."""
         start = "\nStart-Process a.exe"
-        for kind, text, cut in (
-                ("ps1", "$a = 'xxxxxxxx'\n" + "$a = [IO.Path]::Combine($a, $a)\n" * 60 + start, False),
-                ("ps1", "$a = [Text.Encoding]::ASCII.GetString(2000000000)" + start, False),
-                ("ps1", "$a = " + "@{x=" * 3000 + "1" + "}" * 3000 + start, False),
-                ("js", "\\'" * 60000 + "\ns.Run('a.exe');", False),
-                ("vbs", "".join(f"Sub P{i}\n" + f"P{i + 1}\n" * 900 + "End Sub\n" for i in range(3)) + "Sub P3\nEnd Sub\nP0", True),
-                ("bat", "set x=" + "y" * 8000 + "\n" + "".join(f"set a{i}=%x%\n" for i in range(4000)), True)):
+        for kind, text, cut, starts in (
+                ("ps1", "$a = 'xxxxxxxx'\n" + "$a = [IO.Path]::Combine($a, $a)\n" * 60 + start, False, True),
+                ("ps1", "$a = [Text.Encoding]::ASCII.GetString(2000000000)" + start, False, True),
+                ("ps1", "$a = " + "@{x=" * 3000 + "1" + "}" * 3000 + start, True, True),
+                ("ps1", "echo x;" * 5000 + start, True, False),
+                ("js", "\\'" * 60000 + "\ns.Run('a.exe');", False, True),
+                ("vbs", "".join(f"Sub P{i}\n" + f"P{i + 1}\n" * 900 + "End Sub\n" for i in range(3)) + "Sub P3\nEnd Sub\nP0",
+                 True, False),
+                ("bat", "echo x&" * 5000 + "a.exe", True, False),
+                ("bat", "set x=" + "y" * 8000 + "\n" + "".join(f"set a{i}=%x%\n" for i in range(4000)), True, False)):
             with self.subTest(text=text[:40]):
                 world = World()
                 steps = [part for part, doubtful, _ in script_contexts(f"C:\\go.{kind}", text.encode(), world) if not doubtful]
-                self.assertEqual((world.cut, "a.exe" in "".join(steps)), (cut, not cut))
+                self.assertEqual((world.cut, "a.exe" in "".join(steps)), (cut, starts))
 
     def test_critical_section_tracks_recursion(self):
         self.mu.mem_write(BUFFER, b"\xcc" * 40)

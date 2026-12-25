@@ -281,7 +281,8 @@ def _damaged_pe(raw):
 def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), others=(), journal=None):
     """Dump PE images and executed shellcode from memory the sample allocated.
 
-    `blocks` are the allocations of the sample, with the last contents of those that it freed.
+    `blocks` are the allocations of the sample, with the last contents of those that it freed. One with a start
+    address holds what was there when code first ran in it. Code that decodes itself has other contents later.
     `captured` lists (origin, address, bytes, launch evidence) for payloads seen on their way out, with
     a file name instead of an address for files.
     `others` lists (label, address, size, bytes at load time) for the heap, the stack and the image itself.
@@ -315,7 +316,7 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
         add(blob, va, "pe" if blob[:2] == b"MZ" else "file" if isinstance(va, str) else "shellcode", origin, started)
     rebuilt = {item["va"]: digest for digest, item in found.items()
                if item["kind"] == "pe" and item["origin"].startswith("program started from memory")}
-    for block in blocks:
+    for block in sorted(blocks, key=lambda block: block.start is None):
         base, size, raw = block.base, block.size, block.contents
         if raw is None:
             try:
@@ -326,14 +327,18 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
         hit = next((va for va in exec_hits if base <= va < base + size), None)
         for offset, blob, layout in find_pes(raw, address=base):
             known = True
+            started = block.start is not None and base + offset <= block.start < base + offset + len(blob)
             original = found.get(rebuilt.get(base + offset)) if layout == "loaded image" else None
+            if original is not None and started and original["run"] != "started":
+                original = None  # The start belongs to these contents, not to those that were there before.
             identity = image_identity(blob) if original is not None else None
             if (identity is not None and identity == image_identity(original["blob"]) and
                     changes_since_loading(original["blob"], blob, ignore_bss=True) is not None):
                 original["copies"].append("loaded image in memory")
                 continue
-            add(blob, base + offset, "pe", layout + " in memory",
-                 hit is not None and base + offset <= hit < base + offset + len(blob))
+            add(blob, base + offset, "pe", layout + " in memory", started)
+            if started or block.start is not None and base + offset not in rebuilt:
+                rebuilt[base + offset] = sha256(blob).hexdigest()
         trimmed = raw.rstrip(b"\0")
         damaged = None if known else _damaged_pe(raw)
         if damaged is not None:

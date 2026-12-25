@@ -160,8 +160,8 @@ def _checkpoint(folder, result, command, prefer_later):
     if isinstance(result, NothingUnpacked):
         record = {"nothing": str(result), "details": result.details}
     else:
-        _, rebuilt, oep, artifacts, details = result
-        record = {"oep": oep, "artifacts": artifacts, "details": details, "rebuilt": rebuilt is not None}
+        _, _, oep, artifacts, details = result
+        record = {"oep": oep, "artifacts": artifacts, "details": details}
     atomic_write(folder / "result.json", json.dumps(dict(record, command=command, prefer_later=prefer_later)).encode("utf-8"))
 
 
@@ -184,7 +184,7 @@ def _read_run(folder, data, ending):
         details = {key: saved[key] for key in ("arch", "behavior", "oep_reason", "started_files") if key in saved}
         details.update(ended=ending, dumped_payloads=present(saved.get("carved_payloads", ())),
                        payloads_left_out=saved.get("carving_missed", saved["payloads_left_out"]))
-        record = {"details": details, "command": saved["command"], "prefer_later": False, "rebuilt": saved.get("rebuilt", False),
+        record = {"details": details, "command": saved["command"], "prefer_later": False,
                   "oep": saved.get("oep") if image else None,
                   "artifacts": [item for item in saved.get("artifacts", ()) if (folder / item["name"]).is_file()]}
     details = record["details"]
@@ -195,7 +195,9 @@ def _read_run(folder, data, ending):
         details["dumped_payloads"] = details.get("dumped_payloads") or present(saved.get("carved_payloads", ()))
         _gather(details, folder, [(folder, details), (early, {"dumped_payloads": saved["dumped_payloads"]})], data)
         if details["dumped_payloads"] and record.pop("nothing", None) is not None:
-            record.update(rebuilt=False, oep=None, artifacts=[])
+            record.update(oep=None, artifacts=[])
+    # The rename commits the whole file, even if the process died before the next journal record.
+    record["rebuilt"] = (folder / "rebuilt.exe").is_file()
     shutil.rmtree(early, ignore_errors=True)
     for temporary in list(folder.rglob(ATOMIC_DIR)):
         shutil.rmtree(temporary, ignore_errors=True)  # A write that the end of the process cut off.

@@ -292,6 +292,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.top_filter = 0
         self._init_desktop()
         self._init_basics()
+        self._init_runtime()
         self._init_resources()
         self.tracing = None
         self._layout()
@@ -303,7 +304,6 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.crypto = CryptoApi(self.mu, 4, self.win32, lambda address: self._text(address, False))
         self.win32.clock = lambda: self.tick
         self._init_processes()
-        self._init_runtime()
         self._init_decoders()
         self._init_files()
         self.win32.console = pe.subsystem == 3
@@ -387,6 +387,10 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             self.mu.mem_write(address, BREAKPOINT_CODE)
         elif export in ("_iob", "__initenv", "_environ", "_fmode", "_commode", "_adjust_fdiv"):
             self._w32(address, 0, 0, 0, 0)
+        elif export == "__mb_cur_max":
+            self._w32(address, 1)
+        elif export in ("_pctype", "_pwctype"):
+            self._w32(address, self.crt_pctype_func(None))
 
     def _system(self, export_names):
         mu = self.mu

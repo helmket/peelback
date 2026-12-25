@@ -882,6 +882,7 @@ class _Sandbox(Loader64):
             "next_dyn": base + text_rva + next_non_zw_slot * 16, "raw_bytes": bytes(full_img), "real_dll": False,
         }
         self.dll_modules[dll_name.lower()] = mod
+        self._export_data(mod, exports_map)
         self._add_ldr_entry(base, image_size, base + text_rva, f"C:\\Windows\\System32\\{dll_name}", dll_name)
         return mod
 
@@ -898,6 +899,7 @@ class _Sandbox(Loader64):
         mod["exports"][name] = va
         self.trap_to_api[va] = (mod["name"], name)
         self.all_exports_va[va] = (mod["name"], name)
+        self._export_data(mod, (name,))
         return va
 
     def _watch_block(self, base, size):

@@ -1,6 +1,7 @@
 """The Windows functions that both emulators share, asked by a real program."""
 
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,8 +14,10 @@ import unpack_unicorn
 from unpack import PE
 from unpack_carve import find_pes, load_image
 from unpack_loader import Child
+from unpack_memory import Block
 from unpack_start import Launch, Start
 from unpack_system import WindowsBasics
+from unpack_unicorn_ext import carve_dynamic_payloads
 from unpack_x86 import SCOPES, Sandbox32
 
 HERE = Path(__file__).resolve().parent / "packers"
@@ -64,11 +67,97 @@ class EvidenceTests(unittest.TestCase):
         child, base = Child("child.exe", 50000), 0x100000
         image = load_image(self.data) + bytes(0x1000)
         child.allocate(base, len(image))
-        child.starts.append(base + self.pe.image_size)
-        for expected in ("uncertain", True):
-            _, _, blob, run = next(self.box._child_payloads(child, base, image))
+        child.write(base, image)
+        self.box._add_child(child)
+        for rva, expected in ((self.pe.image_size, "uncertain"), (self.pe.entry_rva, True)):
+            self.box._child_start(child, base + rva)
+            _, _, blob, run = next(iter(self.box.collect_children()))
             self.assertEqual((run, PE.parse(blob).entry_rva), (expected, self.pe.entry_rva))
-            child.starts.append(base + self.pe.entry_rva)
+
+    def test_execution_evidence_belongs_to_the_bytes_that_were_runnable(self):
+        from unicorn import UC_ARCH_X86, UC_MODE_64, Uc
+        from tests.test_recovery import build_pe, CODE, DATA
+
+        for wide in (False, True):
+            for mode in ("thread", "context", "apc"):
+                with self.subTest(wide=wide, mode=mode):
+                    def program(byte):
+                        return build_pe([(b".text", 0x1000, byte * 0x600, CODE), (b".data", 0x2000, b"x" * 0x200, DATA)], wide)
+
+                    first, second = program(b"A"), program(b"B")
+                    pe, start = PE.parse(first), Start.first(first, "parent.exe")
+                    box = (unpack_unicorn._Sandbox(Uc(UC_ARCH_X86, UC_MODE_64), first, pe, start) if wide else
+                           Sandbox32(first, pe, start, unpack_unicorn.BASE_DLL_EXPORTS))
+                    child = Child("child.exe", 50000, pointer_size=box.PTR)
+                    process, _ = box._add_child(child)
+                    base = child.allocate(0, pe.image_size)
+                    entry = base + pe.entry_rva
+                    source = box._heap(len(first))
+                    box.mu.mem_write(source, first)
+                    self.assertTrue(box._write_child(process, base, source, len(first), 0))
+                    thread = box.api_CreateRemoteThread((process, 0, 0, entry if mode == "thread" else 0, 0, 4))
+                    if mode == "context":
+                        size, flags, _, _, ip, _, _ = box.CONTEXTS[box.PTR]
+                        context = bytearray(size)
+                        struct.pack_into("<I", context, flags, 1)
+                        context[ip:ip + box.PTR] = entry.to_bytes(box.PTR, "little")
+                        box.mu.mem_write(source, bytes(context))
+                        self.assertTrue(box.api_SetThreadContext((thread, source)))
+                    elif mode == "apc":
+                        self.assertTrue(box.api_QueueUserAPC((entry, thread, 0)))
+
+                    box.mu.mem_write(source, second)
+                    self.assertTrue(box._write_child(process, base, source, len(second), 0))
+                    if mode == "context":
+                        # Loading and a small change to writable data preserve the original file's evidence.
+                        self.assertTrue(child.write(base, load_image(second, base)))
+                        self.assertTrue(child.write(base + 0x2000, b"y"))
+                    self.assertFalse(any(run for _, _, _, run in box.collect_children()))
+                    self.assertEqual(box.api_ResumeThread((thread,)), 1)
+                    self.assertTrue(child.write(base, bytes(pe.headers_size)))
+                    self.assertEqual(box.api_VirtualFreeEx((process, base, 0, 0x8000)), 1)
+                    self.assertEqual(child.allocate(base, pe.image_size), base)
+                    self.assertTrue(child.write(base, first))
+                    self.assertEqual([(blob, run) for _, _, blob, run in box.collect_children() if run], [(second, True)])
+
+                    section = box._new_section(None, pe.image_size, False)
+                    local = box._section_view(section, 0, 0, pe.image_size, 0x40)
+                    remote = box._section_view(section, 0, 0, pe.image_size, 4, child)
+                    self.assertTrue(local and remote)
+                    self.assertEqual(box._section_view(section, remote, 0, pe.image_size, 4, child), 0)
+                    box.mu.mem_write(local, load_image(second, local))
+                    box._child_start(child, remote + pe.entry_rva)
+                    self.assertTrue(box.api_UnmapViewOfFile2((process, remote)))
+                    self.assertEqual(box._section_view(section, remote, 0, pe.image_size, 4, child), remote)
+                    self.assertEqual([run for _, address, _, run in box.collect_children() if address == remote], [True, None])
+                    box._execution_span(local, local + pe.entry_rva)
+                    self.assertTrue(box.api_UnmapViewOfFile((local,)))
+                    self.assertEqual(box._allocate(pe.image_size, local), local)
+                    box.mu.mem_write(local, load_image(first, local))
+                    snapshots = [block for block in box._payload_blocks() if getattr(block, "start", None) is not None]
+                    self.assertEqual([(block.start, block.contents[pe.entry_rva]) for block in snapshots],
+                                     [(local + pe.entry_rva, ord("B"))])
+
+    def test_carver_keeps_started_image_snapshot_and_decoded_shellcode(self):
+        from tests.test_recovery import PROGRAM, load
+
+        image = load(PROGRAM)
+        changed = image[:0x2000] + b"changed!" + image[0x2008:]
+        base, entry = 0x100000, PE.parse(PROGRAM).entry_rva
+        with tempfile.TemporaryDirectory() as folder:
+            found, missed = carve_dynamic_payloads(
+                None, [Block(base, len(image), contents=changed), Block(base, len(image), contents=image, start=base + entry)],
+                (base + entry,), Path(folder))
+            self.assertEqual(missed, 0)
+            item, = found
+            self.assertTrue(item["started"])
+
+            first, second = b"encoded shellcode", b"decoded shellcode"
+            found, missed = carve_dynamic_payloads(
+                None, [Block(base, len(first), contents=first, start=base), Block(base, len(second), contents=second)],
+                [base], Path(folder))
+            self.assertEqual(missed, 0)
+            self.assertEqual({(Path(folder) / item["path"]).read_bytes() for item in found}, {first, second})
 
     def test_a_prefixed_file_survives_reuse_with_its_zero_padding(self):
         box, data = self.box, b"size" + self.data
@@ -193,7 +282,7 @@ class SystemTests(unittest.TestCase):
                 details = unpack_unicorn.run_unicorn_unpack(data, PE.parse(data), Start.first(data, "system.exe"),
                                                             Path(folder) / "out", 30, None)[4]
                 self.assertEqual(details["ended"], "exit")
-                self.assertEqual(details["behavior"]["printed"], ["320 checks, 0 wrong"])
+                self.assertEqual(details["behavior"]["printed"], ["325 checks, 0 wrong"])
                 self.assertFalse(details["behavior"]["processes"][0]["code_started"])
                 # The questions open system DLLs. A copy of one is no program that the asker carried.
                 self.assertEqual([item["origin"] for item in details["dumped_payloads"] if item["kind"] == "pe"], [])

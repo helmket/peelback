@@ -1078,6 +1078,7 @@ static void runtime(void)
     int first = 0, second = 0;
     unsigned char bytes[2];
     int (__cdecl *scan)(const char *, const char *, ...);
+    const unsigned short *kinds;
 
     CHECK(sprintf(text, "%-5s|%05d|%#x|%c|%.2s|%5.1f", "ab", 42, 255, 'z', "xyz", 2.25) == 27);
     CHECK(!strcmp(text, "ab   |00042|0xff|z|xy|  2.2") || !strcmp(text, "ab   |00042|0xff|z|xy|  2.3"));
@@ -1101,6 +1102,17 @@ static void runtime(void)
     CHECK(mbrtowc(wide, "ab", 2, NULL) == 1 && wide[0] == 'a' && mbrtowc(wide, "", 1, NULL) == 0);
     CHECK(((u_short(WINAPI *)(u_short))GetProcAddress(LoadLibraryA("ws2_32.dll"), "htons"))(0x1234) == 0x3412);
     CHECK(((u_short(WINAPI *)(u_short))GetProcAddress(LoadLibraryA("ws2_32.dll"), MAKEINTRESOURCEA(9)))(0x1234) == 0x3412);
+    CHECK(*(int *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "__mb_cur_max") == 1);
+    kinds = *(const unsigned short **)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "_pctype");
+    CHECK((kinds['A'] & 0x103) && (kinds['7'] & 4) && (kinds[' '] & 8) && !(kinds['x'] & 0x84) && !kinds[-1]);
+    CHECK(((int (__cdecl *)(int, int))GetProcAddress(GetModuleHandleA("msvcrt.dll"), "_isctype"))('f', 0x80));
+#ifndef _WIN64
+    CHECK(*((int *(__cdecl *)(void))GetProcAddress(GetModuleHandleA("msvcrt.dll"), "__p___mb_cur_max"))() == 1);
+    CHECK(((void *(__cdecl *)(void))GetProcAddress(GetModuleHandleA("msvcrt.dll"), "__p__iob"))());
+#else
+    CHECK(((void *(__cdecl *)(void))GetProcAddress(GetModuleHandleA("msvcrt.dll"), "__iob_func"))());
+    CHECK(((int (__cdecl *)(void))GetProcAddress(GetModuleHandleA("msvcrt.dll"), "___mb_cur_max_func"))() == 1);
+#endif
     srand(1);
     CHECK(rand() == 41 && rand() == 18467 && rand() == 6334);
 }

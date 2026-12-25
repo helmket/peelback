@@ -33,7 +33,9 @@ from unpack_start import Launch, Start, WRITTEN_TO
 from unpack_triage import encoded_managed_resource, loader_signs, packing_signs, parse_pe_imports
 from unpack_loader import Child
 from unpack_memory import Block
-from unpack_unicorn_ext import ATOMIC_DIR, BackendLog, HOST_DEADLINE, HostDeadline, PayloadJournal, _read_cstr, _read_wstr, carve_dynamic_payloads
+from unpack_unicorn_ext import (
+    ATOMIC_DIR, BackendLog, HOST_DEADLINE, HostDeadline, PayloadJournal, _read_cstr, _read_wstr, atomic_write, carve_dynamic_payloads,
+)
 from unpack_wincrypt import Aes, Rc4, hash_guest
 
 CODE, DATA, WRITABLE_CODE = 0x60000020, 0xC0000040, 0xE0000020
@@ -710,6 +712,45 @@ class EmulatedLayerTests(unittest.TestCase):
         self.assertEqual((len(runs), report["status"], "layers" in report, "final_result" in report),
                          (2, "sections-recovered", False, False))
 
+    def test_reconstructing_imports_does_not_create_a_second_layer(self):
+        fixture = ImportTests()
+        clean = fixture.program(list(fixture.APIS))
+        runs = []
+
+        def emulate(data, pe, name, folder, *_):
+            runs.append(data)
+            if data == self.PACKED:
+                return self.restored(data, folder)[0], clean, 0x1000, [], {}
+            folder.mkdir(parents=True)
+            mapped = load(data)
+            (folder / "unpacked.bin").write_bytes(mapped)
+            rebuilt, _ = rebuild_with_imports(mapped, pe, pe.entry_rva, fixture.APIS, original=data)
+            self.assertIn(".iatfix", [section.name for section in PE.parse(rebuilt).sections])
+            return mapped, rebuilt, pe.entry_rva, [], {}
+
+        report = self.report(self.PACKED, emulate)
+        self.assertEqual(runs, [self.PACKED, clean])
+        self.assertNotIn("layers", report)
+
+    def test_a_second_same_entry_rebuild_is_kept_when_code_changes(self):
+        runs = []
+
+        def emulate(data, pe, name, folder, *_):
+            folder.mkdir(parents=True)
+            image = bytearray(load(data))
+            image[pe.entry_rva] = 0x22 if runs else 0x11
+            mapped = bytes(image)
+            (folder / "unpacked.bin").write_bytes(mapped)
+            rebuilt = pe_at(mapped, mapped=True)[0]
+            runs.append(sha256(rebuilt).hexdigest())
+            return mapped, rebuilt, pe.entry_rva, [], {}
+
+        report = self.report(self.PACKED, emulate)
+        layers = report["layers"]
+        self.assertEqual(len(runs), 3)
+        self.assertEqual(len(layers), 2)
+        self.assertEqual(report["final_result"]["sha256"], runs[1])
+
     def test_a_program_that_copies_itself_is_not_a_loader(self):
         def emulate(data, pe, name, folder, *_):
             folder.mkdir(parents=True)
@@ -890,7 +931,7 @@ class EmulatorTests(unittest.TestCase):
         memory = SimpleNamespace(mem_read=lambda address, size: image[address - 0x10000:][:size])
         with tempfile.TemporaryDirectory() as folder:
             saved, missed = carve_dynamic_payloads(
-                memory, [Block(0x10000, len(image))], [0x11000], Path(folder),
+                memory, [Block(0x10000, len(image), start=0x11000)], [0x11000], Path(folder),
                 captured=[*captured, ("written by a.exe", "run.exe", PROGRAM, True)])
             self.assertEqual((Path(folder) / saved[0]["path"]).read_bytes(), PROGRAM)
         self.assertEqual([item["origin"] for item in saved if item.get("started")],
@@ -910,6 +951,33 @@ class EmulatorTests(unittest.TestCase):
             record = unpack_child._read_run(path, b"sample", "crash")
             item, = record["details"]["dumped_payloads"]
             self.assertEqual((path / item["path"]).read_bytes(), current)
+
+    @unittest.skipUnless(unpack_child.METHOD == "fork", "the patched emulator only reaches a forked process")
+    def test_a_rebuilt_file_left_before_the_journal_is_recovered(self):
+        def emulate(data, pe, start, path, **_):
+            journal = PayloadJournal(path / "early", "x86", start.command)
+            journal.publish({"oep": pe.entry_rva})
+            atomic_write(path / "unpacked.bin", load(data))
+            atomic_write(path / "rebuilt.exe", PROGRAM)
+            atomic_write(path / "dumped/orphan.bin", b"payload")
+            atomic_write(path / "unpacked.meta", b"metadata")
+            atomic_write(path / "backend.log", b"log")
+            (path / ATOMIC_DIR).mkdir()
+            (path / ATOMIC_DIR / "partial").write_bytes(b"partial")
+            os._exit(1)
+
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn.run_unicorn_unpack", emulate):
+            path = Path(folder)
+            pe = PE.parse(PROGRAM)
+            image, rebuilt, oep, artifacts, details = unpack_child.run_unicorn(pe, Start.first(PROGRAM, "a.exe"), path, 5)
+            self.assertEqual((rebuilt, oep), (PROGRAM, pe.entry_rva))
+            self.assertIn("exit code 1", details["emulator_error"])
+            warnings = []
+            unpack.fit_emulator_output(path, [], artifacts, len(image) + 50, 3, warnings)
+            self.assertEqual({item["name"] for item in artifacts}, {"unpacked.bin", "unpacked.meta", "backend.log"})
+            self.assertEqual({item.relative_to(path).as_posix() for item in path.rglob("*") if item.is_file()},
+                             {item["name"] for item in artifacts})
+            self.assertIn("dumped/orphan.bin", warnings[0])
 
     def test_an_unfinished_run_keeps_each_file_as_it_was_last(self):
         with tempfile.TemporaryDirectory() as folder:

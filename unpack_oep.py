@@ -273,8 +273,6 @@ def recover_run(box, execute, destination, started, deadline=None):
         rebuilt, iat = attempt(rebuild, default=(None, iat))
         if rebuilt is not None:
             rebuilt = attempt(save, "rebuilt.exe", rebuilt)
-            if rebuilt is not None:
-                attempt(journal.publish, {"rebuilt": True, "artifacts": artifacts})
     if rebuilt is None and not dumped and not image_saved:
         attempt(save_log)
         if details.get("ended") == "time":

@@ -452,3 +452,32 @@ def changes_since_loading(file, image, *, ignore_bss=False):
             return None
         total += changed
     return total
+
+
+def repeats_loaded_image(data, pe, mapped):
+    """Compare the observed sections before the rebuilder can change their file layout or imports."""
+    info = _headers(data, 0)
+    if info is None or len(mapped) < pe.image_size:
+        return False
+    mapped_info = _headers(mapped, 0)
+    if mapped_info is not None and image_identity(data) != image_identity(mapped):
+        return False
+    try:
+        base = preferred_base(mapped) if mapped_info is not None else pe.image_base
+        loaded = bytearray(load_image(data, base))
+        slots = _import_slots(loaded, info)
+    except struct.error:
+        return False
+    before, after = (_without(view, slots) for view in (loaded, bytearray(mapped)))
+    for section in pe.sections:
+        start = section.rva
+        end = min(start + (section.virtual_size or section.raw_size), pe.image_size)
+        one, other = before[start:end], after[start:end]
+        if one == other:
+            continue
+        if not section.flags & 0x80000000 or start <= pe.entry_rva < end:
+            return False
+        changed = (int.from_bytes(one, "little") ^ int.from_bytes(other, "little")).to_bytes(end - start, "little")
+        if len(changed) - changed.count(0) > len(changed) * MAX_DRIFT:
+            return False
+    return True
