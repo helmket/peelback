@@ -25,7 +25,7 @@ import unpack_diff
 import unpack_integrity
 import unpack_session
 import unpack_dotnet
-from unpack_carve import changes_since_loading, find_pes, image_identity, is_itself, LOADED_ORIGINS, same_program
+from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_itself, LOADED_ORIGINS, same_program
 import unpack_child
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
@@ -787,15 +787,23 @@ def overlay_payloads(overlay, saved, budget):
 def member_payloads(wrapper, kind, stage):
     """The programs among the files of a PyInstaller or ASAR archive. Libraries belong to its runtime."""
     label = {"asar": "ASAR", "pyinstaller": "PyInstaller"}[kind]
+    files, disk = [], {}
     for item in wrapper["items"]:
         saved = f"wrappers/{kind}/{item['path']}"
         blob = (stage / saved).read_bytes()
+        path = Start.archive_path(item["name"]) if not item.get("incomplete") else ""
+        if path:
+            disk[path.casefold()] = Start.archive_file(path, blob)
+        if blob.startswith(b"MZ"):
+            files.append((item, blob, path, saved))
+    for item, blob, path, saved in files:
         try:
             library = PE.parse(blob).is_dll
         except FormatError:
             continue
         if not library:
-            yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved)
+            yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved,
+                          start=Start.archive_member(blob, path, disk))
 
 
 def folder_size(folder):
@@ -810,6 +818,33 @@ def is_released_code(item, suspected=True):
     """
     return bool(item.get("started") or item.get("scheduled")) or item["kind"] != "file" and (
         suspected or not item["origin"].startswith(WRITTEN_TO))
+
+
+def fit_emulator_output(folder, payloads, artifacts, room, files, warnings):
+    """Keep released files first when the emulator used more than its share of the output."""
+    paths = {item["path"]: item for item in payloads}
+    ordered = sorted(payloads, key=lambda item: (not item.get("started"), not item.get("scheduled")))
+    names = [item["path"] for item in ordered] + ["unpacked.bin", "unpacked.meta", "network.json", "backend.log"]
+    omitted = []
+    for name in names:
+        path = folder / name
+        if not path.is_file():
+            if name in paths:
+                paths[name]["retained"] = False
+                warnings.append(f"The emulator recorded {name} but its file is missing.")
+            continue
+        size = path.stat().st_size
+        if size <= room and files > 0:
+            room -= size
+            files -= 1
+        else:
+            omitted.append(name)
+            path.unlink()
+            if name in paths:
+                paths[name]["retained"] = False
+    if omitted:
+        warnings.append(f"Emulator files left out because of the output limit: {', '.join(omitted)}")
+    artifacts[:] = [item for item in artifacts if (folder / item["name"]).is_file()]
 
 
 def program_name(stem, data):
@@ -987,9 +1022,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     if uni_record is not None and uni_record["status"] == "pending":
         uni_record["input_sha256"] = digest
         started = time.monotonic()
+        room, files = output.left(), output.members_left()
+        uni_dir = stage / "backends" / "unicorn"
         try:
             uni_timeout = min(opts.backend_timeout, emulate) if automatic else opts.backend_timeout
-            uni_dir = stage / "backends" / "unicorn"
             u_mapped, u_rebuilt, u_oep, u_artifacts, u_extra = unpack_child.run_unicorn(
                 original, start, uni_dir, uni_timeout, opts.sys32
             )
@@ -1000,12 +1036,17 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             else:
                 uni_record.update(status="failed", error=fault_details.get("emulator_error") or str(exc))
             uni_record.update({k: v for k, v in fault_details.items() if v and k != "started_files"})
+            fit_emulator_output(uni_dir, [], [], room, files, warnings)
         except RuntimeError as exc:
             uni_record.update(status="failed", error=str(exc))
         else:
             if reopened and u_oep == original.entry_rva:
                 u_rebuilt = None  # What the packer left behind ran again and led to the same program.
             uni_record.update(status="completed", artifacts=u_artifacts)
+            if u_extra.get("ended") == "time":
+                uni_record["reason"] = "Unicorn emulation reached its time limit"
+            if u_extra.get("emulator_error"):
+                warnings.append(u_extra["emulator_error"])
             if u_oep is not None:
                 uni_record["oep_rva"] = u_oep
             for k in ("arch", "ended", "emulator_error", "exit_code", "exports_run", "oep_reason", "import_source", "resolved_redirects", "veh_handlers", "veh_dispatches", "anti_checks", "unimplemented_apis", "model_errors", "threads_executed",
@@ -1015,7 +1056,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             uni_dumped_payloads, started_files = u_extra.get("dumped_payloads") or [], u_extra.get("started_files") or []
             for item in list(uni_dumped_payloads):
                 dumped = uni_dir / item["path"]
-                if item["kind"] != "pe":
+                if item["kind"] != "pe" or not dumped.is_file():
                     continue
                 blob = dumped.read_bytes()
                 if is_itself(blob, item["origin"], data):
@@ -1026,11 +1067,14 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                         disk_file["data"].startswith(blob) for disk_file in start.disk.values()):
                     dumped.unlink()
                     uni_dumped_payloads.remove(item)
-            if not uni_dumped_payloads:
-                uni_record.pop("dumped_payloads", None)
+            fit_emulator_output(uni_dir, uni_dumped_payloads, u_artifacts, room, files, warnings)
+            if not any(item.get("retained") is not False for item in uni_dumped_payloads):
+                if not uni_dumped_payloads:
+                    uni_record.pop("dumped_payloads", None)
                 if u_rebuilt is None:
-                    reason = "The program only released copies of itself" if uni_record.get("copies_itself") else (
-                        "The program released no new payloads")
+                    reason = ("The released payloads did not fit the output limit" if uni_dumped_payloads else
+                              "The program only released copies of itself" if uni_record.get("copies_itself") else
+                              "The program released no new payloads")
                     if uni_record.get("emulator_error"):
                         uni_record.update(status="failed", error=uni_record["emulator_error"])
                     else:
@@ -1078,7 +1122,9 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                            if PACKER_SCRATCH_SECTIONS.get(r.section.lower()) in names]
         if emu_recovered:
             recovered = [(region, emu_origin, blob) for region, _, blob in recovered]
-            image_record = {"sha256": sha256(dump_data).hexdigest(), "path": f"backends/{emu_origin}/unpacked.bin"}
+            image_record = {"sha256": sha256(dump_data).hexdigest()}
+            if dump.is_file():
+                image_record["path"] = f"backends/{emu_origin}/unpacked.bin"
         else:
             image_record = {"sha256": sha256(dump_data).hexdigest()}
         entry_val = (vmp_record["oep_rva"] if vmp_recovered else
@@ -1094,7 +1140,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             try:
                 rebuilt_bytes = (u_rebuilt if unicorn_recovered and u_rebuilt is not None
                                  else unpack_triage.rebuild_pe_image(dump_data, pe, oep_rva=entry_val))
-                if unicorn_recovered and len(rebuilt_bytes) + len(appended) > output.left():
+                if (unicorn_recovered and "path" in report["analysis_image"] and
+                        output.left() < len(rebuilt_bytes) <= output.left() + len(dump_data)):
                     (stage / report["analysis_image"].pop("path")).unlink()
                     uni_record["artifacts"] = [item for item in uni_record["artifacts"] if item["name"] != "unpacked.bin"]
                     warnings.append("The memory image was left out because of the output limit. The rebuilt file has the same data.")
@@ -1367,7 +1414,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             if "path" in item:
                 found.append(Payload(Path(item["path"]).name, "compressed resource", (stage / item["path"]).read_bytes()))
         # A complete file beats an image that the loader has already changed.
-        released = sorted(uni_dumped_payloads, key=lambda item: item["origin"].startswith(LOADED_ORIGINS))
+        released = sorted((item for item in uni_dumped_payloads if item.get("retained") is not False),
+                          key=lambda item: item["origin"].startswith(LOADED_ORIGINS))
         blobs = [(stage / "backends" / "unicorn" / item["path"]).read_bytes() for item in released]
         starts = Start.of_payloads([(item["origin"], Path(item["path"]).name, blob) for item, blob in zip(released, blobs)],
                                    started_files, [(origin[len(WRITTEN_TO):], blob) for item, blob in zip(released, blobs)
@@ -1376,12 +1424,9 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                                    start.disk_for_children())
         for item, blob, begin in zip(released, blobs, starts):
             if item["kind"] in ("pe", "file"):
-                if not depth_limited:
-                    (stage / "backends" / "unicorn" / item["path"]).unlink()  # It becomes a layer of its own.
-                    item["retained"] = False
                 run = "started" if item.get("started") else begin.launch.run or ("scheduled" if item.get("scheduled") else "released")
                 origin = WRITTEN_TO + begin.program if begin.launch.run and item["origin"].startswith(WRITTEN_TO) else item["origin"]
-                found.append(Payload(begin.name, origin, blob, run, start=begin))
+                found.append(Payload(begin.name, origin, blob, run, saved="backends/unicorn/" + item["path"], start=begin))
             else:
                 found += [Payload(f"{Path(item['path']).stem}-{offset:x}.exe", f"executed memory, {method}", plain, "released")
                           for offset, plain, method, _ in unpack_decode.find_encoded(blob, budget=budget)]
@@ -1402,9 +1447,11 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
 
     report["annotations"] = unpack_triage.export_re_scripts(stage, report)
     unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None and not restored
-    released_code = dump_data is None and any(is_released_code(item, suspected) for item in uni_dumped_payloads)
+    released_code = dump_data is None and any(item.get("retained") is not False and is_released_code(item, suspected)
+                                               for item in uni_dumped_payloads)
+    payloads_omitted = any(item.get("retained") is False for item in uni_dumped_payloads)
     report["status"] = ("payload-extracted" if released_code else
-                        "partial" if report["sections_without_file_data"] or unrecovered else
+                        "partial" if report["sections_without_file_data"] or unrecovered or payloads_omitted else
                         "sections-recovered" if restored else "inspected")
     if report["status"] in ("partial", "inspected") and dump_data is None and (
             packed_score >= unpack_triage.TRY_SCORE or indicators or report["packer_candidates"] or
@@ -1517,7 +1564,8 @@ class LayerWalker:
         def evidence(target, source):
             start, prior = source.payload.start, target.payload.start
             if start and (not prior or start.launch.run and (not prior.launch.run or
-                          (RUN_RANK[source.run], -start.launch.order) > (RUN_RANK[target.run], -prior.launch.order))):
+                          (RUN_RANK[source.run], -start.launch.order) > (RUN_RANK[target.run], -prior.launch.order)) or
+                          start.launch.uncertain and not prior.launch.run and not prior.launch.uncertain):
                 target.payload = replace(target.payload, start=start.of(target.payload.data))
             target.run = max(target.run, source.run, key=RUN_RANK.get)
 
@@ -1645,6 +1693,38 @@ class LayerWalker:
         self.output_left -= sum((folder / name).stat().st_size for name in REPORT_FILES)
         self.files_left -= len(REPORT_FILES)
 
+    def archive_children(self, outputs, parent, depth, kind):
+        """Collect siblings within the extraction limits before starting any program."""
+        members, disk = [], {}
+        room = min(self.remaining, self.output_left)
+        count = min(MAX_LAYER_FILES - len(self.layers), self.files_left)
+        archive_error = None
+        try:
+            for name, blob in outputs:
+                if len(members) >= count or len(blob) > room:
+                    self.warnings.append("Archive extraction reached the layer-count or output limit.")
+                    break
+                room -= len(blob)
+                path = Start.archive_path(name)
+                members.append((name, blob, path))
+                if path:
+                    disk[path.casefold()] = Start.archive_file(path, blob)
+        except DECODER_ERRORS as exc:
+            archive_error = exc
+        finally:
+            outputs.close()
+        for name, blob, path in members:
+            if len(self.layers) >= MAX_LAYER_FILES or self.files_left <= 0 or len(blob) > min(self.remaining, self.output_left):
+                self.warnings.append("Archive extraction reached the layer-count or output limit.")
+                break
+            member_only = kind == "dotnet-bundle" and not (self.opts.recursive and managed_entry(blob))
+            start = None
+            if self.opts.recursive and blob.startswith(b"MZ") and not member_only:
+                start = Start.archive_member(blob, path, disk)
+            self.visit(blob, name, parent, depth, member_only=member_only, start=start)
+        if archive_error is not None:
+            raise archive_error
+
     def visit(self, data, name, parent=None, depth=0, forced=None, *, member_only=False, origin=None, run=None, saved=None,
               start=None):
         """Add one layer, analyze it, and follow what it contains. Returns its entry in the manifest.
@@ -1662,12 +1742,18 @@ class LayerWalker:
             entry["origin"] = origin
         if run:
             entry["run"] = run
+        if start and start.launch.uncertain and run not in ("started", "scheduled"):
+            entry["launch_uncertain"] = True
         if data.startswith(b"MZ"):
             entry["executable"] = True
+            if kind in ("pe", "upx") and is_dll(data):
+                entry["dll"] = True
         self.layers.append(entry)
         prior = self.seen.get(digest)
         # A program can do something else when it gets other arguments or finds other files.
-        states = {way.state() for way in (start, *start.others)} if start and start.launch.run else {None}
+        archive_member = parent is not None and (self.layers[parent]["format"] in ARCHIVE_FORMATS or
+                                                 origin in ("file in the PyInstaller archive", "file in the ASAR archive"))
+        states = {way.state() for way in (start, *start.others)} if start and (start.launch.run or archive_member) else {None}
         analyzed = self.starts.setdefault(digest, set())
         if prior is not None and (states <= analyzed | {None} or kind not in ("pe", "upx") or len(analyzed) >= MAX_STARTS):
             entry.update(status="duplicate", duplicate_of=prior["id"])
@@ -1722,11 +1808,12 @@ class LayerWalker:
             return entry
 
         warnings_before = len(self.warnings)
-        children = 0
+        before = len(self.layers)
         try:
             if kind in ARCHIVE_FORMATS:
                 outputs = archive_members(data, kind, limit, self.password, self.warnings,
                                           self.opts.libarchive)
+                self.archive_children(outputs, layer_id, depth + 1, kind)
             else:
                 if kind == "upx":
                     plain = upx_decode(data, self.opts.upx, limit)
@@ -1742,20 +1829,12 @@ class LayerWalker:
                 filename = "decoded.bin"
                 if kind in ("upx", "gzexe"):
                     filename = program_name("unpacked", plain) if valid_pe(plain) else "unpacked.bin"
-                outputs = iter([(filename, plain)])
-            try:
-                for child_name, blob in outputs:
-                    if len(self.layers) >= MAX_LAYER_FILES or self.files_left <= 0 or len(blob) > min(self.remaining, self.output_left):
-                        self.warnings.append(f"Layer-count or output limit reached inside {name}. Some contents were not saved.")
-                        break
+                if len(self.layers) >= MAX_LAYER_FILES or self.files_left <= 0 or len(plain) > min(self.remaining, self.output_left):
+                    self.warnings.append(f"Layer-count or output limit reached inside {name}. Some contents were not saved.")
+                else:
                     # What UPX packed is the same program, so it begins the same way.
-                    self.visit(blob, child_name, layer_id, depth + 1,
-                               member_only=kind == "dotnet-bundle" and not (self.opts.recursive and managed_entry(blob)),
-                               start=(start or Start.first(data, name)).of(blob) if kind == "upx" else None)
-                    children += 1
-            finally:
-                if kind in ARCHIVE_FORMATS:
-                    outputs.close()
+                    self.visit(plain, filename, layer_id, depth + 1,
+                               start=(start or Start.first(data, name)).of(plain) if kind == "upx" else None)
         except DECODER_ERRORS as exc:
             if kind == "upx" and forced is None and valid_pe(data):
                 # Protectors edit UPX headers so that UPX refuses the file. The stub still works under emulation.
@@ -1764,7 +1843,7 @@ class LayerWalker:
                 if parent is not None:
                     self.analyze_pe(entry, data, name, start)
                 return entry
-            entry.update(status="partial" if children else "blocked", reason=str(exc))
+            entry.update(status="partial" if len(self.layers) > before else "blocked", reason=str(exc))
         else:
             entry["status"] = "partial" if len(self.warnings) != warnings_before else "decoded"
         return entry
@@ -1785,7 +1864,7 @@ class LayerWalker:
                     has_program.add(item["id"])
                     has_program.add(item["parent"])
 
-        layer, program, seen, uncertain = self.layers[0], None, set(), False
+        layer, program, seen, uncertainty = self.layers[0], None, set(), {}
         while layer["id"] not in seen:
             seen.add(layer["id"])
             if runs(layer) and (layer["id"] == 0 or "path" in layer):
@@ -1805,22 +1884,32 @@ class LayerWalker:
                 # Programs in another format, such as UPX, count too. Their contents come next.
                 inside = [item for item in inside if runs(item) or item["format"] in ARCHIVE_FORMATS and
                           item["id"] in has_program and item.get("run") in ("started", "scheduled")]
-                mapped = [item for item in inside if item.get("mapped_dll")]
-                if mapped:
-                    active = [item for item in inside if not item.get("mapped_dll")]
-                    if not any(item.get("run") in ("started", "scheduled") for item in active):
-                        active = [item for item in active if item.get("run") == "released"]
-                    inside = active
                 if layer.get("origin") == REPACKED:
                     # An unpacked program is a result by itself. Only leave it for what it was seen to start.
                     inside = [item for item in inside if item.get("run") == "started"]
+                libraries = [item for item in inside if original(item).get("dll") or item.get("mapped_dll")]
+                started_libraries = [item for item in libraries if item.get("run") == "started"]
+                if started_libraries:
+                    active = [item for item in inside if item not in libraries]
+                    # A mapped DLL may belong to a host that released or scheduled a separate program.
+                    if not any(item.get("run") == "started" for item in active):
+                        standalones = ([item for item in active if item.get("run") in ("released", "scheduled")]
+                                       if layer["status"] == "payload-extracted" else [])
+                        explicit = [item for item in started_libraries if not item.get("mapped_dll")]
+                        active = explicit or standalones or started_libraries
+                    inside = active
+                else:
+                    inside = [item for item in inside if not item.get("mapped_dll")]
                 following = next((item for item in inside if item.get("origin") == REPACKED), None)
                 observed = [item for item in inside if item.get("run") == "started"]
                 if following is None and (observed or layer["status"] == "payload-extracted" and inside):
                     # Follow what the loader was seen to start. Anything else it carries can be a decoy.
                     following = max(inside, key=lambda item: RUN_RANK[item.get("run")])
                     rivals = [item for item in inside if item.get("run") == following.get("run")]
-                    uncertain = uncertain or len(rivals) > 1
+                    if len(rivals) > 1 and not uncertainty:
+                        uncertainty = {"uncertain": True, "uncertain_layer": layer["id"]}
+                        if following.get("run"):
+                            uncertainty["uncertain_run"] = following["run"]
                 if following is None and layer.get("origin") != REPACKED and not layer.get("unpacked") and len(archives) == 1:
                     following = archives[0]
             if following is None:
@@ -1836,7 +1925,8 @@ class LayerWalker:
                 limited.update((item["id"], item["parent"]))
         packed = program.get("still_packed") or program["status"] == "blocked"
         return {"layer": program["id"], "status": program["status"],
-                **{key: True for key, value in (("uncertain", uncertain), ("still_packed", packed)) if value},
+                **({"dll": True} if program.get("dll") or program.get("mapped_dll") else {}),
+                **uncertainty, **({"still_packed": True} if packed else {}),
                 **({"depth_limit": True} if program["id"] in limited else {}),
                 **({"not_emulated": True} if program.get("not_emulated") else {}),
                 **(program.get("result") or {key: program[key] for key in ("path", "size", "sha256")})}
@@ -1926,7 +2016,7 @@ def address(value):
 def write_report(stage, report):
     unpack_integrity.assess_report(stage.resolve(), report)
     for name, text in zip(REPORT_FILES, (json.dumps(report, indent=2) + "\n", unpack_triage.render_summary_markdown(report))):
-        (stage / name).write_text(text, encoding="utf-8")
+        (stage / name).write_text(text, encoding="utf-8", errors="backslashreplace")
 
 
 HOST_BLOCKED = ("Peelback opens untrusted files only inside its isolated worker. "
@@ -2100,7 +2190,7 @@ def main():
                 stage = Path(temporary) / "result"
                 stage.mkdir()
                 (stage / "diff.json").write_text(json.dumps(diff_obj, indent=2) + "\n", encoding="utf-8")
-                (stage / "diff.md").write_text(markdown, encoding="utf-8")
+                (stage / "diff.md").write_text(markdown, encoding="utf-8", errors="backslashreplace")
                 unpack_session.publish(stage, opts, settings, mode, inputs, replay)
             print(output / "diff.json")
             print(output / "diff.md")

@@ -26,6 +26,16 @@ function reviewEngine() {
     return parts.join('/');
   }
 
+  // A name never makes a file unreadable. It becomes a relative path that no other member of the set has.
+  function safePath(value, used) {
+    const parts = String(value).split(/[\\/]/).filter(p => p && p !== '.');
+    const path = parts.map(p => p === '..' ? '_' : p.replace(/[:\0]/g,'_')).join('/') || 'unnamed';
+    let unique = path;
+    for (let n = 2; used.has(unique); n++) unique = path.replace(/(\.[^./]*)?$/, '-' + n + '$1');
+    used.add(unique);
+    return unique;
+  }
+
   async function inspect(file, path) {
     const row = {path, size: file.size, file};
     try {
@@ -88,7 +98,8 @@ function reviewEngine() {
     if (!path) return result('Invalid path');
     const row = rows.get(parent + path);
     if (!row) return result('Missing');
-    if (row.error || !row.sha256) return result('Unreadable');
+    // A file that is not valid JSON still has its bytes and its hash.
+    if (!row.sha256) return result('Unreadable');
     if (ref.child) {
       if (!isReport(row.doc) || row.doc.status === 'failed') return result('Invalid report');
       return result(obj.sha256 && obj.sha256 === row.doc.input?.sha256 ? 'Match' : 'Check input');
@@ -198,15 +209,31 @@ function reviewEngine() {
     return said;
   }
 
+  // What the loader had to choose between, when the report names the layer. No uncertain_run means they were released.
+  function rivals(doc, final) {
+    const at = final.uncertain_layer;
+    if (!Number.isInteger(at)) return null;
+    const name = String(list(doc.layers)[at]?.name ?? 'A program inside');
+    // A sentence stays readable with a long name. The layer list shows it in full.
+    const who = at === 0 ? 'The loader' : name.length > 60 ? name.slice(0,57) + '...' : name;
+    return {run: final.uncertain_run ?? 'released', who};
+  }
+
+  // The sign in the loader scan that is about what the program can do, not about packing.
+  const injectionSign = 'Imports the calls that start code in another process';
+
   function describeResult(doc, item) {
     const gaps = list(doc.sections_without_file_data);
     const missing = gaps.length;
     const partial = missing > 0 || doc.status === 'partial' || doc.extraction?.status === 'partial';
     const final = doc.final_result;
+    const own = list(doc.layers)[final?.layer];
+    // Only a rebuild can be incomplete. Without one, the file on offer is the program as Peelback found it.
+    const rebuiltPart = final?.status === 'partial' && !final.not_emulated && !!own?.result;
     const candidates = [
-      ['Innermost program', final, final?.status === 'partial' && !final.not_emulated ? 'Save partial executable' :
-        final?.not_emulated || final?.depth_limit || final?.still_packed || final?.status === 'extracted' ? 'Save inner program' :
-        final?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked program'],
+      ['Innermost program', final, rebuiltPart ? 'Save partial executable' :
+        final?.not_emulated || final?.depth_limit || final?.still_packed || ['extracted','partial'].includes(final?.status) ?
+          'Save inner program' : final?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked program'],
       ['Rebuilt file', doc.rebuilt_pe, partial ? 'Save partial executable' : 'Save rebuilt file'],
       ['layers', doc.extraction, 'Save unpacked file'],
       ['Analysis image', doc.analysis_image, 'Save memory image'],
@@ -214,7 +241,8 @@ function reviewEngine() {
     ].filter(([,ref]) => ref?.path);
     const output = candidates.find(([kind,ref]) => item.checks?.some(c =>
       c.kind === kind && c.path === ref.path && c.state === 'Match' && !c.range));
-    const gapNames = gaps.map(g => g?.section).filter(Boolean).join(', ');
+    const gapNames = gaps.map(g => g?.section || 'unnamed').join(', ');
+    const stopped = stoppedEarly(doc);
     const reason = doc.error || doc.extraction?.reason || doc.layers?.[0]?.reason;
     const problems = list(item.checks).filter(c => !['Match','Count only'].includes(c.state));
     const messages = [];
@@ -238,17 +266,18 @@ function reviewEngine() {
       heading = problems.length ? 'Some files need attention' : item.total ? 'All recorded files match' : 'No files to check';
       messages.push('This index checks the files saved during the run. Select the main report for unpacking results.');
     } else if (output?.[0] === 'Innermost program') {
-      const count = list(doc.layers)[final.layer]?.depth ?? 1;
+      const count = own?.depth ?? 1;
+      const run = own?.run;
       if (final.not_emulated) {
         heading = 'Time limit reached';
         messages.push('Peelback reached a program inside this file, then ran out of time before it could run it in the emulator. ' +
           'It may still be packed. Save it and unpack it on its own.');
-      } else if (final.status === 'partial') {
+      } else if (rebuiltPart) {
         heading = 'Incomplete program';
         messages.push('Peelback reached the program inside this file but could not recover all of it.');
       } else if (final.status === 'extracted') {
         heading = 'Inner program not analyzed';
-        messages.push('Peelback reached a program inside this file, then ran out of time or space. Save it and unpack it on its own.');
+        messages.push('Peelback saved a program inside this file but did not analyze it. Save it and unpack it on its own.');
       } else if (final.depth_limit) {
         heading = 'Nesting limit reached';
         messages.push('Peelback reached its limit for programs inside programs, and there is more inside this one. ' +
@@ -256,31 +285,40 @@ function reviewEngine() {
       } else if (final.still_packed) {
         heading = 'Program possibly still packed';
         messages.push('Peelback reached the program inside this file. It shows signs of packing that Peelback could not remove.');
+      } else if (final.status === 'partial') {
+        heading = 'Inner program not fully analyzed';
+        messages.push('Peelback saved a program inside this file but could not finish analyzing it. It may be packed. ' +
+          'Save it and unpack it on its own.');
       } else if (final.entry_unknown) {
         heading = 'Sections recovered';
         messages.push('Peelback reached the program inside this file and recovered its sections.');
       } else {
         heading = 'Program unpacked';
-        const run = list(doc.layers)[final.layer]?.run;
         messages.push(count > 1 ? 'The program sat inside ' + count + ' layers. Peelback removed each of them.' :
           doc.status !== 'payload-extracted' ? 'Peelback unpacked the program inside this file.' :
           final.uncertain ? 'This file is a loader.' :
           run === 'started' ? 'This file is a loader. Peelback saved the program it starts.' :
-          run === 'scheduled' ? 'This file is a loader. Peelback saved the program inside it.' :
+          run === 'scheduled' || stopped || own?.launch_uncertain ? 'This file is a loader. Peelback saved the program inside it.' :
           'This file is a loader. Peelback saved the program inside it, but did not see the loader start it.');
       }
-      const run = list(doc.layers)[final.layer]?.run;
+      const choice = final.uncertain ? rivals(doc,final) : null;
       if (final.uncertain) {
-        messages.push(run === 'started' ? 'The loader starts more than one program. Peelback followed the one it started first. ' +
-          'The layers below list every program it saved.' :
-          run === 'scheduled' ? 'The loader sets more than one program to run later, and nothing shows which one runs first. ' +
-          'Check the layers below.' :
-          'The loader released more than one program, and nothing shows which one it runs. Check the layers below.');
-      } else if (run === 'scheduled') {
+        messages.push(choice?.run === 'started' ? choice.who + ' starts more than one program. ' +
+          'Peelback followed the one it started first. The layers below list the programs Peelback saved.' :
+          choice?.run === 'scheduled' ? choice.who + ' sets more than one program to run later, and nothing shows which one ' +
+          'runs first. Check the layers below.' :
+          choice ? choice.who + ' released more than one program, and nothing shows which one it runs. Check the layers below.' :
+          'There was more than one program to choose from on the way to this one. Check the layers below.');
+      }
+      if (run === 'scheduled' && choice?.run !== 'scheduled') {
         messages.push('This program is set to run later. Peelback did not see it run.');
       }
+      if (own?.launch_uncertain) {
+        messages.push('A script or command line may start this program, but Peelback could not tell whether it does.');
+      }
       if (final.entry_unknown) messages.push(packedStart);
-      messages.push('Whether it runs on Windows is still unknown.');
+      messages.push(final.dll ? 'It is a DLL, so it runs inside another program and does not start by itself.' :
+        'Whether it runs on Windows is still unknown.');
     } else if (doc.status === 'payload-extracted') {
       heading = 'Payload extracted';
       messages.push('This file is a loader. Peelback saved the data it released while it ran in the emulator.');
@@ -298,7 +336,9 @@ function reviewEngine() {
     } else if (doc.format === 'pe') {
       const recovered = list(doc.recovered_sections).length;
       const inside = directLayers(doc);
-      const programs = inside.filter(layer => layer.executable).length;
+      const found = inside.filter(layer => layer.executable && layer.status !== 'invalid' && layer.duplicate_of !== 0);
+      const programs = new Set(found.map(layer => layer.duplicate_of ?? layer.id)).size;
+      const signs = list(doc.packing_signs?.reasons);
       const written = inside.filter(layer => ['released','scheduled'].includes(layer.run)).length;
       const later = inside.filter(layer => layer.run === 'scheduled').length;
       const setLater = later ? ' It sets ' + (later === 1 ? 'one' : later) + ' to run later.' : '';
@@ -307,14 +347,17 @@ function reviewEngine() {
       const emulation = list(doc.backends).find(backend => backend?.backend === 'unicorn');
       const managed = Boolean(doc.image?.cli_rva);
       const ending = endOfRun(doc,emulation);
-      const copied = 'In the emulator, the program only released copies of itself.';
+      const copied = emulation?.copies_itself && !emulation.dumped_payloads && !written &&
+        'In the emulator, the program only released copies of itself.';
       heading = doc.still_packed ? 'Possibly still packed' : 'No rebuilt executable';
       if (programs && !partial) {
         heading = programs === 1 ? 'Program found inside' : 'Programs found inside';
         messages.push((programs === 1 ? 'This file stores another program.' : 'This file stores ' + programs + ' other programs.') +
-          ' Peelback saved ' + (programs === 1 ? 'it' : 'them') + ' but did not see this file start ' + (programs === 1 ? 'it.' : 'one.') + setLater);
+          ' Peelback saved ' + (programs === 1 ? 'it' : 'them') + (stopped || found.some(layer => layer.run === 'started') ? '.' :
+            ' but did not see this file start ' + (programs === 1 ? 'it.' : 'one.')) + setLater);
+        if (doc.still_packed) messages.push('The file also shows signs of packing that Peelback could not remove.');
       } else if (doc.still_packed) {
-        const sign = [...list(doc.loader_signs),...list(doc.packing_signs?.reasons)].find(s => typeof s === 'string');
+        const sign = [...list(doc.loader_signs).filter(s => s !== injectionSign),...signs].find(s => typeof s === 'string');
         messages.push('Peelback saw signs of packing but could not unpack this file' + (sign ? ': ' + sign + '.' : '.'));
       }
       if (gapNames) messages.push('Peelback couldn’t recover the ' + gapNames + (missing === 1 ? ' section.' : ' sections.'));
@@ -331,9 +374,9 @@ function reviewEngine() {
         messages.push('This run saved no recovered sections or memory image.');
       } else if (programs) {
         if (managed) messages.push('It is a .NET program, and Peelback does not run .NET code.');
-        if (!doc.still_packed) messages.push('The file itself shows no signs of packing.');
+        if (!doc.still_packed && !signs.length) messages.push('The file itself shows no signs of packing.');
       } else if (doc.still_packed) {
-        messages.push(managed ? 'This is a .NET program, and Peelback does not run .NET code.' : emulation?.copies_itself ? copied :
+        messages.push(managed ? 'This is a .NET program, and Peelback does not run .NET code.' : copied ||
           [...(ending.length ? ending : ['The hidden part may need something the emulator does not offer.']),
             'The technical details list what the emulator ran into.'].join(' '));
       } else if (bundled) {
@@ -341,22 +384,23 @@ function reviewEngine() {
         messages.push('This file bundles ' + (bundled === 1 ? 'one file' : bundled + ' files') + '. Open Files to preview or save ' +
           (bundled === 1 ? 'it.' : 'them.'));
       } else if (!list(doc.packer_candidates).length && !list(doc.packer_section_indicators).length) {
-        heading = stoppedEarly(doc) ? 'Check not finished' : 'No packing found';
-        messages.push('Every section has its file data, no packer signature matched and nothing looks encrypted.');
-        messages.push(emulation?.copies_itself ? copied :
-          written ? ['In the emulator, the program wrote ' + (written === 1 ? 'one file' : written + ' files') +
-            ' and started nothing.' + setLater + ' Open Files to preview or save ' + (written === 1 ? 'it.' : 'them.'),
-            ...ending].join(' ') :
+        heading = stopped ? 'Check not finished' : 'No packing found';
+        messages.push('Every section has its file data' + (signs.some(sign => /entropy/.test(sign)) ?
+          ' and no packer signature matched.' : ', no packer signature matched and nothing looks encrypted.'));
+        messages.push(copied ||
+          (written ? ['In the emulator, the program wrote ' + (written === 1 ? 'one file' : written + ' files') +
+            (stopped ? '.' : ' and did not start ' + (written === 1 ? 'it.' : 'them.')) + setLater +
+            ' Open Files to preview or save ' + (written === 1 ? 'it.' : 'them.'), ...ending].join(' ') :
           emulation?.status === 'no-results' && emulation.arch ?
             ['Peelback also ran the program in its emulator and saw it unpack nothing.',...ending,
               'The emulator covers only part of Windows, so something well hidden could be missed.'].join(' ') :
-          stoppedEarly(doc) ? 'This result rests mostly on the file itself.' :
+          stopped ? 'This result rests mostly on the file itself.' :
           emulation?.status === 'completed' ? ['Peelback also ran the program in its emulator and found no further program in it.',
             ...ending].join(' ') :
           emulation?.status === 'no-results' ? 'Peelback could not run this file in its emulator: ' +
             (emulation.reason ?? 'unknown reason') + '. Something small or well hidden could be missed.' :
           managed ? 'This is a .NET program. Peelback does not run .NET code, so anything that code decrypts could be missed.' :
-          'Peelback did not emulate this file, so something small or well hidden could be missed.');
+          'Peelback did not emulate this file, so something small or well hidden could be missed.'));
       } else {
         messages.push('Peelback inspected the executable but could not produce a separate unpacked copy.');
       }
@@ -373,18 +417,18 @@ function reviewEngine() {
         'Open Files to preview or save individual files.');
     }
     // Layers that were not opened elsewhere on the way to the program on offer.
-    if (!final?.depth_limit && list(doc.layers).some(layer => layer?.depth_limit)) {
+    if (heading !== 'Nesting limit reached' && list(doc.layers).some(layer => layer?.depth_limit)) {
       messages.push('Some programs have more inside that was not opened because of the nesting limit. ' +
         'Save them and unpack them on their own.');
     }
-    if (item.checks && !failed && (stoppedEarly(doc) || list(item.stopped).length)) {
+    if (item.checks && !failed && (stopped || list(item.stopped).length)) {
       const released = list(doc.layers).length > 1 || output;
       messages.push(released ? 'The emulator stopped early with an error, so more may be hidden.' :
         'The emulator stopped early with an error, so the check could not be finished. Something may be hidden in this file.');
-      if (behaviorFacts(doc).length) messages.push('View report lists what the program did before that.');
+      if (stopped && behaviorFacts(doc).length) messages.push('View report lists what the program did before that.');
     }
     if (problems.length) messages.push('Some file checks failed. See the file checks below for details.');
-    return {heading, messages, partial:output?.[0] === 'Innermost program' ? final.status === 'partial' : partial,
+    return {heading, messages, partial:output?.[0] === 'Innermost program' ? rebuiltPart : partial,
       verifiedPath:output && !failed ? localPath(output[1].path) : null,
       outputKind:output?.[0], saveLabel:output?.[2]};
   }
@@ -402,12 +446,18 @@ function reviewEngine() {
     return layers.filter(layer => layer && layer.parent !== null && layer.parent !== undefined).map(layer => ({
       name:String(layer.name ?? 'Unnamed'), depth:Math.min(validSize(layer.depth) ? layer.depth : 1,8),
       inside:String(layers[layer.parent]?.name ?? ''),
-      origin:[layer.origin,layer.run === 'started' && 'started by the loader',layer.run === 'scheduled' && 'set to run later']
+      origin:[layer.origin,layer.run === 'started' && 'started by the loader',layer.run === 'scheduled' && 'set to run later',
+        layer.launch_uncertain && 'may be started by a script']
         .filter(Boolean).map(String).join(', '),
       state:changed.has(layer.path) || changed.has(layer.result?.path) ? 'Could not verify the file' :
         layer.depth_limit ? 'More inside, nesting limit reached' :
         layer.not_emulated ? 'Not run, time limit reached' :
         layer.result?.entry_unknown && layer.status !== 'partial' ? 'Sections recovered' :
+        // A program with nothing rebuilt or taken out of it was not unpacked even in part.
+        layer.status === 'partial' && layer.executable && !layer.result && !parents.has(layer.id) ?
+          (list(stopped).includes(layer.id) ? 'Check not finished' :
+            layer.still_packed ? 'Possibly still packed' : 'Not fully analyzed') :
+        layer.status === 'payload-extracted' && !parents.has(layer.id) ? 'Loader' :
         states[layer.status] ?? (layer.still_packed ? 'Possibly still packed' :
           parents.has(layer.id) ? 'Contains other files' :
           list(stopped).includes(layer.id) ? 'Check not finished' : 'No packing found'),
@@ -430,7 +480,8 @@ function reviewEngine() {
         facts.push(['Set a registry value',[value?.key,value?.name].filter(Boolean).join('\\') + ' = ' + value?.value]);
       }
       const checks = list(backend?.anti_checks);
-      if (checks.length) facts.push(['Looked for an analysis environment',checks.join(', ')]);
+      // Ordinary programs make some of these calls too, so this does not say what they were for.
+      if (checks.length) facts.push(['Made checks that can reveal analysis',checks.join(', ')]);
     }
     return facts;
   }
@@ -557,13 +608,13 @@ function reviewEngine() {
       let length = view.getUint8(at++);
       if (length & 128) length = (length & 127) + 128 * view.getUint8(at++);
       if (!length || length > 4096 || at + length > bytes.byteLength) throw Error('Invalid bundle string');
-      const name = new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(bytes,at,length));
+      const name = new TextDecoder().decode(new Uint8Array(bytes,at,length));
       at += length;
       return name;
     }
     const major = view.getUint32(0,true), count = view.getUint32(8,true);
     if (![1,2,6].includes(major) || view.getUint32(4,true)) throw Error('Unsupported .NET bundle version');
-    if (!count || count > 256) throw Error('Expected 1 to 256 bundle members');
+    if (!count || count > 1000) throw Error('Expected 1 to 1000 bundle members');
     at = 12;
     string();
     if (major >= 2) at += 40;
@@ -571,9 +622,7 @@ function reviewEngine() {
     for (let i = 0; i < count; i++) {
       const start = read64(), size = read64(), packed = major >= 6 ? read64() : 0;
       at++; // member type
-      const path = localPath(string());
-      if (!path || seen.has(path)) throw Error('Invalid or repeated member path');
-      seen.add(path);
+      const path = safePath(string(),seen);
       if (start + (packed || size) > offset || size > extractLimit - total) {
         throw Error('Invalid .NET member range or output limit');
       }
@@ -592,6 +641,29 @@ function reviewEngine() {
     for (let i = 0; i < 8; i++) n = n & 1 ? (n >>> 1) ^ 0xedb88320 : n >>> 1;
     return n;
   });
+
+  function crc32(bytes) {
+    let checksum = 0xffffffff;
+    for (const byte of bytes) checksum = crcTable[(checksum ^ byte) & 255] ^ (checksum >>> 8);
+    return (checksum ^ 0xffffffff) >>> 0;
+  }
+
+  const cp437 = 'ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀' +
+    'αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0';
+
+  // Flag bit 11 marks UTF-8. Without it a Unicode path field can give the name, and otherwise the bytes are CP437.
+  function zipName(raw, flags, extra) {
+    if (flags & 0x800) return new TextDecoder().decode(raw);
+    const view = new DataView(extra.buffer,extra.byteOffset,extra.byteLength);
+    for (let at = 0; at + 4 <= extra.length; at += 4 + view.getUint16(at+2,true)) {
+      const size = view.getUint16(at+2,true);
+      if (view.getUint16(at,true) === 0x7075 && size > 5 && at + 4 + size <= extra.length &&
+          extra[at+4] === 1 && view.getUint32(at+5,true) === crc32(raw)) {
+        return new TextDecoder().decode(extra.subarray(at+9,at+4+size));
+      }
+    }
+    return Array.from(raw, byte => byte < 128 ? String.fromCharCode(byte) : cp437[byte - 128]).join('');
+  }
 
   async function inflate(blob, format, limit, tick) {
     const reader = blob.stream().pipeThrough(new DecompressionStream(format)).getReader();
@@ -617,7 +689,7 @@ function reviewEngine() {
     if (archive?.kind === '.NET bundle') return extractBundle(file,archive.offset,tick);
     if (archive?.kind === 'gzexe' || archive?.kind === 'gzip') {
       const name = archive.kind === 'gzexe' ? 'unpacked.bin' :
-        file.name.replace(/\.tgz$/i,'.tar').replace(/\.gz$/i,'') || 'content';
+        safePath(file.name.replace(/\.tgz$/i,'.tar').replace(/\.gz$/i,'') || 'content',new Set());
       return [{path:name, file:new File([await inflate(file.slice(archive.offset),'gzip',extractLimit,tick)],name)}];
     }
     const endStart = Math.max(0, file.size - 65557);
@@ -645,13 +717,11 @@ function reviewEngine() {
       const next = nameEnd + u16(30) + u16(32);
       if (next > length || offset + 30 > start) throw Error('Invalid ZIP entry bounds');
       if (u16(8) & 1 || ![0,8].includes(method)) throw Error('Choose a ZIP using Store or Deflate without encryption');
-      const bytes = new Uint8Array(directory.buffer,pos+46,u16(28));
-      const name = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+      const name = zipName(new Uint8Array(directory.buffer,pos+46,u16(28)), u16(8),
+        new Uint8Array(directory.buffer,nameEnd,u16(30)));
       pos = next;
-      if (name.endsWith('/')) continue;
-      const path = localPath(name);
-      if (!path || paths.has(path)) throw Error('Invalid or duplicate ZIP member path');
-      paths.add(path);
+      if (/[\\/]$/.test(name) && !expected) continue;
+      const path = safePath(name,paths);
       if (expected > extractLimit - total) throw Error('Archive exceeds 128 MiB of output');
       const local = new DataView(await file.slice(offset,offset+30).arrayBuffer());
       const from = offset + 30 + local.getUint16(26,true) + local.getUint16(28,true);
@@ -662,11 +732,7 @@ function reviewEngine() {
       const input = file.slice(from,from+packed);
       const blob = method === 0 ? input : await inflate(input,'deflate-raw',expected,n => tick(total+n));
       if (blob.size !== expected) throw Error('Size mismatch for ' + path);
-      let checksum = 0xffffffff;
-      for (const byte of new Uint8Array(await blob.arrayBuffer())) {
-        checksum = crcTable[(checksum ^ byte) & 255] ^ (checksum >>> 8);
-      }
-      if ((checksum ^ 0xffffffff) >>> 0 !== crc) throw Error('CRC mismatch for ' + path);
+      if (crc32(new Uint8Array(await blob.arrayBuffer())) !== crc) throw Error('CRC mismatch for ' + path);
       entries.push({path,file:new File([blob],path.split('/').pop())});
       total += expected;
       tick(total);
@@ -676,6 +742,6 @@ function reviewEngine() {
   }
 
   return {version, sha256, isReport, isLog, isSession, isRun, inspect, group, assess, extract,
-    compare, session, restore, describeResult, layerRows, behaviorFacts, hexLines, logSummary, localPath, list, references};
+    compare, session, restore, describeResult, layerRows, behaviorFacts, hexLines, logSummary, localPath, safePath, list, references};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();

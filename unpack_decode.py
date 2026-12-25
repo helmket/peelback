@@ -12,6 +12,7 @@ import time
 import zlib
 
 from unpack_carve import PAGE, pe_at
+from unpack_unicorn_ext import check_deadline
 
 MAX_KEY = 32
 MAX_SCAN = 64 * 1024 * 1024
@@ -279,6 +280,7 @@ def lznt1(data, limit, deadline=None, first_stream=False):
         header = struct.unpack_from("<H", data, position)[0]
         if not header:
             break
+        check_deadline()
         if deadline is not None and time.monotonic() > deadline:
             raise ValueError("LZNT1 decompression ran out of time")
         if header >> 12 & 7 != 3:
@@ -367,6 +369,7 @@ def xpress(data, limit):
     shared = None  # The byte whose upper half holds the length of the next long match.
     while len(out) < limit:
         if not count:
+            check_deadline()
             flags, count = source.take(4), 32
         count -= 1
         if source.position == len(data):
@@ -385,7 +388,7 @@ def xpress(data, limit):
                 shared = None
             if length == 22:
                 length = source.rest_of_length(22)
-        _repeat(out, (token >> 3) + 1, length + 3)
+        _repeat(out, (token >> 3) + 1, min(length + 3, limit - len(out)))
     return bytes(out[:limit])
 
 
@@ -401,6 +404,7 @@ def xpress_huffman(data, limit):
             bits, extra = bits | source.take(2) << -extra, extra + 16
 
     while len(out) < limit and source.position < len(data):
+        check_deadline()
         # Each block of 64 KiB starts with the code lengths of its 512 symbols.
         sizes = [size for pair in source.take(256).to_bytes(256, "little") for size in (pair & 15, pair >> 4)]
         codes = sorted((size, symbol) for symbol, size in enumerate(sizes) if size)
@@ -422,5 +426,5 @@ def xpress_huffman(data, limit):
                 length = source.rest_of_length(15)
             distance = (1 << size) + (bits >> 32 - size)
             drop(size)
-            _repeat(out, distance, length + 3)
+            _repeat(out, distance, min(length + 3, limit - len(out)))
     return bytes(out[:limit])

@@ -26,7 +26,7 @@ from unpack_oep import EntryWatch, LARGE_DLLS, LARGE_IMAGE, PROLOGUE_X86, STARTU
 from unpack_resources import Resources
 from unpack_system import WindowsBasics
 from unpack_triage import start_calls
-from unpack_unicorn_ext import _align_up, _parse_import_dlls_32, _read_cstr, _read_wstr, clear_pending_exception
+from unpack_unicorn_ext import BackendLog, _align_up, _parse_import_dlls_32, _read_cstr, _read_wstr, clear_pending_exception
 from unpack_waits import BREAKPOINT_CODE, BREAKPOINT_EXPORTS
 from unpack_wincrypt import CryptoApi
 
@@ -34,7 +34,6 @@ PAGE = 0x1000
 DWORD = 0xFFFFFFFF
 MAX_EXCEPTIONS = 4096
 MAX_UNWOUND = 256  # Frames that one RtlUnwind leaves
-MAX_LOGGED_CALLS = 1000
 MAX_COMMAND_LINE = 1500
 MAX_MODULES = 96
 HIGHEST = 0x73000000  # End of the memory for the program. System DLLs come after it.
@@ -271,15 +270,14 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         if self.size > 128 * 1024 * 1024 or self.base + self.size > HIGHEST or self.base < 0x10000 or self.base & 0xFFFF:
             raise FormatError("PE32 virtual image exceeds Unicorn emulation limit")
         self.end = self.base + self.size
-        self.log = []
+        self.log = BackendLog()
         self.api_at = {}
         self.modules = {}
         self._init_memory()
         self.dyn_exec = []
         self.anti_checks = []
         self.unmodeled = {}
-        self.api_calls = self.logged_calls = 0
-        self.call_sites = {}
+        self.api_calls = 0
         self.tick = 1482000
         self.next_handle = 0x100
         self.stopped = False
@@ -506,7 +504,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         if self.tracing is not None:
             return
         self._unwatch_block(base)
-        size = self._block(base).size
+        base, size = self._execution_span(base, address)
         if len(self.dyn_exec) < 16 and address not in self.dyn_exec:
             self.dyn_exec.append(address)
             self._watch_clock(base, self._bytes(base, min(size, MAX_CLOCK_SCAN)))
@@ -709,21 +707,22 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             self._count_call(name, caller, args[0])
             result = self._call(dll, name, args, caller)
         except Exception as exc:
-            self._model_failed(name, exc)
             result = 0
-            if isinstance(exc, self.uc.UcError):
-                self.win32.last_error = 998
-                if name.startswith(("Nt", "Zw")):
-                    result = 0xC0000005
-        # Loops call the same API from the same place. Three examples are enough to read the log.
-        repeats = self.call_sites[name, caller] = self.call_sites.get((name, caller), 0) + 1
-        if self.logged_calls < MAX_LOGGED_CALLS and repeats <= 3:
-            self.logged_calls += 1
+            if isinstance(exc, self.uc.UcError) and exc.errno == self.uc.UC_ERR_NOMEM:
+                self.win32.last_error = 8
+                result = 0xC0000017 if name.startswith(("Nt", "Zw", "Ldr")) else 0
+            else:
+                self._model_failed(name, exc)
+                if isinstance(exc, self.uc.UcError):
+                    self.win32.last_error = 998
+                    if name.startswith(("Nt", "Zw")):
+                        result = 0xC0000005
+        if self.log.allows((dll, name, caller)):
             shown = " ".join(f"{a:x}" for a in args[:count])
             if name.startswith(("LoadLibrary", "GetModuleHandle")) and args[0]:
                 shown = repr(self._text(args[0], name.endswith("W"), 260))
-            self.log.append(f"API32 #{self.api_calls}: {dll}!{name}({shown}) from {caller:#x} -> "
-                            f"{'transfer' if result is None else hex(result & DWORD)}")
+            self.log.line(f"API32 #{self.api_calls}: {dll}!{name}({shown}) from {caller:#x} -> "
+                          f"{'transfer' if result is None else hex(result & DWORD)}")
         if name in STARTUP_APIS and self.candidates:
             self._started(name, caller)
         if result is None or self.stopped:
@@ -831,6 +830,9 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         return self.next_handle
 
     def _place(self, size):
+        reused = self._reuse_heap(size)
+        if reused:
+            return reused
         if self.heap_cursor + size > self.heap_base + self.HEAP_SIZE:
             return self._allocate(size)
         address, self.heap_cursor = self.heap_cursor, self.heap_cursor + size + 16
@@ -1230,4 +1232,5 @@ def run_unicorn_x86(data, pe, start, destination, timeout=60, export_names=None)
     """
     started = time.monotonic()
     box = Sandbox32(data, pe, start, export_names or {})
-    return recover_run(box, lambda: box.execute(started + max(5, timeout)), destination, started)
+    deadline = started + max(5, timeout)
+    return recover_run(box, lambda: box.execute(deadline), destination, started, deadline)

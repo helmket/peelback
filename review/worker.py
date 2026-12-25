@@ -4,6 +4,7 @@ Compose restarts the container after every job, so each upload starts with a fre
 process tree and an empty /tmp. The worker has no network interface besides loopback.
 """
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -120,20 +121,39 @@ def analyze(jobs, job_id, claimed, root):
         time.sleep(0.1)
     if process.returncode not in (0, 1) or not (output / "report.json").is_file():
         return INVALID, None
-    files = []
+    files, logs = [], []
     total = 0
     for path in output.rglob("*"):
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             return INVALID, None
         if path.is_file():
-            total += path.stat().st_size
-            files.append(path)
-            if total > LIMIT or len(files) > MAX_FILES:
-                return TOO_LARGE, None
+            relative = path.relative_to(output).as_posix()
+            size = path.stat().st_size
+            if path.name == "backend.log" and "backends" in Path(relative).parts[:-1]:
+                logs.append((relative, size))
+            else:
+                total += size
+                files.append(relative)
+                if total > LIMIT or len(files) > MAX_FILES:
+                    return TOO_LARGE, None
+    omitted = set()
+    for relative, size in sorted(logs):
+        if total + size <= LIMIT and len(files) < MAX_FILES:
+            files.append(relative)
+            total += size
+        else:
+            omitted.add(relative)
     archive = jobs / "done" / f"{job_id}.zip.part"
     with ZipFile(archive, "w") as bundle:
-        for path in sorted(files):
-            bundle.write(path, path.relative_to(output).as_posix())
+        for relative in sorted(files):
+            path = output / relative
+            if omitted and relative == "integrity.json":
+                index = json.loads(path.read_text(encoding="utf-8"))
+                index["artifacts"] = [item for item in index["artifacts"] if item["path"] not in omitted]
+                index["logs_omitted"] = sorted(omitted)
+                bundle.writestr(relative, json.dumps(index, separators=(",", ":")))
+            else:
+                bundle.write(path, relative)
     return 0, archive
 
 

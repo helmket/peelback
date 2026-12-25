@@ -30,7 +30,7 @@ Treat every downloaded file as untrusted. For samples you believe are dangerous,
 
 ## Review a run
 
-Choose or drop the whole output folder to preserve relative paths. Selecting files individually works for comparisons and standalone logs. Use **Add folder** to bring in a second run with a different folder name. Adding the same path updates its record.
+Choose or drop the whole output folder to preserve relative paths. A name that isn’t a safe path, in your files or in an archive, is changed instead of refused: `..` and `:` become `_`, and a repeated name gets a number. Selecting files individually works for comparisons and standalone logs. Use **Add folder** to bring in a second run with a different folder name. Adding the same path updates its record.
 
 - **Files** groups identical SHA-256 hashes and shows all original paths. Grouping leaves files on disk intact.
 - **Results** checks sizes and hashes, including individual slices of consolidated files. The integrity index covers every file recorded at the end of a run. Older reports may lack hashes for logs or external inputs. A count check only compares the number of recorded events.

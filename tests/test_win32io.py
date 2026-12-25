@@ -33,6 +33,12 @@ class SystemModelTests(unittest.TestCase):
     def write_text(self, text, address, wide=True):
         self.mu.mem_write(address, text.encode("utf-16le" if wide else "cp1252") + bytes(2 if wide else 1))
 
+    def file_host(self):
+        host = ChildProcesses()
+        host.win32 = self.io
+        host._sync_file = lambda _: None
+        return host
+
     def test_local_time_follows_the_emulated_clock(self):
         self.io.clock = lambda: 0
         self.io.handle("GetLocalTime", [BUFFER])
@@ -121,10 +127,9 @@ class SystemModelTests(unittest.TestCase):
         self.assertEqual([(item.path, item.command) for item in two["launches"]], [(two["path"], '"C:\\two\\a.exe" y')])
 
     def test_launch_order_and_working_directories(self):
-        host = ChildProcesses()
-        host.win32 = self.io
+        host = self.file_host()
         self.io.cwd = r"C:\Work"
-        for name in ("a.exe", "b.exe"):
+        for name in ("a.exe", "child\\a.exe", "child\\b.exe"):
             path = self.io.full_path(name)
             self.io.disk[path.casefold()] = {"path": path, "data": name.encode()}
         self.io.note_started("cmd /c b.exe one & a.exe & b.exe two", cwd="child")
@@ -132,18 +137,59 @@ class SystemModelTests(unittest.TestCase):
         launches = [Launch(**item) for item in host.started_files()]
         self.assertEqual([item.order for item in launches], [0, 1, 2, 3])
         self.assertEqual([item.command for item in launches],
-                         [r'"C:\Work\b.exe" one', r'"C:\Work\a.exe"', r'"C:\Work\b.exe" two', r'"C:\Work\a.exe"'])
+                         [r'"C:\Work\child\b.exe" one', r'"C:\Work\child\a.exe"', r'"C:\Work\child\b.exe" two', r'"C:\Work\a.exe"'])
         self.assertEqual([item.cwd for item in launches], [r"C:\Work\child"] * 3 + [r"C:\Work"])
 
+    def test_create_process_resolves_quoted_paths_and_tries_unquoted_prefixes_in_order(self):
+        self.io.cwd = r"C:\Work"
+        target = r"C:\Work\install dir\child.exe"
+        decoy = r"C:\Work\new dir\install dir\child.exe"
+        shortcut = r"C:\Work\install.exe"
+        for path in (target, decoy):
+            self.io.write(self.io.open_created(path, 0x40000000, 2), path.encode())
+        for command in (r'"install dir\child.exe" quoted', r'"install dir/child" implicit', r'"install dir\child.exe. " trimmed',
+                        r'install dir\child.exe unquoted'):
+            self.io.note_started(command, cwd=r"new dir")
+        self.io.note_started(r'"install dir\child." invalid', cwd=r"new dir")
+        launches = self.io.created(target)["launches"]
+        self.assertEqual([way.command for way in launches], [f'"{target}" {arg}'
+                         for arg in ("quoted", "implicit", "trimmed", "unquoted")])
+        self.assertTrue(all(way.cwd == r"C:\Work\new dir" for way in launches))
+        self.assertNotIn("launches", self.io.created(decoy))
+        self.io.write(self.io.open_created(shortcut, 0x40000000, 2), b"prefix")
+        self.io.note_started(r"install dir\child.exe prefix", cwd=r"new dir")
+        launch, = self.io.created(shortcut)["launches"]
+        self.assertEqual(launch.command, f'"{shortcut}" dir\\child.exe prefix')
+        self.assertEqual(len(launches), 4)
+
     def test_batch_commands_are_seen_before_the_next_cmd_command(self):
-        host = ChildProcesses()
-        host.win32 = self.io
+        host = self.file_host()
         for name, contents in (("a.exe", b"a"), ("b.exe", b"b"), ("first.bat", b"@echo off\na.exe")):
             path = self.io.full_path(name)
             self.io.disk[path.casefold()] = {"path": path, "data": contents}
         self.io.note_started("cmd /c first.bat & b.exe")
         self.assertEqual([entry["path"].rsplit("\\", 1)[-1] for entry in host.started_files()],
                          ["first.bat", "a.exe", "b.exe"])
+
+    def test_script_control_flow_distinguishes_taken_skipped_and_unknown_commands(self):
+        host = self.file_host()
+        batch = (b'@if not exist marker.txt bad.exe\r\n'
+                 b'if exist marker.txt (a.exe %1) else (bad.exe)\r\n'
+                 b'goto next\r\nbad.exe\r\n:next\r\n'
+                 b'other-command && maybe.exe\r\nexit /b\r\nbad.exe\r\n')
+        powershell = b"if (Test-Path 'marker.txt') { Start-Process './a.exe' -ArgumentList ps } else { Start-Process './bad.exe' }"
+        vbscript = b'If fs.FileExists("marker.txt") Then\r\ns.Run "a.exe vbs"\r\nElse\r\ns.Run "bad.exe"\r\nEnd If'
+        for name, data in (("a.exe", b"a"), ("bad.exe", b"bad"), ("maybe.exe", b"maybe"), ("marker.txt", b"x"),
+                           ("go.cmd", batch), ("go.ps1", powershell), ("go.vbs", vbscript)):
+            self.io.write(self.io.open_created(name, 0x40000000, 2), data)
+        for cmd in ('cmd /c go.cmd "two words"', "powershell -File go.ps1", "wscript go.vbs"):
+            self.io.note_started(cmd)
+        launches = [Launch(**item) for item in host.started_files()]
+        self.assertEqual([way.command.rsplit('.exe"', 1)[1] for way in launches if way.path.endswith("a.exe")],
+                         [' "two words"', " ps", " vbs"])
+        self.assertFalse(any(way.path.endswith("bad.exe") for way in launches))
+        maybe, = (way for way in launches if way.path.endswith("maybe.exe"))
+        self.assertEqual((maybe.run, maybe.uncertain), (None, True))
 
     def test_task_actions_keep_the_command_and_run_kind(self):
         target = r"C:\Test Files\a.exe"
@@ -193,20 +239,22 @@ class SystemModelTests(unittest.TestCase):
             self.assertTrue(io.write(io.open_created("output", 0x40000000, 2), b"data"))
 
     def test_a_child_inherits_a_zero_byte_marker_present_at_launch(self):
-        host = ChildProcesses()
-        host.win32 = self.io
+        host = self.file_host()
         path, marker = (self.io.full_path(name) for name in ("child.exe", "ready"))
         self.io.disk[path.casefold()] = {"path": path, "data": b"MZ"}
         handle = self.io.open_created(marker, 0x40000000, 2)
         self.io.note_started("child.exe")
         self.io.write(handle, b"written after launch")
+        late = self.io.full_path("late.dat")
+        self.io.write(self.io.open_created(late, 0x40000000, 2), b"late")
         child, = Start.of_payloads([(f"written to {path}", "child.exe", b"MZ"),
-                                   (f"written to {marker}", "ready", b"written after launch")], host.started_files())[:1]
+                                   (f"written to {marker}", "ready", b"written after launch"),
+                                   (f"written to {late}", "late.dat", b"late")], host.started_files())[:1]
         self.assertEqual(child.disk[marker.casefold()]["data"], b"")
+        self.assertNotIn(late.casefold(), child.disk)
 
     def test_a_launch_keeps_the_program_and_companion_versions(self):
-        host = ChildProcesses()
-        host.win32 = self.io
+        host = self.file_host()
         exe, marker = (self.io.full_path(name) for name in ("child.exe", "key.dat"))
         for path, data in ((exe, b"MZ first"), (marker, b"one")):
             self.io.write(self.io.open_created(path, 0x40000000, 2), data)
@@ -217,6 +265,36 @@ class SystemModelTests(unittest.TestCase):
         first, = [start for start in Start.of_payloads(payloads, host.started_files()) if start.launch.run == "started"]
         self.assertEqual(first.data, b"MZ first")
         self.assertEqual(first.disk[marker.casefold()]["data"], b"one")
+
+    def test_removed_paths_stay_only_in_earlier_launches_and_evidence(self):
+        host = self.file_host()
+        files = DroppedFiles()
+        now = ("child.exe", "key.dat", "marker.txt", "next.exe")
+        files.win32, files.log, files.delete_on_close = self.io, [], {}
+        files._text = lambda index, _: now[index]
+        files._handle = iter(range(0x700, 0x710)).__next__
+        originals = (b"MZ first", b"original key", b"marker", b"MZ next")
+        for path, data in zip(now, originals):
+            self.io.write(self.io.open_created(path, 0x40000000, 2), data)
+        self.io.note_started("child.exe")
+        self.io.write(self.io.open_created("child.exe", 0x40000000, 2), b"MZ overwritten")
+        self.assertEqual(files.api_DeleteFile((0,), False), 1)
+        marker = files._open_path("marker.txt", 0x10000, 3, delete=True)
+        self.assertTrue(marker and files._close_file(marker))
+        self.assertTrue(files._move_file("key.dat", "renamed.dat"))
+        self.assertFalse(files._open_path("marker.txt", 0x80000000, 3))
+        self.io.note_started("child.exe")
+        self.io.note_started("next.exe")
+        payloads = [(f'written to {item["path"]}', "", bytes(item["data"])) for item in host._changed_files()]
+        self.assertIn(originals[2], [data for _, _, data in payloads])
+        starts = Start.of_payloads(payloads, host.started_files())
+        prior, later = sorted((start for start in starts if start.launch.run == "started"), key=lambda start: start.launch.order)
+        self.assertEqual((prior.data, later.data), (originals[0], originals[3]))
+        self.assertEqual(prior.disk[self.io.full_path("key.dat").casefold()]["data"], originals[1])
+        self.assertEqual(prior.disk[self.io.full_path("marker.txt").casefold()]["data"], originals[2])
+        for path in now[:3]:
+            self.assertNotIn(self.io.full_path(path).casefold(), later.disk)
+        self.assertEqual(later.disk[self.io.full_path("renamed.dat").casefold()]["data"], originals[1])
 
     def test_a_launch_captures_environment_and_registry_before_parent_changes(self):
         host = DroppedFiles()

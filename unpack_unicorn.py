@@ -13,7 +13,7 @@ from unpack_oep import LARGE_DLLS, LARGE_IMAGE, dll_export_calls, recover_run
 from unpack_loader64 import Loader64
 from unpack_triage import start_calls
 import unpack_unicorn_ext
-from unpack_unicorn_ext import _read_cstr
+from unpack_unicorn_ext import BackendLog, _read_cstr
 from unpack_desktop import MAX_CLOCK_SCAN, REGISTRY, VM_NAMES
 import unpack_network
 import unpack_x64seh
@@ -481,7 +481,7 @@ class _Sandbox(Loader64):
         self.stopped = False
         self.ssn_to_name = {}
         self.next_extra_ssn = 0x1D0
-        self.log = []
+        self.log = BackendLog()
 
         # Map PE image & track regions per section
         mu.mem_map(self.image_base, self.image_size, UC_PROT_ALL)
@@ -630,13 +630,15 @@ class _Sandbox(Loader64):
         else:
             for page in guarded:
                 del self.guard_pages[page]
-        alloc_b = reg["alloc_base"] if reg else page_start
+        block = self._block(page_start)
+        alloc_b = reg["alloc_base"] if reg else block.base if block else page_start
         mtype = reg["type"] if reg else 0x20000
         mname = reg["name"] if reg else None
         self.mem_regions = [item for item in self.mem_regions
                             if not (item["alloc_base"] == alloc_b and page_start <= item["base"]
                                     and item["base"] + item["size"] <= page_end)]
-        self._track_region(page_start, page_end - page_start, alloc_b, new_prot, mtype, mname, reg and reg["alloc_protect"])
+        first = reg["alloc_protect"] if reg else block.protect if block else None
+        self._track_region(page_start, page_end - page_start, alloc_b, new_prot, mtype, mname, first)
         return old_prot
 
     def _add_ldr_entry(self, base, size, ep, full_name, base_name, in_init_order=True):
@@ -710,6 +712,8 @@ class _Sandbox(Loader64):
             exp_rva, exp_sz = struct.unpack_from("<II", raw, opt + 112)
             base = self.dll_cursor
             mapped_sz = _align_up(img_sz)
+            if not self._memory_available(mapped_sz + len(raw)):
+                return None
             self.dll_cursor += _align_up(mapped_sz, 0x01000000)
             self.mu.mem_map(base, mapped_sz, UC_PROT_ALL)
             self.mu.mem_write(base, raw[:min(hdr_sz, len(raw))])
@@ -856,6 +860,9 @@ class _Sandbox(Loader64):
         struct.pack_into("<8sIIIIIIHHI", hdr, opt + 0x118, b".edata\0\0", len(edata), edata_rva, edata_size, edata_rva, 0, 0, 0, 0, 0x40000040)
         struct.pack_into("<8sIIIIIIHHI", hdr, opt + 0x140, b".rsrc\0\0\0", len(ver_blob), rsrc_rva, rsrc_size, rsrc_rva, 0, 0, 0, 0, 0x40000040)
 
+        if not self._memory_available(2 * image_size):
+            from unicorn import UC_ERR_NOMEM, UcError
+            raise UcError(UC_ERR_NOMEM)
         full_img = bytearray(image_size)
         full_img[:0x1000] = hdr
         full_img[text_rva:text_rva + text_size] = text_buf
@@ -897,7 +904,10 @@ class _Sandbox(Loader64):
         return self.on_dynamic_alloc(base, size) if self.on_dynamic_alloc else None
 
     def _forget_block(self, base, size):
-        self.mem_regions = [region for region in self.mem_regions if not base <= region["base"] < base + size]
+        end = base + size
+        self.mem_regions = [dict(region, base=first, size=last - first) for region in self.mem_regions
+                            for first, last in ((region["base"], min(base, region["base"] + region["size"])),
+                                                (max(end, region["base"]), region["base"] + region["size"])) if first < last]
         for page in [page for page in self.guard_pages if base <= page < base + size]:
             del self.guard_pages[page]
 
@@ -937,6 +947,9 @@ class _Sandbox(Loader64):
 
     def scratch_alloc(self, size):
         size = _align_up(max(size, 0x10), 0x10)
+        reused = self._reuse_heap(size)
+        if reused:
+            return reused
         if self.heap_cursor + size > self.heap_base + 0x04000000:
             return 0
         block = self.heap_cursor
@@ -1004,7 +1017,7 @@ class _Sandbox(Loader64):
         return region["alloc_base"], region["alloc_protect"], end, region["protect"], region["type"]
 
     def handle_api(self, dll, fn):
-        from unicorn import UcError
+        from unicorn import UC_ERR_NOMEM, UcError
         from unicorn.x86_const import (
             UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8, UC_X86_REG_R9,
             UC_X86_REG_RSP, UC_X86_REG_RIP,
@@ -1023,9 +1036,13 @@ class _Sandbox(Loader64):
             self._count_call(fn, ret_addr, rcx)
             modeled = self.model(dll, fn, self.arguments())
         except UcError as exc:
-            self._model_failed(fn, exc)
-            self.win32.last_error = 998
-            modeled = 0
+            if exc.errno == UC_ERR_NOMEM:
+                self.win32.last_error = 8
+                modeled = 0xC0000017 if fn.startswith(("Nt", "Zw", "Ldr")) else 0
+            else:
+                self._model_failed(fn, exc)
+                self.win32.last_error = 998
+                modeled = 0
         network_result = None
         if modeled is None and fn in unpack_network.DLL_EXPORTS.get(dll.lower(), ()):
             count = unpack_network.NARGS[fn]
@@ -1230,8 +1247,7 @@ class _Sandbox(Loader64):
             rax = self._unknown_answer(dll, fn)
 
         self._show_error()
-        if len(self.log) < 5000:
-            self.log.append(f"API #{self.api_calls}: {dll}!{fn} -> {rax:#x}")
+        self.log.append(f"API #{self.api_calls}: {dll}!{fn} -> {rax:#x}", (dll, fn, ret_addr))
         mu.reg_write(UC_X86_REG_RAX, rax)
         mu.reg_write(UC_X86_REG_RSP, rsp + 8)
         mu.reg_write(UC_X86_REG_RIP, ret_addr)
@@ -1245,6 +1261,8 @@ class _Sandbox(Loader64):
             return self.win32.fail(8)
         st_base = self.thread_stack_cursor
         st_size = 0x40000
+        if not self._memory_available(st_size + 0x2000):
+            return self.win32.fail(8)
         self.thread_stack_cursor += 0x50000
         self.mu.mem_map(st_base, st_size, UC_PROT_ALL)
         self._track_region(st_base, st_size, st_base, 0x04, 0x20000)
@@ -1307,7 +1325,7 @@ class _Sandbox(Loader64):
             modeled = 0xC0000005
         if modeled is not None:
             if isinstance(modeled, int):
-                self.log.append(f"Syscall {name} -> {modeled:#x}")
+                self.log.append(f"Syscall {name} -> {modeled:#x}", ("syscall", name))
                 mu.reg_write(UC_X86_REG_RAX, modeled)
             else:
                 self.pending_seh = ("call", modeled, name)
@@ -1383,6 +1401,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         if env.tracing is not None:
             return
         env._unwatch_block(region[0])
+        region = env._execution_span(region[0], addr)
         if len(env.dyn_exec_hits) < 16:
             env.dyn_exec_hits.append(addr)
             env._watch_clock(region[0], env._bytes(region[0], min(region[1], MAX_CLOCK_SCAN)))
@@ -2013,4 +2032,4 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             run_threads(env._new_wait([handle]))
             note_end()
 
-    return recover_run(env, execute, destination, t0)
+    return recover_run(env, execute, destination, t0, deadline)

@@ -369,6 +369,9 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
         return 1
 
     def api_GetExitCodeThread(self, a):
+        if self._child_thread(a[0]) is not None:
+            self._w32(a[1], self._child_thread_exit_code(a[0]))
+            return 1
         thread = self._thread_of(a[0])
         if thread is None:
             return self.win32.fail(6)

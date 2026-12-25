@@ -9,6 +9,7 @@
 #include <psapi.h>
 #include <setjmp.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -347,9 +348,12 @@ static void account(void)
 
 static void files(void)
 {
-    WCHAR path[MAX_PATH];
+    WCHAR path[MAX_PATH], renamed[MAX_PATH];
     char data[64] = {0};
     FILE *file;
+    WIN32_FIND_DATAW found;
+    STARTUPINFOW startup = {sizeof startup};
+    PROCESS_INFORMATION child;
 
     GetTempPathW(MAX_PATH, path);
     PathAppendW(path, L"peelback-check.txt");
@@ -361,7 +365,47 @@ static void files(void)
     file = _wfopen(path, L"rb");
     CHECK(file && fread(data, 1, sizeof data, file) == 16 && !strcmp(data, "start 0042\r\nend!"));
     fclose(file);
-    CHECK(DeleteFileW(path));
+    GetTempPathW(MAX_PATH, renamed);
+    PathAppendW(renamed, L"peelback-renamed.txt");
+    CHECK(MoveFileW(path, renamed));
+    CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(FindFirstFileW(path, &found) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    file = _wfopen(renamed, L"rb");
+    CHECK(file && fread(data, 1, sizeof data, file) == 16 && !strcmp(data, "start 0042\r\nend!"));
+    if (file) fclose(file);
+    CHECK(DeleteFileW(renamed));
+    CHECK(CreateFileW(renamed, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE &&
+          GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!SearchPathW(NULL, renamed, NULL, MAX_PATH, path, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!CreateProcessW(renamed, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child) &&
+          GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
+static void file_handles(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD done;
+    HANDLE file, alias = INVALID_HANDLE_VALUE, other, self = GetCurrentProcess();
+    char a = 0, b = 0, c = 0;
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    GetTempPathW(MAX_PATH, path);
+    PathAppendW(path, L"peelback-handles.txt");
+    file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, share, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    WriteFile(file, "ab", 2, &done, NULL);
+    SetFilePointer(file, 0, NULL, FILE_BEGIN);
+    other = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(other == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    other = CreateFileW(path, GENERIC_READ, share, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(DuplicateHandle(self, file, self, &alias, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+          ReadFile(file, &a, 1, &done, NULL) && ReadFile(alias, &b, 1, &done, NULL) &&
+          ReadFile(other, &c, 1, &done, NULL) && a == 'a' && b == 'b' && c == 'a');
+    CloseHandle(file);
+    CloseHandle(alias);
+    CloseHandle(other);
+    CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+    CHECK(!DuplicateHandle(self, (HANDLE)0x143954, self, &alias, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+          GetLastError() == ERROR_INVALID_HANDLE);
 }
 
 static DWORD WINAPI answer(void *pipe)
@@ -658,7 +702,22 @@ static void native(void)
     CHECK(ReadProcessMemory(child.hProcess, GetModuleHandleA("ntdll.dll"), copy, 2, NULL) && !memcmp(copy, "MZ", 2));
     CHECK(SuspendThread(child.hThread) == 1 && ResumeThread(child.hThread) == 2);
     CHECK(QueueUserAPC(first_part, child.hThread, 1) && WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT);
-    TerminateProcess(child.hProcess, 0);
+    CHECK(WaitForSingleObject(child.hThread, 0) == WAIT_TIMEOUT && GetExitCodeProcess(child.hProcess, &code) && code == STILL_ACTIVE);
+    CHECK(TerminateProcess(child.hProcess, 73) && WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(child.hProcess, &code) && code == 73);
+    CHECK(WaitForSingleObject(child.hThread, 0) == WAIT_OBJECT_0 && GetExitCodeThread(child.hThread, &code) && code == 73);
+    CloseHandle(child.hThread);
+    CloseHandle(child.hProcess);
+
+    SHELLEXECUTEINFOW execute = {sizeof execute, SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC};
+    execute.lpFile = L"C:\\Windows\\System32\\cmd.exe";
+    execute.lpParameters = L"/c exit 0";
+    execute.nShow = SW_HIDE;
+    CHECK(ShellExecuteExW(&execute) && execute.hProcess && WaitForSingleObject(execute.hProcess, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(execute.hProcess, &code) && code == 0 && CloseHandle(execute.hProcess));
+    execute.fMask = SEE_MASK_NOASYNC;
+    execute.hProcess = NULL;
+    CHECK(ShellExecuteExW(&execute) && !execute.hProcess);
 
     RtlInitUnicodeString(&name, L"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion");
     InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
@@ -718,6 +777,24 @@ static void section_views(void)
         unmap(process, whole);
     if (section)
         NtClose(section);
+
+    section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x20000, NULL);
+    whole = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, 0x20000, (void *)0x32000000);
+    part = NULL;
+    length = 0x1000;
+    shared = FALSE;
+    if (whole && !map(section, process, &part, 0, 0, &offset, &length, 2, 0, PAGE_READWRITE)) {
+        char *third = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0x10000, 0x2000, (void *)0x33000000);
+        CloseHandle(section);
+        ((volatile char *)whole)[0x10000] = 'a';
+        if (third && *(volatile char *)part == 'a' && *(volatile char *)third == 'a') {
+            *(volatile char *)part = 'b';
+            shared = UnmapViewOfFile(third) && ((volatile char *)whole)[0x10000] == 'b';
+        }
+        unmap(process, part);
+        UnmapViewOfFile(whole);
+    }
+    CHECK(shared);
 }
 
 static BOOL ends_with(const WCHAR *text, USHORT size, const WCHAR *end)
@@ -820,6 +897,25 @@ static void page_faults(void)
     CHECK(*fault_page == 4 && write_faults == 1);
     RemoveVectoredExceptionHandler(veh);
     VirtualFree(memory, 0, MEM_RELEASE);
+}
+
+static void process_memory(void)
+{
+    HANDLE self = GetCurrentProcess();
+    char *page = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    char a = 3, b = 0;
+    DWORD old;
+    SIZE_T done = 99;
+
+    *page = 1;
+    VirtualProtect(page, 1, PAGE_NOACCESS, &old);
+    CHECK(!ReadProcessMemory(self, page, &b, 1, &done) && GetLastError() == ERROR_PARTIAL_COPY && !done);
+    CHECK(!WriteProcessMemory(self, page, &a, 1, NULL) && GetLastError() == ERROR_NOACCESS);
+    VirtualProtect(page, 1, PAGE_READONLY, &old);
+    CHECK(!WriteProcessMemory(self, page, &a, 1, NULL) && *page == 1);
+    VirtualProtect(page, 1, PAGE_EXECUTE_READ, &old);
+    CHECK(WriteProcessMemory(self, page, &a, 1, &done) && done == 1 && *page == a);
+    VirtualFree(page, 0, MEM_RELEASE);
 }
 
 static BOOL CALLBACK enum_exception(HWND window, LPARAM value)
@@ -1155,6 +1251,7 @@ int main(void)
     system_state();
     account();
     files();
+    file_handles();
     pipes();
     waiting();
     mutexes();
@@ -1164,6 +1261,7 @@ int main(void)
     questions();
     address_space();
     page_faults();
+    process_memory();
     enumeration();
     surroundings();
     resources();

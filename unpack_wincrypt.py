@@ -6,6 +6,8 @@ Protectors and custom loaders decrypt themselves through these calls, so they ha
 import hashlib
 import struct
 
+from unpack_unicorn_ext import HOST_CHUNK, check_deadline, guest_chunks
+
 DWORD = 0xFFFFFFFF
 HASHES = {0x8003: "md5", 0x8004: "sha1", 0x800C: "sha256", 0x800D: "sha384", 0x800E: "sha512"}
 AES_BITS = {0x660E: 128, 0x660F: 192, 0x6610: 256}
@@ -31,6 +33,8 @@ class Rc4:
         state, i, j = self.state, self.i, self.j
         out = bytearray(data)
         for n, value in enumerate(out):
+            if not n & 0x3FFF:
+                check_deadline()
             i = (i + 1) & 0xFF
             a = state[i]
             j = (j + a) & 0xFF
@@ -151,13 +155,20 @@ class Aes:
         if not data:
             return b""
         if not encrypt:
-            plain = self._decrypt_blocks(data)
-            if self.mode == 2:  # CRYPT_MODE_ECB
-                return plain
-            before, self.chain = self.chain + data[:-16], data[-16:]
-            return (int.from_bytes(plain, "little") ^ int.from_bytes(before, "little")).to_bytes(len(data), "little")
+            out = bytearray()
+            for start in range(0, len(data), HOST_CHUNK):
+                check_deadline()
+                chunk = data[start:start + HOST_CHUNK]
+                plain = self._decrypt_blocks(chunk)
+                if self.mode != 2:  # CRYPT_MODE_ECB
+                    before, self.chain = self.chain + chunk[:-16], chunk[-16:]
+                    plain = (int.from_bytes(plain, "little") ^ int.from_bytes(before, "little")).to_bytes(len(chunk), "little")
+                out += plain
+            return bytes(out)
         out = bytearray()
         for start in range(0, len(data), 16):
+            if not start & 0xFFF:
+                check_deadline()
             block = data[start:start + 16]
             if self.mode == 2:
                 out += self._encrypt_block(block)
@@ -174,6 +185,24 @@ def derive_key(digest, algorithm, size):
         kind = "md5" if len(digest) == 16 else "sha1"
         digest = b"".join(hashlib.new(kind, bytes(b ^ pad for b in padded)).digest() for pad in (0x36, 0x5C))
     return digest[:size]
+
+
+def crypt_guest(cipher, mu, address, size, encrypt=False, padding=0):
+    """Read and transform the guest buffer in bounded blocks before writing the result."""
+    out = bytearray()
+    for chunk in guest_chunks(mu, address, size):
+        if padding and len(out) + len(chunk) == size:
+            chunk += bytes([padding]) * padding
+            padding = 0
+        out += cipher.crypt(bytes(chunk), encrypt)
+    if padding:
+        out += cipher.crypt(bytes([padding]) * padding, encrypt)
+    return bytes(out)
+
+
+def hash_guest(digest, mu, address, size):
+    for chunk in guest_chunks(mu, address, size & DWORD):
+        digest.update(chunk)
 
 
 class CryptoApi:
@@ -225,7 +254,7 @@ class CryptoApi:
     def _CryptHashData(self, a):
         if a[0] not in self.objects:
             return self.win32.fail(6)
-        self.objects[a[0]].update(self._read(a[1], a[2]))
+        hash_guest(self.objects[a[0]], self.mu, a[1], a[2])
         return 1
 
     def _CryptGetHashParam(self, a):
@@ -281,7 +310,7 @@ class CryptoApi:
         if key is None:
             return self.win32.fail(NTE_BAD_KEY)
         size = self._long(a[5])
-        plain = key.crypt(self._read(a[4], size))
+        plain = crypt_guest(key, self.mu, a[4], size)
         if a[2]:
             key.reset()
             if key.block > 1 and plain:
@@ -305,7 +334,7 @@ class CryptoApi:
             if (a[6] & DWORD) < size + padding:
                 self.mu.mem_write(a[5], struct.pack("<I", size + padding))
                 return self.win32.fail(234)
-            self.mu.mem_write(a[4], key.crypt(self._read(a[4], size) + bytes([padding]) * padding, encrypt=True))
+            self.mu.mem_write(a[4], crypt_guest(key, self.mu, a[4], size, encrypt=True, padding=padding))
         self.mu.mem_write(a[5], struct.pack("<I", size + padding))
         if a[2]:
             key.reset()

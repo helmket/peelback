@@ -17,17 +17,17 @@ import uuid
 
 from unpack_carve import find_pes, load_image, pe_at, preferred_base
 from unpack_decode import lznt1, xpress, xpress_huffman
-from unpack_desktop import FIRST_THREAD, REGISTRY, VM_NAMES
+from unpack_desktop import FIRST_THREAD, REGISTRY, SYSTEM_PROGRAMS, VM_NAMES, WINDOWS_FILES
 from unpack_formats import FormatError
-from unpack_memory import GRANULARITY, PAGE, RELEASE
+from unpack_memory import GRANULARITY, PAGE, RELEASE, SectionPages
 from unpack_oep import dll_export_rva
 from unpack_pipes import Pipes, PREFIX
 from unpack_start import RUN_RANK, split_command_line, with_program, WRITTEN_TO
 from unpack_system import character_type
 from unpack_triage import parse_tls_callbacks
-from unpack_unicorn_ext import _read_text
+from unpack_unicorn_ext import _read_text, check_deadline, guest_chunks
 import unpack_win32io
-from unpack_wincrypt import Aes, Rc4
+from unpack_wincrypt import Aes, Rc4, crypt_guest, hash_guest
 
 DWORD = 0xFFFFFFFF
 STUB_BASE = 0x400000
@@ -82,7 +82,7 @@ class CRuntime:
 
     # Startup and locale calls whose only visible effect is a zero result.
     CRT_ZERO = frozenset((
-        "free", "_free_base", "_aligned_free", "_cexit", "_c_exit", "__set_app_type", "_set_app_type", "_amsg_exit",
+        "_cexit", "_c_exit", "__set_app_type", "_set_app_type", "_amsg_exit",
         "signal", "__setusermatherr", "_controlfp", "_controlfp_s", "_control87", "_fpreset", "_lock", "_unlock",
         "_lock_file", "_unlock_file", "_lock_locales", "_unlock_locales",
         "_configthreadlocale", "_configure_narrow_argv", "_configure_wide_argv", "_initialize_narrow_environment",
@@ -133,19 +133,37 @@ class CRuntime:
         return self._heap(a[0] * a[1])
 
     def crt_realloc(self, a):
-        return self._grow(a[0], a[1]) if a[0] else self._heap(a[1])
+        if not a[0]:
+            return self._heap(a[1])
+        moved = self._grow(a[0], a[1]) if a[1] else 0
+        if moved and moved != a[0] or not a[1]:
+            self._free_heap(a[0])
+        return moved
+
+    def crt_free(self, a):
+        self._free_heap(a[0])
+        return 0
+
+    crt_free_base = crt_free
 
     def crt_aligned_malloc(self, a):
         block = self._heap(a[0] + a[1])
+        if not block:
+            return 0
         aligned = block + -block % max(a[1], 1)
-        self.blocks[aligned] = a[0], a[0]
+        if aligned != block:
+            self.aligned_heap[aligned] = block
+            self.blocks[aligned] = a[0], a[0]
         return aligned
 
     def crt_aligned_realloc(self, a):
         moved = self.crt_aligned_malloc(a[1:])
-        self.crt_memcpy([moved, a[0], min(self._block_size(a[0], 0), a[1])])
+        if moved and a[0]:
+            self.crt_memcpy([moved, a[0], min(self._block_size(a[0], 0), a[1])])
+            self.crt_free(a)
         return moved
 
+    crt_aligned_free = crt_free
     def crt_msize(self, a):
         return self._block_size(a[0], 0)
 
@@ -980,7 +998,7 @@ class Decoders:
         decompress = {2: lznt1, 3: xpress, 4: xpress_huffman}.get(a[0] & 0xFF)  # The high byte is the effort.
         if decompress is None:
             return 0xC000025F
-        packed = bytes(self.mu.mem_read(a[3], min(a[4] & DWORD, MAX_DECOMPRESSED)))
+        packed = b"".join(guest_chunks(self.mu, a[3], min(a[4] & DWORD, MAX_DECOMPRESSED)))
         try:
             plain = decompress(packed, min(a[2] & DWORD, MAX_DECOMPRESSED) + 0x1000 * (decompress is lznt1))
         except ValueError:
@@ -1001,9 +1019,9 @@ class Decoders:
     def api_SystemFunction032(self, a):
         """RC4 in advapi32. Both arguments lead to a length, the room there is and a pointer."""
         text, key = ((self._rp(item + 8), self._u32(item)) for item in a[:2])
-        if not key[1] or text[1] > MAX_DECOMPRESSED:
+        if not 0 < key[1] <= 256 or text[1] > MAX_DECOMPRESSED:
             return 0xC000000D
-        self.mu.mem_write(text[0], bytes(Rc4(self._bytes(*key)).crypt(self._bytes(*text))))
+        self.mu.mem_write(text[0], crypt_guest(Rc4(self._bytes(*key)), self.mu, *text))
         return 0
 
     api_SystemFunction033 = api_SystemFunction032
@@ -1057,9 +1075,12 @@ class Decoders:
     def api_CryptStringToBinary(self, a, wide):
         count, kind = a[1] & DWORD, a[2] & 0xFF
         text = self._text(a[0], wide, min(count, MAX_DECOMPRESSED) or MAX_DECOMPRESSED)
+        check_deadline()
         if kind in (0, 3, 6, 7):
             text = re.sub(r"-----(?:BEGIN|END)[^-\r\n]*-----", "", text)
+            check_deadline()
         text = re.sub(r"\s", "", text)
+        check_deadline()
         try:
             if kind in (4, 8, 12):
                 data = bytes.fromhex(text)
@@ -1104,7 +1125,7 @@ class Decoders:
         if name == "ChainingMode":
             item["mode"] = self._text(a[2], True, 64)
         elif name == "IV":
-            item["iv"] = self._bytes(a[2], a[3])
+            item["iv"] = self._bytes(a[2], min(a[3] & DWORD, 16))
         return 0
 
     def api_BCryptGetProperty(self, a):
@@ -1134,11 +1155,13 @@ class Decoders:
         return self._bcrypt_object(pointer, {"name": item["name"], "mode": item["mode"], "cipher": cipher})
 
     def api_BCryptGenerateSymmetricKey(self, a):
-        return self._bcrypt_key(a[0], a[1], self._bytes(a[4], a[5]))
+        return self._bcrypt_key(a[0], a[1], self._bytes(a[4], a[5])) if a[5] & DWORD <= 256 else 0xC000000D
 
     def api_BCryptImportKey(self, a):
-        blob = self._bytes(a[6], a[7])  # BCRYPT_KEY_DATA_BLOB_HEADER: magic, version, key size.
+        blob = self._bytes(a[6], min(a[7] & DWORD, 4096))  # BCRYPT_KEY_DATA_BLOB_HEADER: magic, version, key size.
         size = struct.unpack_from("<I", blob, 8)[0] if len(blob) >= 12 else 0
+        if not 0 < size <= min(256, len(blob) - 12):
+            return 0xC000000D
         return self._bcrypt_key(a[0], a[3], blob[12:12 + size])
 
     def _bcrypt_crypt(self, a, encrypt):
@@ -1146,11 +1169,12 @@ class Decoders:
         cipher = key.get("cipher")
         if cipher is None:
             return 0xC0000008
-        data, iv = self._bytes(a[1], a[2]), self._bytes(a[4], a[5]) or key.get("iv", b"")
+        length = a[2] & DWORD if a[1] else 0
+        iv = self._bytes(a[4], min(a[5] & DWORD, 16)) or key.get("iv", b"")
         padded = bool(a[9] & 1)
-        size = len(data) + (cipher.block - len(data) % cipher.block if encrypt and padded and cipher.block > 1 else 0)
+        padding = cipher.block - length % cipher.block if encrypt and padded and cipher.block > 1 else 0
         if a[8]:
-            self._w32(a[8], size)
+            self._w32(a[8], length + padding)
         if not a[6]:
             return 0
         if cipher.block > 1:
@@ -1160,8 +1184,7 @@ class Decoders:
             if key["mode"][-3:] not in ("CBC", "ECB"):
                 self.log.append(f"{key['mode']} is not supported")
                 return 0xC00000BB
-        data += bytes([size - len(data)]) * (size - len(data))
-        out = cipher.crypt(data, encrypt=encrypt)
+        out = crypt_guest(cipher, self.mu, a[1], length, encrypt, padding)
         if padded and not encrypt and cipher.block > 1 and out:
             if not 1 <= out[-1] <= 16 or out[-out[-1]:] != bytes([out[-1]]) * out[-1]:
                 return 0xC000003E
@@ -1194,7 +1217,7 @@ class Decoders:
         return self._bcrypt_object(a[1], {"name": item["name"], "mode": "", "hash": digest})
 
     def api_BCryptHashData(self, a):
-        self.bcrypt[a[0]]["hash"].update(self._bytes(a[1], a[2]))
+        hash_guest(self.bcrypt[a[0]]["hash"], self.mu, a[1], a[2] if a[1] else 0)
         return 0
 
     def api_BCryptFinishHash(self, a):
@@ -1205,7 +1228,7 @@ class Decoders:
         digest = self._digest(self.bcrypt.get(a[0], {}).get("name"))
         if digest is None or a[1]:
             return 0xC00000BB
-        digest.update(self._bytes(a[3], a[4]))
+        hash_guest(digest, self.mu, a[3], a[4] if a[3] else 0)
         self.mu.mem_write(a[5], digest.digest()[:a[6] & DWORD])
         return 0
 
@@ -1215,7 +1238,6 @@ class Decoders:
     api_BCryptDestroyHash = api_BCryptCloseAlgorithmProvider = api_BCryptDestroyKey
 
 
-MAX_SHARED_VIEW = 32 << 20
 CONSOLE_DEVICES = {"conin$": unpack_win32io.STANDARD_HANDLES[0], "conout$": unpack_win32io.STANDARD_HANDLES[1]}
 
 
@@ -1225,8 +1247,7 @@ class DroppedFiles(Pipes):
     INVALID_HANDLE = DWORD
 
     def _init_files(self):
-        self.views = {}
-        self.copy_views = set()
+        self.delete_on_close = {}
         self.win32.local_dlls = self.local_dlls = {}
         self.named_maps = {}
         if self.start.launch.context:
@@ -1238,7 +1259,7 @@ class DroppedFiles(Pipes):
                 self.named_objects[name] = item
             for name, data in context.get("mappings", {}).items():
                 self.named_maps[name] = {"data": bytearray.fromhex(data), "pos": 0, "writes": True,
-                                         "mapping": True, "image": False, "shown": {}}
+                                         "kind": "section", "mapping": True, "image": False, "size": len(data) // 2, "name": name}
         self.launch_environment = dict(self.environment)
         self.launch_registry = {key: dict(values) for key, values in self.registry.items()}
         self.launch_objects = self._object_state()
@@ -1310,7 +1331,7 @@ class DroppedFiles(Pipes):
             data = item["data"]
             if item["image"] or total + len(data) > MAX_MAPPING_STATE:
                 continue
-            self._sync_views([view for view, (source, _, _) in self.views.items() if source is data])
+            self._sync_file(data)
             saved[name] = data.hex()
             total += len(data)
         return saved
@@ -1354,7 +1375,7 @@ class DroppedFiles(Pipes):
             return self.win32.fail(8), []
         base = pe.image_base
         if base < GRANULARITY or base & (GRANULARITY - 1) or base + size > self.USER_END or any(
-                first < base + size and base <= last for first, last, _ in self.mu.mem_regions()):
+                first < base + size and base < end for first, end in self._address_ranges()):
             base = self._room(size)
         if not base:
             return self.win32.fail(8), []
@@ -1362,7 +1383,7 @@ class DroppedFiles(Pipes):
         if image is None:
             return self.win32.fail(193), []
         try:
-            self.mu.mem_map(base, size)
+            self._guest_map(base, size)
             self.mu.mem_write(base, image)
         except self.uc.UcError:
             return self.win32.fail(193), []
@@ -1425,7 +1446,7 @@ class DroppedFiles(Pipes):
             return 0 if base else 0xC0000135, calls
         return base, calls
 
-    def _open_path(self, path, access, disposition):
+    def _open_path(self, path, access, disposition, share=7, delete=False):
         """Open a file the sample created, or create one. Returns a handle, or 0 with the last error set."""
         if path.casefold().startswith(PREFIX):
             return self._join_pipe(path)
@@ -1435,12 +1456,33 @@ class DroppedFiles(Pipes):
         if device == "nul":
             file = {"data": bytearray(), "pos": 0, "name": "NUL", "writes": True, "discards": True}
         else:
+            path = self.win32.full_path(path)
+            modes = self._file_modes(access)
+            existing = self.win32.disk.get(path.casefold())
+            if existing and any(modes & ~other.get("share", 7) or other.get("modes", 0) & ~share
+                                for other in self._file_handles(existing["data"])):
+                return self.win32.fail(32)
+            if delete and not modes & 4:
+                return self.win32.fail(5)
             file = self.win32.open_created(path, access, disposition)
+            if file is None and self.win32.path_removed(path):
+                return 0
         if file is None:
             return self._open_existing(path) if disposition in (3, 4, 5) else 0
+        if device != "nul":
+            file.update(share=share, modes=modes)
+            if delete:
+                self.delete_on_close[id(file["data"])] = path
         handle = self._handle()
         self.win32.files[handle] = file
         return handle
+
+    @staticmethod
+    def _file_modes(access):
+        if access & 0x10000000:  # GENERIC_ALL
+            return 7
+        return (int(bool(access & 0xA0000021)) | int(bool(access & 0x40000006)) << 1 |
+                int(bool(access & 0x00010000)) << 2)
 
     def _object_name(self, attributes):
         """The path in an OBJECT_ATTRIBUTES structure."""
@@ -1452,30 +1494,38 @@ class DroppedFiles(Pipes):
         text = self._counted_text(address, True)
         return text[4:] if text.startswith("\\??\\") else text
 
+    def _section_name(self, attributes):
+        return self._object_name(attributes).removeprefix("\\BaseNamedObjects\\")
+
     def nt_CreateFile(self, a):
         # NtCreateFile dispositions: supersede 0, open 1, create 2, open or create 3, overwrite 4, overwrite or create 5.
         path = self._object_name(a[2])
-        handle = self._open_path(path, a[1], {0: 2, 1: 3, 2: 1, 3: 4, 4: 5, 5: 2}.get(a[7] & 7, 3)) if path else 0
+        disposition = {0: 2, 1: 3, 2: 1, 3: 4, 4: 5, 5: 2}.get(a[7] & 7, 3)
+        handle = self._open_path(path, a[1], disposition, a[6] & 7, bool(a[8] & 0x1000)) if path else 0
         if not handle:
-            return 0xC0000034
+            return {5: 0xC0000022, 32: 0xC0000043}.get(self.win32.last_error, 0xC0000034)
         self._wp(a[0], handle)
         self._wp(a[3], 0, 2 if a[7] & 7 != 1 else 1)
         return 0
 
     def nt_WriteFile(self, a):
         file = self.win32.files.get(a[0])
-        if file is None:
+        if file is None or file.get("mapping"):
             return 0xC0000008
         if a[7]:
             file["pos"] = struct.unpack("<Q", self.mu.mem_read(a[7], 8))[0] & 0x7FFFFFFF
+        self._sync_file(file["data"])
+        start = file["pos"]
         if not self.win32.write(file, self._bytes(a[5], a[6])):
             return 0xC0000022
+        self._publish_file_write(file["data"], start, file["pos"])
         self._wp(a[4], 0, a[6] & DWORD)
         return 0
 
     def api_CreateFile(self, a, wide):
         path = self._text(a[0], wide)
-        return (self._open_path(path, a[1] & DWORD, a[4] & DWORD) if path else self.win32.fail(3)) or self.INVALID_HANDLE
+        handle = self._open_path(path, a[1] & DWORD, a[4] & DWORD, a[2] & 7, bool(a[5] & 0x04000000)) if path else 0
+        return handle or self.INVALID_HANDLE
 
     api_CreateFileTransacted = api_CreateFile
 
@@ -1498,87 +1548,165 @@ class DroppedFiles(Pipes):
         if name and (len(self.named_maps) >= MAX_NAMED_MAPS or max(size, len(file["data"]) if file else 0) +
                      sum(len(item["data"]) for item in self.named_maps.values()) > MAX_NAMED_MAP_BYTES):
             return self.win32.fail(8)
-        if file is None:
-            file = {"data": bytearray(min(size, MAX_DECOMPRESSED)), "pos": 0, "writes": True}
-        elif size > len(file["data"]) and not self.win32.write({**file, "pos": min(size, MAX_DECOMPRESSED)}, b""):
+        mapping = self._new_section(file, size, bool(a[2] & SEC_IMAGE), name)
+        if mapping is None:
             return 0
-        image = bool(a[2] & SEC_IMAGE)
-        if image and load_image(file["data"]) is None:
-            return self.win32.fail(193)
-        mapping = {**file, "pos": 0, "mapping": True, "image": image, "shown": {}}
-        if name:
-            self.named_maps[name] = mapping
         self.win32.last_error = 0
         return self._mapping_handle(mapping)
+
+    def _new_section(self, file, size, image, name=""):
+        data = file["data"] if file else None
+        if image:
+            if data is not None:
+                self._sync_file(data)
+            data = bytes(data) if data else b""
+            loaded = load_image(data)
+            if loaded is None:
+                self.win32.fail(193)
+                return None
+            size = len(loaded)
+        else:
+            size = size or (len(data) if data is not None else 0)
+            if not 0 < size <= self.MAX_COMMIT or not self._memory_available(size):
+                self.win32.fail(8 if size else 87)
+                return None
+            if file is None:
+                data = bytearray(size)
+            elif size > len(data) and not self.win32.write({**file, "pos": size}, b""):
+                return None
+        section = {"kind": "section", "mapping": True, "data": data, "size": size, "image": image,
+                   "path": file.get("name", "") if file else "", "name": name}
+        if name:
+            self.named_maps[name] = section
+        return section
 
     def _mapping_handle(self, mapping):
         handle = self._handle()
         self.win32.files[handle] = mapping
         return handle
 
+    def _file_handles(self, data):
+        return (item for item in self.win32.files.values() if item.get("data") is data and not item.get("mapping"))
+
     def _close_file(self, handle):
         file = self.win32.files.pop(handle, None)
-        if file and file.get("mapping") and not file.get("shown") and not any(
-                item is file for item in self.win32.files.values()):
-            for name in [name for name, item in self.named_maps.items() if item is file]:
-                del self.named_maps[name]
+        if file and file.get("mapping"):
+            self._close_mapping(file)
+        elif file:
+            data = file["data"]
+            path = self.delete_on_close.get(id(data))
+            if path and next(self._file_handles(data), None) is None:
+                del self.delete_on_close[id(data)]
+                item = self.win32.disk.get(path.casefold())
+                if item is not None and item["data"] is data:
+                    self._unlink_file(path.casefold())
         return file is not None
+
+    def _close_mapping(self, mapping):
+        name = mapping.get("name")
+        if (name and self.named_maps.get(name) is mapping and not any(item is mapping for item in self.win32.files.values())
+                and not any(view[0] is mapping for view in self.views.values())
+                and not any(view["mapping"] is mapping for child in self.children.values() for view in child.shared.values())):
+            del self.named_maps[name]
 
     def api_OpenFileMapping(self, a, wide):
         mapping = self.named_maps.get(self._text(a[2], wide, 260)) if a[2] else None
         return self._mapping_handle(mapping) if mapping is not None else self.win32.fail(2)
 
     def api_MapViewOfFile(self, a, place=0):
-        file = self.win32.files.get(a[0])
-        if file is None or not file.get("mapping"):
+        mapping = self.win32.files.get(a[0], {})
+        if not mapping.get("mapping"):
             return self.win32.fail(6)
         start = (a[2] & DWORD) << 32 | a[3] & DWORD
-        if file["image"]:
-            address = self._allocate(len(load_image(file["data"])), place)
-            if address:
-                self.mu.mem_write(address, load_image(file["data"], address))
-            return address
-        contents = file["data"]
-        size = min(a[4] or len(contents), len(contents) - start)
-        if size <= 0:
+        if (place | start) & (GRANULARITY - 1):
+            return self.win32.fail(1132)
+        access = a[1] & DWORD
+        protect = 0x04 if access & 2 else 0x08 if access & 1 else 0x02
+        if access & 0x20:
+            protect <<= 4
+        return self._section_view(mapping, place, start, a[4], protect)
+
+    def _section_view(self, mapping, place, offset, size, protect, child=None):
+        """Map one view. File-backed sections over the same file share the same host pages."""
+        if mapping["image"]:
+            size, offset, protect = mapping["size"], 0, 0x40
+        extent = mapping["size"]
+        size = size or extent - offset
+        if not 0 < size <= extent - offset:
             return self.win32.fail(87)
-        if a[1] & 3 == 1:  # FILE_MAP_COPY without FILE_MAP_WRITE
-            self._sync_views([view for view, (source, _, _) in self.views.items() if source is contents])
-            address = self._allocate(size, place, protect=0x80 if a[1] & 0x20 else 0x08)
-            if address:
-                self.mu.mem_write(address, bytes(contents[start:start + size]))
-                self.copy_views.add(address)
-            return address
-        address = file["shown"].get((start, a[4]))  # Both views show the same memory.
-        if not address:  # A new view starts with what was written through the others.
-            self._sync_views([view for view, (source, _, _) in self.views.items() if source is contents])
-            if place or len(contents) > MAX_SHARED_VIEW:
-                address = self._allocate(size, place)
-                if address:
-                    self.mu.mem_write(address, bytes(contents[start:start + size]))
-            else:  # Views of different parts show the same memory too.
-                if not file.get("whole"):
-                    file["whole"] = self._allocate(len(contents))
-                    if file["whole"]:
-                        self.mu.mem_write(file["whole"], bytes(contents))
-                address = file["whole"] and file["whole"] + start
-        if address:
-            file["shown"][start, a[4]] = address
-            if file.get("writes") and a[1] & 2:
-                self.views[address] = (contents, start, max(size, self.views.get(address, (0, 0, 0))[2]))
+        rounded = (size + PAGE - 1) & -PAGE
+        data = mapping["data"]
+        pages = None
+        if not mapping["image"]:
+            pages = self.section_pages.get(id(data))
+            if pages is None:
+                self.section_pages[id(data)] = pages = SectionPages(data)
+            growth = max(0, ((offset + rounded + GRANULARITY - 1) & -GRANULARITY) - pages.size)
+            if not self._memory_available(growth + rounded):
+                return self.win32.fail(8)
+            try:
+                pages.extend(offset + rounded)
+            except (OSError, MemoryError, OverflowError):
+                return self.win32.fail(8)
+
+        private = mapping["image"] or bool(protect & 0x88)
+        if child:
+            address = child.allocate(place, rounded)
+            if not address:
+                return self.win32.fail(8)
+            if private:
+                child.write(address, load_image(data, address) if mapping["image"] else pages.read(offset, size))
+            else:
+                child.shared[address] = {"mapping": mapping, "pages": pages, "offset": offset, "size": rounded}
+        else:
+            address = self._allocate(rounded, place, protect=protect, pages=None if private else pages, offset=offset)
+            if not address:
+                return 0
+            if private:
+                self.mu.mem_write(address, load_image(data, address) if mapping["image"] else pages.read(offset, size))
+            self.views[address] = (mapping, rounded, pages if not private else None, offset)
         return address
 
     def api_MapViewOfFileEx(self, a):
         return self.api_MapViewOfFile(a, a[5])
 
-    def _sync_views(self, addresses=None):
-        """Copy what was written through mapped views back into their files."""
-        for address in list(self.views) if addresses is None else addresses:
-            contents, start, size = self.views[address]
-            contents[start:start + size] = self.mu.mem_read(address, size)
+    def _sync_file(self, data):
+        pages = getattr(self, "section_pages", {}).get(id(data))
+        if pages is not None:
+            pages.sync()
+
+    def _publish_file_write(self, data, start, end):
+        pages = self.section_pages.get(id(data))
+        if pages is not None and start < end:
+            pages.write(start, data[start:end])
+            self._invalidate_section(pages, start, end - start)
+
+    def _file_transfer(self, name, a):
+        file = self.win32.files.get(a[0])
+        if file is None:
+            return super()._file_transfer(name, a)
+        if file.get("mapping"):
+            return self.win32.fail(6)
+        data = file["data"]
+        pages = self.section_pages.get(id(data))
+        if pages is not None:
+            pages.sync()
+        before = file["pos"]
+        if a[4]:
+            before = self._u32(a[4] + 2 * self.PTR) | self._u32(a[4] + 2 * self.PTR + 4) << 32
+            if before == (1 << 64) - 1:
+                before = len(data)
+        done = super()._file_transfer(name, a)
+        if done and name == "WriteFile":
+            self._publish_file_write(data, before, file["pos"])
+        return done
 
     def api_FlushViewOfFile(self, a):
-        self._sync_views([address for address in (a[0],) if address in self.views])
+        view = next((view for base, view in self.views.items() if base <= a[0] < base + view[1]), None)
+        if view is None:
+            return self.win32.fail(487)
+        if view[2] is not None:
+            view[2].sync()
         return 1
 
     def api_MapViewOfFileFromApp(self, a):
@@ -1590,16 +1718,16 @@ class DroppedFiles(Pipes):
         return self.api_CreateFileMapping((*a[:3], size >> 32, size), True)
 
     def api_UnmapViewOfFile(self, a):
-        if a[0] in self.copy_views:
-            self.copy_views.remove(a[0])
-            return self.api_VirtualFree((a[0], 0, RELEASE))
-        self.api_FlushViewOfFile(a)
-        self.views.pop(a[0], None)
-        for file in self.win32.files.values():
-            for part in [part for part, address in file.get("shown", {}).items() if address == a[0]]:
-                del file["shown"][part]  # Whoever maps it again gets a new view.
-            if not file.get("shown", True):
-                file.pop("whole", None)
+        view = self.views.get(a[0])
+        if view is None:
+            return self.win32.fail(487)
+        mapping, _, pages, _ = view
+        if pages is not None:
+            pages.sync()
+        if not self._free_memory((a[0], 0, RELEASE), view=True):
+            return 0
+        del self.views[a[0]]
+        self._close_mapping(mapping)
         return 1
 
     api_UnmapViewOfFileEx = api_UnmapViewOfFile
@@ -1607,11 +1735,35 @@ class DroppedFiles(Pipes):
     def api_DeleteFile(self, a, wide):
         path = self._text(a[0], wide)
         self.log.append(f"DeleteFile {path!r}")
-        if self.win32.created(path) is not None:
-            return 1  # Keep the contents: samples delete what they dropped once it has run.
-        return 1 if self.win32.is_program(path) else self.win32.fail(2)
+        key = self.win32.full_path(path).casefold()
+        if not self._can_remove_file(key):
+            return 0
+        self._unlink_file(key)
+        return 1
+
+    def _can_remove_file(self, key):
+        item = self.win32.disk.get(key)
+        if item is None:
+            return self.win32.fail(5 if self.win32.is_program(key) else 2)
+        if item.get("readonly"):
+            return self.win32.fail(5)
+        if any(not handle.get("share", 7) & 4 for handle in self._file_handles(item["data"])):
+            return self.win32.fail(32)
+        return 1
+
+    def _unlink_file(self, key):
+        item = self.win32.remove_path(key)
+        self._sync_file(item["data"])
+        if not item["data"] and not item.get("launches"):
+            return
+        deleted = self.win32.deleted_files
+        deleted.append(item)
+        while len(deleted) > unpack_win32io.MAX_SNAPSHOT_FILES or sum(len(file["data"]) for file in deleted) > unpack_win32io.MAX_DISK:
+            deleted.pop(0)
 
     def _copy(self, source, target):
+        if self.win32.path_removed(source):
+            return self.win32.fail(2)
         file = self.win32.created(source)
         data = file["data"] if file else self.data if self.win32.is_program(source) else self._system_file(source)
         if data is None:
@@ -1625,9 +1777,41 @@ class DroppedFiles(Pipes):
     api_CopyFileEx = api_CopyFile
 
     def api_MoveFile(self, a, wide):
-        return self._copy(self._text(a[0], wide), self._text(a[1], wide)) if a[1] else 1
+        return self._move_file(self._text(a[0], wide), self._text(a[1], wide)) if a[1] else self.win32.fail(87)
 
-    api_MoveFileEx = api_MoveFileWithProgress = api_MoveFile
+    def api_MoveFileEx(self, a, wide):
+        if a[2] & 4:  # MOVEFILE_DELAY_UNTIL_REBOOT
+            return 1
+        return self._move_file(self._text(a[0], wide), self._text(a[1], wide), bool(a[2] & 1)) if a[1] else self.win32.fail(87)
+
+    def api_MoveFileWithProgress(self, a, wide):
+        return self.api_MoveFileEx((*a[:2], a[4]), wide)
+
+    def _move_file(self, source, target, replace=False):
+        key = self.win32.full_path(source).casefold()
+        target = self.win32.full_path(target)
+        destination = target.casefold()
+        if not self._can_remove_file(key):
+            return 0
+        if destination != key and destination in self.win32.disk:
+            if not replace:
+                return self.win32.fail(183)
+            if not self._can_remove_file(destination):
+                return 0
+            self._unlink_file(destination)
+        elif self.win32.is_program(target) or destination in self.win32.directories:
+            return self.win32.fail(5)
+        item = self.win32.remove_path(key)
+        item["path"] = target
+        if key != destination:
+            item.pop("known", None)
+        item.pop("version", None)
+        self.win32.disk[destination] = item
+        for handle in self._file_handles(item["data"]):
+            handle["name"] = target
+        if id(item["data"]) in self.delete_on_close:
+            self.delete_on_close[id(item["data"])] = target
+        return 1
 
     def api_CopyFile2(self, a):
         return 0 if self.api_CopyFile(a, True) else 0x80070002
@@ -1642,11 +1826,14 @@ class DroppedFiles(Pipes):
         sources = self._bytes(self._rp(a[0] + 2 * self.PTR), 4096)
         sources = sources.decode("utf-16le" if wide else "cp1252", "replace").split("\0\0")[0].split("\0")
         target = self._rp(a[0] + 3 * self.PTR)
-        if self._u32(a[0] + self.PTR) in (1, 2, 4) and target:
+        operation = self._u32(a[0] + self.PTR)
+        if operation in (1, 2, 4) and target:
             folder = self.win32.full_path(self._text(target, wide)).rstrip("\\")
             inside = folder.casefold() in self.win32.directories
+            transfer = self._copy if operation == 2 else self._move_file
             for source in sources:
-                self._copy(source, ntpath.join(folder, ntpath.basename(source)) if inside else folder)
+                if not transfer(source, ntpath.join(folder, ntpath.basename(source)) if inside else folder):
+                    return self.win32.last_error
         return 0
 
     def api_GetTempFileName(self, a, wide):
@@ -1696,33 +1883,59 @@ class DroppedFiles(Pipes):
             self.win32.note_started(command, service, application, cwd, environment=environment, child_pid=child_pid)
 
     def api_WinExec(self, a):
-        self._launch(self._text(a[0], False, 1024))
+        command = self._text(a[0], False, 1024)
+        if self.win32.removed_program(split_command_line(command)[0]):
+            return 2
+        self._launch(command)
         return 33
 
-    def _shell_execute(self, file, parameters, directory, wide):
+    def _shell_execute(self, file, parameters, directory, wide, process_out=0):
         file, parameters, cwd = (self._text(p, wide, 1024) if p else "" for p in (file, parameters, directory))
+        application = file.strip('"')
+        folder = self.win32.full_path(cwd) if cwd else None
+        if self.win32.removed_program(application, folder):
+            return self.win32.fail(2)
         command = f'"{file}" {parameters}' if " " in file and file[0] != '"' else f"{file} {parameters}"
-        self._launch(command, application=file.strip('"'), cwd=cwd)
+        if process_out:
+            known, _ = self.win32.resolve_process(f'"{application}"', cwd=folder, fallback=self._system_process_file)
+            if known:
+                application = known["path"]
+        if process_out and ntpath.splitext(application)[1].casefold() in (".exe", ".com", ".bat", ".cmd"):
+            process, thread, _ = self._start_child(command, application, False, cwd)
+            if not process:
+                return 0
+            del self.objects[thread]
+            self._wp(process_out, process)
+        else:
+            self._launch(command, application=application, cwd=cwd)
+        return 1
 
     def api_ShellExecute(self, a, wide):
-        self._shell_execute(a[2], a[3], a[4], wide)
-        return 42
+        return 42 if self._shell_execute(a[2], a[3], a[4], wide) else 2
 
     def api_ShellExecuteEx(self, a, wide):
-        base = a[0] + (0x18 if self.PTR == 8 else 0x10)
-        self._shell_execute(self._rp(base), self._rp(base + self.PTR), self._rp(base + 2 * self.PTR), wide)
-        return 1
+        info = a[0]
+        process = info + (0x68 if self.PTR == 8 else 0x38)
+        if not info or self._u32(info) < process + self.PTR - info:
+            return self.win32.fail(87)
+        self._wp(process, 0)
+        base = info + (0x18 if self.PTR == 8 else 0x10)
+        return self._shell_execute(self._rp(base), self._rp(base + self.PTR), self._rp(base + 2 * self.PTR), wide,
+                                   process if self._u32(info + 4) & 0x40 else 0)  # SEE_MASK_NOCLOSEPROCESS
 
 
 class Child:
     """The memory of another process, as far as the sample writes to it."""
 
-    def __init__(self, name, pid, image=None, base=STUB_BASE, entry=0, peb=0, pointer_size=4):
+    def __init__(self, name, pid, image=None, base=STUB_BASE, entry=0, peb=0, pointer_size=4, available=None):
         self.name, self.pid, self.entry, self.peb, self.base = name, pid, entry, peb, base
+        self.path = None
         self.regions = {}
         self.shared = {}
+        self.available = available
         self.written = False
         self.starts = []
+        self.exit_code = None
         self.first_thread = {"entry": entry, "suspend_count": 0, "started": True, "apcs": []}
         self.launch = None  # The command line and the program that run once a suspended process is resumed.
         self.waited = False
@@ -1735,7 +1948,7 @@ class Child:
 
     def allocate(self, address, size):
         size = max(size + 0xFFF & ~0xFFF, 0x1000)
-        if size + sum(map(len, self.regions.values())) > MAX_CHILD_MEMORY:
+        if size + sum(map(len, self.regions.values())) > MAX_CHILD_MEMORY or self.available and not self.available(size):
             return 0
         if not address:
             address = 0x02000000
@@ -1752,6 +1965,10 @@ class Child:
 
     def read(self, address, size):
         base = self._find(address)
+        if base in self.shared:
+            item = self.shared[base]
+            offset = address - base
+            return item["pages"].read(item["offset"] + offset, min(size, item["size"] - offset))
         return bytes(self.regions[base][address - base:address - base + size]) if base is not None else b""
 
     def write(self, address, data):
@@ -1761,8 +1978,18 @@ class Child:
             if not base:
                 return False
         offset, region = address - base, self.regions[base]
+        if base in self.shared:
+            item = self.shared[base]
+            if offset + len(data) > item["size"]:
+                return False
+            item["pages"].write(item["offset"] + offset, data)
+            self.written = True
+            return True
         if offset + len(data) > len(region):
-            region += bytes(offset + len(data) - len(region))
+            growth = offset + len(data) - len(region)
+            if growth + sum(map(len, self.regions.values())) > MAX_CHILD_MEMORY or self.available and not self.available(growth):
+                return False
+            region += bytes(growth)
         region[offset:offset + len(data)] = data
         self.written = self.written or base != self.peb
         return True
@@ -1788,15 +2015,23 @@ class ChildProcesses:
 
     def _child_ended(self, child):
         """A program that the sample started is over at once, since only its start is recorded. Others keep running."""
-        return child is None or child.pid not in self.INJECTABLE and child.launch is None
+        return child is None or child.exit_code is not None or child.pid not in self.INJECTABLE and child.launch is None
+
+    def _child_exit_code(self, child):
+        return (child.exit_code or 0) if child is not None and self._child_ended(child) else 259
 
     def _child_thread(self, handle):
         return self.objects.get(handle, {}).get("remote")
+
+    def _child_thread_exit_code(self, handle):
+        child = self._child(handle)
+        return child.exit_code if child.exit_code is not None else 0 if self._child_thread(handle)["started"] else 259
 
     def _child_thread_handle(self, child, thread):
         return self._object("process thread", child=child, remote=thread)
 
     def _add_child(self, child):
+        child.available = self._memory_available
         self.children[child.pid] = child
         return self._object("process", child=child), self._child_thread_handle(child, child.first_thread)
 
@@ -1805,6 +2040,8 @@ class ChildProcesses:
         child.starts.append(address)
 
     def _new_child_thread(self, child, entry, suspended):
+        if child.exit_code is not None:
+            return self.win32.fail(5)
         if not suspended:
             self._child_start(child, entry)
         return self._child_thread_handle(child, {"entry": entry, "suspend_count": int(suspended),
@@ -1816,6 +2053,8 @@ class ChildProcesses:
         cwd = self._text(a[7], wide, 1024) if a[7] else ""
         environment = self._process_environment(a[6], bool(a[5] & 0x400)) if a[6] else None
         process, thread, child = self._start_child(command, application, bool(a[5] & 4), cwd, environment)
+        if child is None:
+            return 0
         if a[9]:
             self._wp(a[9], process, thread)
             self._w32(a[9] + 2 * self.PTR, child.pid, child.pid + 4)
@@ -1839,24 +2078,44 @@ class ChildProcesses:
 
     def _start_child(self, command, application, suspended, cwd="", environment=None):
         """Start a program. Returns the handles of its process and its thread, and its record."""
+        file, command = self.win32.resolve_process(command, application, fallback=self._system_process_file)
+        if file is None:
+            self.win32.fail(2)
+            return 0, 0, None
+        name = ntpath.basename(file["path"])
+        if file["data"] is not None:
+            application = file["path"]
         pid = self._new_id()
-        self._launch(command, application=application, suspended=suspended, cwd=cwd, environment=environment, child_pid=pid)
-        path = application or split_command_line(command.strip())[0]
-        name = ntpath.basename(path.replace("/", "\\")) or "child.exe"
-        created = self.win32.created(path)
-        if self.win32.is_sample(created["data"]) if created else name.lower() in (
-                self.filename.lower(), self.filename.lower().rsplit(".", 1)[0]):
+        if file["data"] is not None and self.win32.is_sample(file["data"]):
             image, base, entry = self.initial, self.base, self.entry
         else:
             image, base = self._placeholder_image(), STUB_BASE
             entry = base + 0x1000
+        if not self._memory_available(len(image) + PAGE):
+            self.win32.fail(8)
+            return 0, 0, None
+        self._launch(command, application=application, suspended=suspended, cwd=cwd, environment=environment, child_pid=pid)
         child = Child(name, pid, image, base, entry, self.PEB, self.PTR)
+        child.path = file["path"]
         if suspended:
             context = self._launch_state(environment) if self.suspended_state_bytes < MAX_SUSPENDED_STATE else ("", "", "")
             self.suspended_state_bytes += len(context[0])
             child.launch = command, application, self.win32.full_path(cwd) if cwd else self.win32.cwd, context
         child.first_thread.update(suspend_count=int(suspended), started=not suspended)
         return (*self._add_child(child), child)
+
+    def _system_process_file(self, path, cwd, default_extension):
+        path = path.rstrip(" ")
+        if default_extension and not ntpath.splitext(path)[1]:
+            path += ".exe"
+        full = self.win32.full_path(path, cwd).casefold()
+        for folder, names in ((unpack_win32io.SYSTEM_DIR, SYSTEM_PROGRAMS), (unpack_win32io.WINDOWS_DIR, WINDOWS_FILES)):
+            for name in names:
+                candidate = ntpath.join(folder, name)
+                if name.endswith(".exe") and (full == candidate.casefold() or path.casefold() == name.casefold()):
+                    if not self.win32.path_removed(candidate):
+                        return {"path": candidate, "data": None}
+        return None
 
     def api_InitializeProcThreadAttributeList(self, a):
         # The first call has no list and asks for the size.
@@ -1892,6 +2151,8 @@ class ChildProcesses:
         place = a[8] + PROCESS_PARAMETERS[self.PTR]
         application, command = (self._path_text(place + offset) for offset in (0, 2 * self.PTR))
         process, thread, _ = self._start_child(command, application, bool(a[7] & 1))
+        if not process:
+            return 0xC0000034 if self.win32.last_error == 2 else 0xC0000017
         self._wp(a[0], process)
         self._wp(a[1], thread)
         return 0
@@ -1937,16 +2198,30 @@ class ChildProcesses:
         child = self.children.get(identity - 4) or self._running_child(identity - FIRST_THREAD)
         if child is None:
             return self.win32.fail(87)
+        child.available = self._memory_available
         self.children[child.pid] = child
         return self._child_thread_handle(child, child.first_thread)
 
     def api_TerminateProcess(self, a):
-        if self._child(a[0]) is None and a[0] == self.CURRENT_PROCESS:
-            return self._quit(a[1] & DWORD)
+        handle, code = a[0], a[1] & DWORD
+        if handle == self.CURRENT_PROCESS:
+            return self._quit(code)
+        item = self.objects.get(handle, {})
+        if item.get("kind") != "process":
+            return self.win32.fail(6)
+        child = item["child"]
+        if child.exit_code is not None:
+            return self.win32.fail(5)
+        if child.launch:
+            self.suspended_state_bytes -= len(child.launch[3][0])
+            child.launch = None
+        child.exit_code = code
         return 1
 
     def api_GetExitCodeProcess(self, a):
-        self._w32(a[1], 0 if a[0] in self.objects and self._signaled(a[0]) else 259)
+        if a[0] != self.CURRENT_PROCESS and self.objects.get(a[0], {}).get("kind") != "process":
+            return self.win32.fail(6)
+        self._w32(a[1], self._child_exit_code(self._child(a[0])))
         return 1
 
     def _capture(self, child, address):
@@ -1956,10 +2231,13 @@ class ChildProcesses:
         end = next((end for start, end, _ in self.mu.mem_regions() if start <= address <= end), address)
         found = pe_at(bytes(self.mu.mem_read(address, min(end + 1 - address, 32 * 1024 * 1024))))
         if found and all(found[0] != item[2] for item in self.captured):
-            self.captured.append((f"written to {child.name}", address, found[0], child))
+            self._keep_child_payloads(((f"written to {child.name}", address, found[0], child),))
 
-    def _write_child(self, handle, address, source, size, written):
+    def _write_child(self, handle, address, source, size, written, patch_code=False):
         child = self._child(handle)
+        if size and (not self._usable(source, size)
+                     or child is None and not self._usable(address, size, write=True, patch_code=patch_code)):
+            return False
         data = self._bytes(source, size)
         if child is None:
             self._write_guest_memory(address, data)
@@ -1968,14 +2246,22 @@ class ChildProcesses:
                 self._capture(child, source)
             if data and not child.write(address, data):
                 return False
+            base = child._find(address)
+            view = child.shared.get(base)
+            if data and view is not None:
+                self._invalidate_section(view["pages"], view["offset"] + address - base, len(data))
         if written:
             self._wp(written, len(data))
         return True
 
     def api_WriteProcessMemory(self, a):
-        return 1 if self._write_child(*a[:5]) else self.win32.fail(998)
+        if a[0] != self.CURRENT_PROCESS and self._child(a[0]) is None:
+            return self.win32.fail(6)
+        return 1 if self._write_child(*a[:5], patch_code=True) else self.win32.fail(998)
 
     def nt_WriteVirtualMemory(self, a):
+        if a[0] != self.CURRENT_PROCESS and self._child(a[0]) is None:
+            return 0xC0000008
         return 0 if self._write_child(*a[:5]) else 0xC0000005
 
     def _read_child(self, handle, address, buffer, size, read):
@@ -1983,19 +2269,28 @@ class ChildProcesses:
         # System DLLs have the same place in every process.
         shared = child and child._find(address) is None and any(
             base <= address < base + length for base, length in self.system_modules())
+        if size and (not self._usable(buffer, size, write=True)
+                     or (child is None or shared) and not self._usable(address, size)):
+            if read:
+                self._wp(read, 0)
+            return False
         data = child.read(address, size) if child and not shared else self._bytes(address, size)
         if len(data) < size:
             return False
         if data:
-            self.mu.mem_write(buffer, data)
+            self._write_guest_memory(buffer, data)
         if read:
             self._wp(read, size)
         return True
 
     def api_ReadProcessMemory(self, a):
+        if a[0] != self.CURRENT_PROCESS and self._child(a[0]) is None:
+            return self.win32.fail(6)
         return 1 if self._read_child(*a[:5]) else self.win32.fail(299)
 
     def nt_ReadVirtualMemory(self, a):
+        if a[0] != self.CURRENT_PROCESS and self._child(a[0]) is None:
+            return 0xC0000008
         return 0 if self._read_child(*a[:5]) else 0x8000000D
 
     def api_VirtualAllocEx(self, a):
@@ -2028,13 +2323,23 @@ class ChildProcesses:
         return self.nt_AllocateVirtualMemory((*a[:2], 0, *a[2:5]))
 
     def api_VirtualFreeEx(self, a):
-        return 1 if self._child(a[0]) else self.api_VirtualFree(a[1:])
+        child = self._child(a[0])
+        if child is None:
+            return self.api_VirtualFree(a[1:])
+        address, size, kind = a[1], a[2], a[3] & DWORD
+        region = child.regions.get(address)
+        if kind != RELEASE or size:
+            return self.win32.fail(87)
+        if region is None or address in child.shared:
+            return self.win32.fail(487)
+        if child.written:
+            self._keep_child_payloads(self._child_payloads(child, address, region))
+        del child.regions[address]
+        return 1
 
     def nt_FreeVirtualMemory(self, a):
-        if self._child(a[0]):
-            return 0
         size = self._rp(a[2]) if a[2] else 0
-        done = self.api_VirtualFree([self._rp(a[1]), 0 if a[3] & DWORD == 0x8000 else size, a[3]])
+        done = self.api_VirtualFreeEx([a[0], self._rp(a[1]), 0 if a[3] & DWORD == RELEASE else size, a[3]])
         return None if done is None else 0 if done else 0xC0000045
 
     def api_VirtualProtectEx(self, a):
@@ -2134,6 +2439,9 @@ class ChildProcesses:
         return self._resume_child_thread(child, thread) if thread is not None else self.win32.fail(6)
 
     def _resume_child_thread(self, child, thread):
+        if child.exit_code is not None:
+            self.win32.fail(5)
+            return DWORD
         count = thread["suspend_count"]
         thread["suspend_count"] = max(0, count - 1)
         if count != 1:
@@ -2162,6 +2470,8 @@ class ChildProcesses:
         count = self.api_ResumeThread(a)
         if count is None:
             return None
+        if count == DWORD:
+            return 0xC000004B  # STATUS_THREAD_IS_TERMINATING
         if a[1]:
             self._w32(a[1], count)
         return 0
@@ -2176,7 +2486,7 @@ class ChildProcesses:
 
     def _queue_child_apc(self, handle, routine):
         thread = self._child_thread(handle)
-        if thread is None:
+        if thread is None or self._child(handle).exit_code is not None:
             return False
         if not thread["started"]:
             thread["apcs"].append(routine)
@@ -2201,30 +2511,28 @@ class ChildProcesses:
         if a[6] and file is None:
             return 0xC0000008
         size = struct.unpack("<Q", self.mu.mem_read(a[3], 8))[0] if a[3] else 0
-        contents = bytes(file["data"]) if file else b""
-        image = load_image(contents) if a[5] & SEC_IMAGE else None
-        if a[5] & SEC_IMAGE and image is None:
-            return 0xC000007B
-        size = len(image or b"") or size or len(contents)
-        if not 0 < size <= MAX_CHILD_MEMORY:
-            return 0xC000000D
-        handle = self._handle()
-        self.objects[handle] = {"kind": "section", "size": size, "data": contents, "view": 0, "image": image is not None,
-                                "path": file.get("name", "") if file else ""}
-        self._wp(a[0], handle)
+        name = self._section_name(a[2])
+        if name and name in self.named_maps:
+            return 0xC0000035
+        item = self._new_section(file, size, bool(a[5] & SEC_IMAGE), name)
+        if item is None:
+            return {8: 0xC0000017, 193: 0xC000007B}.get(self.win32.last_error, 0xC000000D)
+        self._wp(a[0], self._mapping_handle(item))
         return 0
 
     def nt_CreateProcessEx(self, a):
         """Starts a process from an image section. The file behind it may be gone or changed by now."""
-        item = self.objects.get(a[5], {})
+        item = self.win32.files.get(a[5], {})
         if not item.get("image"):
             return 0xC00000BB
+        if not self._memory_available(item["size"] + PAGE):
+            return 0xC0000017
         base = preferred_base(item["data"])
         name = ntpath.basename(item["path"]) or "section"
         entry = struct.unpack_from("<I", item["data"], struct.unpack_from("<I", item["data"], 0x3C)[0] + 40)[0]
         child = Child(name, self._new_id(), load_image(item["data"]), base, base + entry, self.PEB, self.PTR)
         if len(self.captured) < MAX_CAPTURED:
-            self.captured.append(("behind a new process", name, item["data"], child))
+            self._keep_child_payloads((("behind a new process", name, item["data"], child),))
         self.log.append(f"Process {name!r} made from a section")
         self._wp(a[0], self._add_child(child)[0])
         return 0
@@ -2232,61 +2540,33 @@ class ChildProcesses:
     nt_CreateProcess = nt_CreateProcessEx
 
     def nt_MapViewOfSection(self, a):
-        item = self.objects.get(a[0], {})
+        item = self.win32.files.get(a[0], {})
         if item.get("kind") != "section":
             return self._map_other_section(a)
-        offset, extent = 0, item["size"] + PAGE - 1 & -PAGE
-        size = extent
-        if not item["image"]:
-            if a[5]:
-                offset = struct.unpack("<Q", self.mu.mem_read(a[5], 8))[0] & -GRANULARITY
-            requested = self._rp(a[6]) if a[6] else 0
-            size = ((requested + PAGE - 1) & -PAGE) if requested else extent - offset
-            if not 0 < size <= extent - offset:
-                return 0xC000001F  # STATUS_INVALID_VIEW_SIZE
-        if not item["view"]:
-            item["view"] = self._allocate(item["size"])
-            if not item["view"]:
-                return 0xC0000017
-            if item["data"]:
-                self.mu.mem_write(item["view"], load_image(item["data"], item["view"]) if item["image"] else
-                                  item["data"][:item["size"]])
-        child, address = self._child(a[1]), item["view"] + offset
-        if child:
-            remote = child.allocate(self._rp(a[2]), size)
-            if not remote:
-                return 0xC0000017
-            if item["image"]:  # Each process gets a copy of its own.
-                child.write(remote, load_image(item["data"], remote))
-            else:
-                child.shared[remote] = {"view": address, "size": size}
-            address = remote
+        offset = struct.unpack("<Q", self.mu.mem_read(a[5], 8))[0] & -GRANULARITY if a[5] and not item["image"] else 0
+        size = self._rp(a[6]) if a[6] and not item["image"] else 0
+        place = self._rp(a[2]) & -GRANULARITY
+        address = self._section_view(item, place, offset, size, a[9] & DWORD, self._child(a[1]))
+        if not address:
+            return {87: 0xC000001F, 487: 0xC0000018}.get(self.win32.last_error, 0xC0000017)
         self._wp(a[2], address)
         if a[5] and not item["image"]:
             self.mu.mem_write(a[5], struct.pack("<Q", offset))
         if a[6]:
-            self._wp(a[6], size)
+            self._wp(a[6], ((size or item["size"] - offset) + PAGE - 1) & -PAGE)
         return 0x40000003 if item["image"] and address != preferred_base(item["data"]) else 0  # STATUS_IMAGE_NOT_AT_BASE
 
     def nt_MapViewOfSectionEx(self, a):
-        return self.nt_MapViewOfSection((*a[:3], 0, 0, a[3], a[4]))
+        return self.nt_MapViewOfSection((*a[:3], 0, 0, a[3], a[4], 2, a[5], a[6]))
 
     def _map_view(self, handle, process, place, offset, size, protect):
         """Map a file mapping here or into another process."""
-        child, access = self._child(process), 2 if protect & 0x44 else 4  # PAGE_READWRITE or PAGE_EXECUTE_READWRITE
-        view = self.api_MapViewOfFile((handle, access, offset >> 32, offset, size), 0 if child else place)
-        if child is None or not view:
-            return view
-        file = self.win32.files[handle]
-        size = len(load_image(file["data"])) if file["image"] else size or len(file["data"]) - offset
-        address = child.allocate(place, size)
-        if not address:
-            return self.win32.fail(8)
-        if file["image"]:
-            child.write(address, load_image(file["data"], address))
-        else:
-            child.shared[address] = {"view": view, "size": size}
-        return address
+        item = self.win32.files.get(handle, {})
+        if not item.get("mapping"):
+            return self.win32.fail(6)
+        if (place | offset) & (GRANULARITY - 1):
+            return self.win32.fail(1132)
+        return self._section_view(item, place, offset, size, protect, self._child(process))
 
     def _after_long(self, a, index):
         """The 64-bit argument at an index, and the arguments behind it."""
@@ -2306,34 +2586,53 @@ class ChildProcesses:
         child = self._child(a[0])
         if child is None:
             return self.api_UnmapViewOfFile(a[1:])
-        child.shared.pop(a[1], None)
-        return 1
+        return int(self._unmap_child(child, a[1]))
+
+    def _unmap_child(self, child, address):
+        base = child._find(address)
+        if base is None:
+            return False
+        if child.written or base in child.shared:
+            self._keep_child_payloads(self._child_payloads(child, base, child.read(base, len(child.regions[base]))))
+        view = child.shared.pop(base, None)
+        if view is not None:
+            view["pages"].sync()
+            self._close_mapping(view["mapping"])
+        del child.regions[base]
+        return True
 
     def nt_UnmapViewOfSection(self, a):
         child = self._child(a[0])
         if child:
-            child.regions.pop(a[1], None)
-            child.shared.pop(a[1], None)
+            self._unmap_child(child, a[1])
         elif a[1] == self.base:
             self.image_released = True  # The sample is about to load another program over itself.
+        else:
+            base = next((base for base, view in self.views.items() if base <= a[1] < base + view[1]), None)
+            if base is not None:
+                self.api_UnmapViewOfFile((base,))
         return 0
 
     nt_UnmapViewOfSectionEx = nt_UnmapViewOfSection
 
     def _changed_files(self):
         """The files the sample wrote, and those that it found and started."""
-        files = []
-        for key, file in self.win32.disk.items():
+        files, current_files, earlier_launches = [], {}, {}
+        for file in (*self.win32.deleted_files, *self.win32.disk.values()):
             data, launches = file["data"], file.get("launches", ())
+            DroppedFiles._sync_file(self, data)
+            current_files.setdefault(file["path"].casefold(), []).append(data)
             current = hashlib.sha256(data).hexdigest() if launches else None
+            for launch in launches:
+                if launch.program_digest and launch.program_digest != current:
+                    earlier_launches.setdefault((launch.path.casefold(), launch.program_digest), []).append(launch)
             if data and (launches or data != file.get("known")):
                 files.append({**file, "launches": [launch for launch in launches
                                                    if not launch.program_digest or launch.program_digest == current]})
-        for (key, digest), data in self.win32.file_versions.items():
-            file = self.win32.disk.get(key)
-            if file and data != file["data"]:
-                files.append({"path": file["path"], "data": data, "known": data,
-                              "launches": [launch for launch in file.get("launches", ()) if launch.program_digest == digest]})
+        for version, data in self.win32.file_versions.items():
+            launches = earlier_launches.get(version, [])
+            if launches or data not in current_files.get(version[0], ()):
+                files.append({"path": self.win32.version_paths[version], "data": data, "known": data, "launches": launches})
         return files
 
     def started_files(self):
@@ -2356,32 +2655,43 @@ class ChildProcesses:
 
     def collect_children(self):
         """Payloads that left the process, as (origin, address or file name, bytes, whether it was started or scheduled)."""
-        self._sync_views()
-        payloads = [(origin, address, blob, started is True or bool(started.starts))
+        for pages in list(self.section_pages.values()):
+            pages.sync()
+        payloads = [(origin, address, blob, started is True or bool(getattr(started, "starts", ())))
                     for origin, address, blob, started in self.captured]
         for child in self.children.values():
-            for address, item in child.shared.items():
-                child.regions[address] = bytearray(self.mu.mem_read(item["view"], item["size"]))
-                child.written = True
+            child.written |= bool(child.shared)
             if not child.written:
                 continue
             for base, region in list(child.regions.items()):
-                if base == child.peb or not any(region):
+                if base == child.peb:
                     continue
-                data = bytes(region)
-                start = next((s for s in [*child.starts, child.entry] if base <= s < base + len(data)), None)
-                started = any(base <= s < base + len(data) for s in child.starts)
-                loaded = pe_at(data, 0, start - base if start is not None else None, base)
-                if loaded and loaded[2] == "loaded image":
-                    if base != child.base or data != bytes(self.initial):
-                        payloads.append((f"process image in {child.name}", base, loaded[0], started))
-                    continue
-                images = [(f"memory of {child.name}", base + offset, blob, started)
-                          for offset, blob, _ in find_pes(data, address=base)]
-                if images:
-                    payloads += images
-                elif start is not None and base != child.base:
-                    payloads.append((f"code injected into {child.name}", start, data.rstrip(b"\0"), started))
+                payloads.extend(self._child_payloads(child, base, child.read(base, len(region))))
         return payloads + [(WRITTEN_TO + file["path"], ntpath.basename(file["path"]), bytes(file["data"]),
                             max((launch.run for launch in file.get("launches", ())), key=RUN_RANK.get, default=None))
                            for file in self._changed_files()]
+
+    def _child_payloads(self, child, base, data):
+        if base == child.peb or not data.rstrip(b"\0"):
+            return
+        start = next((s for s in (*child.starts, child.entry) if base <= s < base + len(data)), None)
+        started = any(base <= s < base + len(data) for s in child.starts)
+        loaded = pe_at(data, 0, start - base if start is not None else None, base)
+        if loaded and loaded[2] == "loaded image":
+            if base != child.base or data != self.initial:
+                yield f"process image in {child.name}", base, loaded[0], started
+            return
+        found = False
+        for offset, blob, _ in find_pes(data, address=base):
+            found = True
+            yield f"memory of {child.name}", base + offset, blob, started
+        if not found and start is not None and base != child.base:
+            yield f"code injected into {child.name}", start, data.rstrip(b"\0"), started
+
+    def _keep_child_payloads(self, payloads):
+        used = sum(len(item[2]) for item in self.captured)
+        for item in payloads:
+            if len(self.captured) >= MAX_CAPTURED or used + len(item[2]) > MAX_DECOMPRESSED:
+                break
+            self.captured.append(item)
+            used += len(item[2])

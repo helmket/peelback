@@ -14,8 +14,10 @@ import zlib
 
 from types import SimpleNamespace
 
-from unpack import PE, automatic_mergen, automatic_vmp
+from unpack import LayerWalker, PE, automatic_mergen, automatic_vmp
 from unpack_formats import BUNDLE_SIGNATURE
+from unpack_triage import render_summary_markdown
+from unpack_win32io import Win32IO
 # These tests run the internal CLI on the host with synthetic fixtures only.
 os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
@@ -128,6 +130,38 @@ class CliTest(unittest.TestCase):
         self.source.write_bytes(bytes(pe_fixture()) + archive.read_bytes())
         output, report = self.run_unpack(self.source, "overlay program", "--recursive", "--no-backends")
         self.assertEqual((output / report["final_result"]["path"]).read_bytes(), program)
+
+    def test_nested_archive_program_sees_its_sibling_in_either_member_order(self):
+        members = [("app/setup.exe", bytes(pe_fixture())), ("app/input.dat", b"payload")]
+        for index, ordered in enumerate((members, members[::-1])):
+            archive = self.root / f"input-{index}.zip"
+            with zipfile.ZipFile(archive, "w") as stream:
+                for name, data in ordered:
+                    stream.writestr(name, data)
+            walker = LayerWalker(self.root, SimpleNamespace(max_output=1, time_limit=10, recursive=True,
+                                                            max_depth=2, libarchive=None), None)
+            with patch.object(walker, "analyze_pe") as analyze:
+                walker.visit(archive.read_bytes(), archive.name)
+            start = analyze.call_args.args[-1]
+            guest = Win32IO(None, 8, start, 0, {})
+            self.assertEqual(guest.created("input.dat")["data"], b"payload")
+            self.assertTrue(guest.cwd.endswith(r"\app"))
+
+    def test_summary_explains_which_layer_had_competing_launches(self):
+        layers = [dict(id=i, parent=None if i == 0 else i - 1, format="pe", status="inspected", size=1,
+                       path=f"layers/{name}", name=name) for i, name in enumerate(("root.exe", "loader.exe", "final.dll"))]
+        layers[-1]["launch_uncertain"] = True
+        final = dict(layer=2, path=layers[2]["path"], dll=True, uncertain=True, uncertain_layer=1, uncertain_run="started")
+        report = {"format": "pe", "layers": layers, "final_result": final}
+        summary = render_summary_markdown(report)
+        self.assertIn("**DLL:** `layers/final.dll`", summary)
+        self.assertIn("`loader.exe` started more than one program. Peelback followed the one it started first.", summary)
+        self.assertIn("may be started by a script", summary)
+        self.assertIn("Peelback could not tell whether it does", summary)
+        final["uncertain_run"] = "scheduled"
+        self.assertIn("`loader.exe` set more than one program to run later", render_summary_markdown(report))
+        del final["uncertain_run"]
+        self.assertIn("`loader.exe` released more than one program", render_summary_markdown(report))
 
     def test_nested_emulation_time_limit_reports_static_analysis(self):
         archive = self.root / "contents.zip"

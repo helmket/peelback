@@ -408,7 +408,7 @@ class WindowsBasics:
         child = self._child(handle)
         if child is None:
             return self.win32.program if self._is_own(handle) else None
-        return child.name if "\\" in child.name else "C:\\Windows\\System32\\" + child.name
+        return child.path or (child.name if "\\" in child.name else "C:\\Windows\\System32\\" + child.name)
 
     def api_QueryFullProcessImageName(self, a, wide):
         path = self._process_path(a[0])

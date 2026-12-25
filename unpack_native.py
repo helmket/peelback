@@ -33,6 +33,16 @@ HIDE_FROM_DEBUGGER = 0x11  # THREADINFOCLASS
 class NativeCalls:
     hidden = False  # Whether the program told Windows to keep a thread from debuggers.
 
+    def api_HeapReAlloc(self, a):
+        if a[2] not in self.blocks:
+            return self.win32.fail(87)
+        result = super().api_HeapReAlloc(a)
+        if result and result != a[2]:
+            self._free_heap(a[2])
+        return result
+
+    api_RtlReAllocateHeap = api_HeapReAlloc
+
     def _answer(self, buffer, room, returned, answer, status=0):
         """Give the answer to a question, and its size."""
         if room & DWORD >= len(answer):
@@ -59,7 +69,7 @@ class NativeCalls:
         room, returned = a[3:5]
         if kind == 0:  # Exit status, PEB, affinity, priority, process and parent.
             peb, identity = (child.peb, child.pid) if child else (self.PEB, unpack_win32io.PROCESS_ID)
-            return self._answer(buffer, room, returned, self._words(259, peb, ALL_PROCESSORS, 8, identity, PARENT_ID))
+            return self._answer(buffer, room, returned, self._words(self._child_exit_code(child), peb, ALL_PROCESSORS, 8, identity, PARENT_ID))
         if kind == 0x1E:
             self._check("ProcessDebugObjectHandle")
             if room & DWORD == self.PTR and buffer & 3:
@@ -142,7 +152,13 @@ class NativeCalls:
 
     def nt_TerminateProcess(self, a):
         # Without a handle, the call ends all other threads. Programs do that first when they exit.
-        return self._quit(a[1] & DWORD) if a[0] == self.CURRENT_PROCESS else 0
+        if not a[0]:
+            return 0
+        if a[0] == self.CURRENT_PROCESS:
+            return self._quit(a[1] & DWORD)
+        if not self.api_TerminateProcess(a):
+            return 0xC0000008 if self.win32.last_error == 6 else 0xC0000022
+        return 0
 
     def api_RtlExitUserThread(self, a):
         return self._end_thread(a[0] & DWORD)
@@ -183,6 +199,13 @@ class NativeCalls:
 
     def nt_QueryInformationToken(self, a):
         return 0 if self.api_GetTokenInformation(a) else TOO_SMALL
+
+    def api_DuplicateHandle(self, a):
+        source = a[1]
+        pseudo = (DWORD, DWORD - 1, *unpack_win32io.STANDARD_HANDLES)
+        if source & DWORD not in pseudo and source not in self.objects and source not in self.win32.files:
+            return self.win32.fail(6)
+        return super().api_DuplicateHandle(a)
 
     def nt_DuplicateObject(self, a):
         if not a[3]:
@@ -240,8 +263,12 @@ class NativeCalls:
     # Files and sections
 
     def nt_OpenSection(self, a):
-        """Open a system DLL in the KnownDlls folder."""
-        place = self._system_dll(ntpath.basename(self._object_name(a[2])).lower())
+        mapping = self.named_maps.get(self._section_name(a[2]))
+        if mapping is not None:
+            self._wp(a[0], self._mapping_handle(mapping))
+            return 0
+        path = self._object_name(a[2]).lower()
+        place = self._system_dll(ntpath.basename(path)) if path.startswith(("\\knowndlls\\", "\\knowndlls32\\")) else None
         if place is None:
             return NOT_FOUND
         self._wp(a[0], self._object("system section", place=place))
@@ -251,20 +278,22 @@ class NativeCalls:
         address, size = self.objects.get(a[0], {}).get("place", (0, 0))
         view = size and self._allocate(size)
         if not view:
-            return INVALID_HANDLE
+            return 0xC0000017 if size else INVALID_HANDLE
         self.mu.mem_write(view, bytes(self.mu.mem_read(address, size)))
+        self.views[view] = ({}, size, None, 0)
         self._wp(a[2], view)
         if a[6]:
             self._wp(a[6], size)
         return 0x40000003  # STATUS_IMAGE_NOT_AT_BASE
 
     def nt_OpenFile(self, a):
-        return self.nt_CreateFile((*a[:4], 0, 0, a[4], 1))
+        return self.nt_CreateFile((*a[:4], 0, 0, a[4], 1, a[5]))
 
     def nt_ReadFile(self, a):
         file, size = self.win32.files.get(a[0]), a[6] & DWORD
-        if file is None:
+        if file is None or file.get("mapping"):
             return INVALID_HANDLE
+        self._sync_file(file["data"])
         if a[7]:
             file["pos"] = struct.unpack("<Q", self.mu.mem_read(a[7], 8))[0] & 0x7FFFFFFF
         data = bytes(file["data"][file["pos"]:file["pos"] + size])

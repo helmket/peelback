@@ -270,15 +270,16 @@ test('a program counts as started only when it was seen to start', () => {
   };
   assert.match(say('started'),/the program it starts/);
   assert.match(say('released'),/did not see the loader start it/);
-  doc.final_result.uncertain = true;
+  Object.assign(doc.final_result,{uncertain:true,uncertain_layer:0});
   assert.equal(say('started'),'This file is a loader.');
+  doc.final_result.uncertain_run = 'started';
   const all = () => engine.describeResult(doc,{checks:[{kind:'Innermost program',path:'layers/b.exe',state:'Match'}]}).messages[1];
   assert.match(all(),/starts more than one program/);
-  doc.layers[1].run = 'released';
+  delete doc.final_result.uncertain_run;
   assert.match(all(),/nothing shows which one it runs/);
   delete doc.final_result;
   Object.assign(doc,{status:'inspected',layers:[{id:0,parent:null},{id:1,parent:0,run:'released',path:'layers/a.ini'}]});
-  assert.match(engine.describeResult(doc,{checks:[]}).messages.join(' '),/wrote one file and started nothing/);
+  assert.match(engine.describeResult(doc,{checks:[]}).messages.join(' '),/wrote one file and did not start it\./);
 });
 
 test('a clean result says how the file was checked', () => {
@@ -359,8 +360,29 @@ test('a program that is only set to run later is not called started', () => {
   assert.match(say(),/set to run later\. Peelback did not see it run\./);
   assert.doesNotMatch(say(),/starts/);
   assert.equal(engine.layerRows(doc)[0].origin,'set to run later');
-  doc.final_result.uncertain = true;
-  assert.match(say(),/more than one program to run later/);
+  Object.assign(doc.layers[1],{run:'released',launch_uncertain:true});
+  assert.match(say(),/may start this program, but Peelback could not tell whether it does/);
+  assert.match(say(),/Whether it runs on Windows is still unknown/);
+  doc.final_result.dll = true;
+  assert.match(say(),/It is a DLL, so it runs inside another program/);
+  assert.doesNotMatch(say(),/Whether it runs/);
+  delete doc.final_result.dll;
+  assert.doesNotMatch(say(),/did not see/);
+  assert.equal(engine.layerRows(doc)[0].origin,'may be started by a script');
+  doc.layers[1] = {id:1,parent:0,depth:1,executable:true,run:'scheduled'};
+  Object.assign(doc.final_result,{uncertain:true,uncertain_layer:0,uncertain_run:'scheduled'});
+  assert.match(say(),/The loader sets more than one program to run later/);
+  // Two programs started further out, and the one on offer is only scheduled.
+  doc.layers = [{id:0,parent:null},{id:1,parent:0,name:'a.exe',executable:true,run:'started'},
+    {id:2,parent:1,executable:true,run:'scheduled'},{id:3,parent:0,executable:true,run:'started'}];
+  Object.assign(doc.final_result,{layer:2,uncertain_run:'started'});
+  assert.match(say(),/The loader starts more than one program\..* set to run later\. Peelback did not see it run\./);
+  assert.doesNotMatch(say(),/more than one program to run later/);
+  doc.final_result.uncertain_layer = 1;
+  assert.match(say(),/a\.exe starts more than one program/);
+  delete doc.final_result.uncertain_layer;
+  assert.match(say(),/more than one program to choose from.* set to run later\./);
+  doc.layers = [doc.layers[0],{id:1,parent:0,depth:1,executable:true,run:'scheduled'}];
   delete doc.final_result;
   doc.status = 'inspected';
   assert.match(engine.describeResult(doc,{checks:[]}).messages.join(' '),/It sets one to run later\./);
@@ -372,6 +394,88 @@ test('behavior from the emulator is listed and malformed records are ignored', (
     registry_written:[{key:'HKCU\\Run',name:'x',value:'a.exe'}]}}]});
   assert.deepEqual(facts,[['Started','cmd /c x'],['Ran again as','a.exe -x'],['Wrote into another process','explorer.exe'],['Wrote a file','C:\\a'],
     ['Set a registry value','HKCU\\Run\\x = a.exe'],
-    ['Looked for an analysis environment','IsDebuggerPresent']]);
+    ['Made checks that can reveal analysis','IsDebuggerPresent']]);
   assert.deepEqual(engine.behaviorFacts({backends:'bad'}),[]);
+});
+
+test('a run that the emulator did not finish does not say that nothing was started', () => {
+  const backends = [{backend:'unicorn',status:'completed',emulator_error:'KeyError: 1'}];
+  const loader = {format:'pe',status:'payload-extracted',backends,final_result:{layer:1,path:'layers/b.exe',status:'inspected'},
+    layers:[{id:0,parent:null},{id:1,parent:0,depth:1,executable:true,run:'released'}]};
+  const item = {checks:[{kind:'Innermost program',path:'layers/b.exe',state:'Match'}]};
+  assert.equal(engine.describeResult(loader,item).messages[0],'This file is a loader. Peelback saved the program inside it.');
+  delete loader.final_result;
+  loader.status = 'inspected';
+  assert.doesNotMatch(engine.describeResult(loader,{checks:[]}).messages.join(' '),/did not see/);
+});
+
+test('an inner program that was not rebuilt is not called incomplete', () => {
+  const doc = {format:'zip',final_result:{layer:1,path:'layers/a.exe',status:'partial'},
+    layers:[{id:0,parent:null},{id:1,parent:0,depth:1,executable:true,status:'partial'}]};
+  const item = {checks:[{kind:'Innermost program',path:'layers/a.exe',state:'Match'}]};
+  const said = engine.describeResult(doc,item);
+  assert.deepEqual([said.heading,said.saveLabel,said.partial],['Inner program not fully analyzed','Save inner program',false]);
+  assert.equal(engine.layerRows(doc)[0].state,'Not fully analyzed');
+  assert.equal(engine.layerRows(doc,[],[1])[0].state,'Check not finished');
+});
+
+test('the sentences about a file with no rebuild agree with the rest of the report', () => {
+  const say = extra => engine.describeResult({format:'pe',status:'inspected',...extra},{checks:[]}).messages.join(' ');
+  const emulation = {backends:[{backend:'unicorn',status:'completed',copies_itself:true}]};
+  const layers = [{id:0,parent:null},{id:1,parent:0,run:'released',path:'layers/a.ini'}];
+  assert.match(say(emulation),/only released copies of itself/);
+  assert.doesNotMatch(say({...emulation,layers}),/only released copies/);
+  assert.doesNotMatch(say({packing_signs:{reasons:['Entry section has high entropy (7.2 bits per byte)']}}),/looks encrypted/);
+  const inside = [{id:0,parent:null},{id:1,parent:0,executable:true},{id:2,parent:0,executable:true,duplicate_of:1}];
+  assert.match(say({layers:inside,still_packed:true}),/stores another program.*also shows signs of packing/);
+  assert.match(say({still_packed:true,loader_signs:['Imports the calls that start code in another process'],
+    packing_signs:{reasons:['Entry point is in the last section']}}),/: Entry point is in the last section\./);
+});
+
+function storedZip(name, extra = Buffer.alloc(0), flags = 0) {
+  const local = Buffer.alloc(30), central = Buffer.alloc(46), end = Buffer.alloc(22);
+  const crc = require('node:zlib').crc32(Buffer.from('x'));
+  local.writeUInt32LE(0x04034b50);
+  local.writeUInt16LE(name.length,26);
+  central.writeUInt32LE(0x02014b50);
+  central.writeUInt16LE(flags,8);
+  for (const [buffer, at] of [[local,14],[central,16]]) {
+    buffer.writeUInt32LE(crc,at);
+    buffer.writeUInt32LE(1,at+4);
+    buffer.writeUInt32LE(1,at+8);
+  }
+  central.writeUInt16LE(name.length,28);
+  central.writeUInt16LE(extra.length,30);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(1,8);
+  end.writeUInt16LE(1,10);
+  end.writeUInt32LE(46 + name.length + extra.length,12);
+  end.writeUInt32LE(31 + name.length,16);
+  return new File([local,name,'x',central,name,extra,end],'a.zip');
+}
+
+test('ZIP names follow the ZIP rules and no name makes an archive unreadable', async () => {
+  const path = async (...args) => (await engine.extract(storedZip(...args)))[0].path;
+  const high = Buffer.from(Array.from({length:128},(_,n) => 128 + n));
+  const all = await path(high);
+  assert.deepEqual([all.length,all.slice(0,7),all.slice(-3)],[128,'ÇüéâäàÅ'.slice(0,6) + 'å','²■\u00a0']);
+  assert.equal(await path(Buffer.from([0x82,0x2e,0xe1,0x9b,0xff])),'é.ß¢\u00a0');
+  const name = Buffer.from([0x82]), field = Buffer.alloc(9);
+  field.writeUInt16LE(0x7075);
+  field.writeUInt16LE(7,2);
+  field[4] = 1;
+  field.writeUInt32LE(require('node:zlib').crc32(name),5);
+  assert.equal(await path(name,Buffer.concat([field,Buffer.from('ü')])),'ü');
+  assert.equal(await path(Buffer.from('é'),undefined,0x800),'é');
+  assert.equal(await path(Buffer.from([0xff,0xfe]),undefined,0x800),'\ufffd\ufffd');
+  assert.equal(await path(Buffer.from('..\\C:/x')),'_/C_/x');
+  const used = new Set();
+  assert.deepEqual(['a.txt','a.txt','/'].map(value => engine.safePath(value,used)),['a.txt','a-2.txt','unnamed']);
+});
+
+test('a JSON file that does not parse is still checked by its hash', async () => {
+  const file = new Blob(['{ // comment']);
+  const doc = {format:'zip',input:{},layers:[{path:'layers/tsconfig.json',size:file.size,sha256:await engine.sha256(file)}]};
+  const rows = new Map([['run/layers/tsconfig.json',await engine.inspect(file,'tsconfig.json')]]);
+  assert.equal((await engine.assess({doc,path:'run/report.json'},rows)).checks[0].state,'Match');
 });

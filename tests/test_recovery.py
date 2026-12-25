@@ -4,11 +4,13 @@ import base64
 import gzip
 from hashlib import sha256
 import io
+import json
 import os
 from pathlib import Path
 import random
 import signal
 import struct
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -26,11 +28,11 @@ from unpack_dotnet import inspect_dotnet
 from unpack_formats import FormatError
 from unpack_iat import rebuild_with_imports
 from unpack_oep import NothingUnpacked
-from unpack_start import Launch, Start
+from unpack_start import Launch, Start, WRITTEN_TO
 from unpack_triage import encoded_managed_resource, loader_signs, packing_signs, parse_pe_imports
 from unpack_memory import Block
-from unpack_unicorn_ext import _read_cstr, _read_wstr, carve_dynamic_payloads
-from unpack_wincrypt import Aes, Rc4
+from unpack_unicorn_ext import BackendLog, HOST_DEADLINE, HostDeadline, _read_cstr, _read_wstr, carve_dynamic_payloads
+from unpack_wincrypt import Aes, Rc4, hash_guest
 
 CODE, DATA, WRITABLE_CODE = 0x60000020, 0xC0000040, 0xE0000020
 IMAGE_BASE = 0x400000
@@ -112,6 +114,21 @@ class CarvingTests(unittest.TestCase):
         self.assertEqual(pe_at(bytes(program))[2], "file")
         self.assertEqual(pe_at(load(bytes(program)))[2], "loaded image")
 
+    def test_zero_filled_file_prefix_does_not_prove_loaded_layout(self):
+        for wide in (False, True):
+            program = build_pe([(b".text", 0x1000, bytes(0xC00) + b"x" * 0x2700, CODE),
+                                (b".data", 0x5000, b"key" * 0x100, DATA)], wide, entry=0x1C00)
+            padded = program.ljust(0x6000, b"\0")
+            self.assertEqual(pe_at(padded)[1:], (len(program), "file"))
+            mapped = load(program)
+            self.assertEqual(pe_at(mapped)[2], "loaded image")
+            for payload in (padded, mapped):
+                initial = bytes(0x1000) + payload
+                memory = SimpleNamespace(mem_read=lambda *_: initial)
+                with tempfile.TemporaryDirectory() as folder:
+                    self.assertEqual(carve_dynamic_payloads(memory, (), (), Path(folder),
+                                                           others=[("inside the image", IMAGE_BASE, len(initial), initial)]), ([], 0))
+
     def test_nested_and_truncated_images_are_not_reported_twice(self):
         outer = build_pe([(b".text", 0x1000, b"\x90" * 16, CODE), (b".rsrc", 0x2000, PROGRAM, 0x40000040)])
         self.assertEqual([offset for offset, _, _ in find_pes(outer + PROGRAM)], [0, len(outer)])
@@ -141,6 +158,19 @@ class CarvingTests(unittest.TestCase):
 
 
 class HiddenFileTests(unittest.TestCase):
+    def test_guest_crypto_hashing_and_decompression_observe_the_same_deadline(self):
+        context = HOST_DEADLINE.set(0)
+        try:
+            operations = (lambda: Aes(bytes(16)).crypt(bytes(16), encrypt=True),
+                          lambda: Aes(bytes(16)).crypt(bytes(16)), lambda: Rc4(b"fixture").crypt(b"data"),
+                          lambda: hash_guest(sha256(), None, 0x1000, 1), lambda: lznt1(b"\0\x30a", 16),
+                          lambda: xpress(b"\0" * 5, 16), lambda: xpress_huffman(b"\0", 16))
+            for operation in operations:
+                with self.assertRaises(HostDeadline):
+                    operation()
+        finally:
+            HOST_DEADLINE.reset(context)
+
     def test_repeating_and_counting_keys(self):
         padded = noise(0x111) + PROGRAM + noise(0x80)
         for key in (b"\x5a", b"key", b"sixteen byte key", noise(32)):
@@ -360,6 +390,20 @@ class ImportTests(unittest.TestCase):
 
 
 class LimitTests(unittest.TestCase):
+    def test_output_limit_keeps_the_started_program_before_diagnostics(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            payloads = [{"path": "decoy"}, {"path": "started", "started": True}]
+            for name in ("decoy", "started", "unpacked.bin", "backend.log"):
+                (path / name).write_bytes(b"data")
+            artifacts = [{"name": "unpacked.bin"}]
+            warnings = []
+            unpack.fit_emulator_output(path, payloads, artifacts, 4, 1, warnings)
+            self.assertEqual([item.name for item in path.iterdir()], ["started"])
+            self.assertFalse(payloads[0]["retained"])
+            self.assertFalse(artifacts)
+            self.assertIn("backend.log", warnings[0])
+
     def test_programs_without_signs_leave_time_for_packed_ones(self):
         clock = EmulationTime(85, follow=True)
         self.assertEqual((clock.allow(False, True), clock.allow(True, False)), (unpack.MAX_EMULATION, unpack.PROBE_SECONDS))
@@ -377,6 +421,24 @@ class LimitTests(unittest.TestCase):
 
 
 class LayerTests(unittest.TestCase):
+    def test_legacy_tar_name_keeps_its_report_and_other_members(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w", format=tarfile.USTAR_FORMAT, encoding="cp1252") as tar:
+            for name, data in (("café.txt", b"hello"), ("notes.txt", b"notes")):
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, output = root / "legacy.tar", root / "out"
+            source.write_bytes(archive.getvalue())
+            with patch("sys.argv", ["unpack.py", str(source), "--unpack-only", "--recursive", "-o", str(output)]), \
+                    patch("unpack.host_allowed", return_value=True):
+                self.assertEqual(unpack.main(), 0)
+            report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual([(output / item["path"]).read_bytes() for item in report["layers"][1:]], [b"hello", b"notes"])
+            self.assertIn(r"caf\udce9.txt", (output / "summary.md").read_text(encoding="utf-8"))
+
     def walker(self, *layers):
         walker = LayerWalker(None, SimpleNamespace(max_output=1, time_limit=1, recursive=True, max_depth=8), None)
         for index, (parent, status, more) in enumerate(layers):
@@ -561,6 +623,21 @@ class GuestTextTests(unittest.TestCase):
 
 
 class EmulatorTests(unittest.TestCase):
+    def test_backend_log_limits_repeats_and_utf8_bytes(self):
+        log = BackendLog()
+        for status in range(8):
+            log.append(f"Syscall NtClose -> {status:#x}", ("syscall", "NtClose"))
+        for number in range(200):
+            log.append(f"{number} " + "é" * log.LINE)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "backend.log"
+            log.write(path)
+            result = path.read_bytes()
+        self.assertLessEqual(len(result), log.LIMIT)
+        self.assertEqual(result.count(b"Syscall NtClose"), 3)
+        self.assertTrue(result.decode("utf-8").splitlines()[-1].startswith(f"{log.omitted} log lines omitted"))
+        self.assertGreater(log.omitted, 5)
+
     @unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
     def test_thread_turn_and_guest_clock_follow_guest_work(self):
         from unpack_x86 import Sandbox32
@@ -716,6 +793,64 @@ class EmulatorTests(unittest.TestCase):
             os.kill(os.getpid(), signal.SIGKILL)
         with patch("unpack_unicorn.run_unicorn_unpack", killed), self.assertRaisesRegex(RuntimeError, "killed"):
             unpack_child.run_unicorn(PE.parse(PROGRAM), Start.first(PROGRAM, "a.exe"), Path("unused"), 5)
+
+    @unittest.skipUnless(unpack_child.METHOD == "fork", "the patched emulator only reaches a forked process")
+    def test_a_dead_restart_keeps_the_finished_run(self):
+        payload = PROGRAM + b"fixture overlay"
+        start = Start.first(PROGRAM, "a.exe")
+        start.others = (Start(PROGRAM, Launch(start.program, "second")),)
+
+        def emulate(data, pe, launch, folder, **kwargs):
+            if launch.command == "second":
+                os._exit(1)
+            folder.mkdir(parents=True)
+            (folder / "child.exe").write_bytes(payload)
+            return b"", None, None, [], {"dumped_payloads": [
+                {"path": "child.exe", "kind": "pe", "origin": "in memory", "started": True,
+                 "sha256": sha256(payload).hexdigest()}
+            ]}
+
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn.run_unicorn_unpack", emulate):
+            path = Path(folder)
+            details = unpack_child.run_unicorn(PE.parse(PROGRAM), start, path, 40)[4]
+            self.assertIn("exit code 1", details["emulator_error"])
+            item, = details["dumped_payloads"]
+            self.assertTrue(item["started"])
+            self.assertEqual((path / item["path"]).read_bytes(), payload)
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem() or unpack_child.METHOD != "fork", "requires Unicorn and fork")
+    def test_a_killed_run_keeps_an_already_launched_program(self):
+        from unpack_oep import recover_run
+
+        def emulate(data, pe, start, destination, **kwargs):
+            if pe.machine == 0x8664:
+                from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
+                box = unpack_unicorn._Sandbox(Uc(UC_ARCH_X86, UC_MODE_64), data, pe, start)
+            else:
+                box = unpack_unicorn.unpack_x86.Sandbox32(data, pe, start, {})
+
+            def execute():
+                path = box.win32.full_path("child.exe")
+                file = box.win32.open_created(path, 0x40000000, 2)
+                self.assertTrue(box.win32.write(file, PROGRAM))
+                box._launch("child.exe --test", application=path)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            return recover_run(box, execute, destination, 0)
+
+        for wide in (False, True):
+            data = build_pe([(b".text", 0x1000, b"\xc3", CODE)], wide)
+            with self.subTest(wide=wide), tempfile.TemporaryDirectory() as folder, \
+                    patch("unpack_unicorn.run_unicorn_unpack", emulate):
+                path = Path(folder)
+                details = unpack_child.run_unicorn(PE.parse(data), Start.first(data, "a.exe"), path, 5)[4]
+                self.assertIn("killed", details["emulator_error"])
+                item, = details["dumped_payloads"]
+                launch, = details["started_files"]
+                self.assertTrue(item["started"])
+                self.assertEqual(item["origin"], WRITTEN_TO + launch["path"])
+                self.assertEqual(launch["command"], "child.exe --test")
+                self.assertEqual((path / item["path"]).read_bytes(), PROGRAM)
 
 
 class SectionTests(unittest.TestCase):

@@ -16,7 +16,7 @@ from unpack_formats import FormatError
 from unpack_oep import NothingUnpacked
 from unpack_start import Launch
 import unpack_unicorn
-from unpack_unicorn_ext import MAX_COPIES, MAX_DUMPS
+from unpack_unicorn_ext import BackendLog, MAX_COPIES, MAX_DUMPS, atomic_write
 
 GRACE = 15  # Seconds after the emulation time for saving payloads and rebuilding imports.
 MAX_RUNS, SHORTEST_RUN = 4, 5
@@ -31,7 +31,7 @@ def _worth(result, folder, data):
     if result[1] is not None:
         return RUNNABLE
     worth = 0
-    for item in result[4]["dumped_payloads"]:
+    for item in result[4].get("dumped_payloads", ()):
         if not (item["kind"] == "pe" and is_itself((folder / item["path"]).read_bytes(), item["origin"], data)):
             ran = {"pe": RUNNABLE, "file": 1}.get(item["kind"], 2) if item.get("started") else 1
             worth = max(worth, ran)
@@ -40,11 +40,13 @@ def _worth(result, folder, data):
 
 def _gather(best, chosen, runs, data):
     """Add the programs and files that the other runs released to the best one. runs has (folder, details) of each."""
-    items = best["dumped_payloads"]
+    items = best.setdefault("dumped_payloads", [])
     known = {item["sha256"]: item for item in items}
     for number, (folder, details) in enumerate(runs, 1):
         for item in details.get("dumped_payloads", ()) if folder != chosen else ():
             source = folder / item["path"]
+            if not source.is_file():
+                continue
             prior = known.get(item["sha256"])
             if prior is not None:
                 # The same bytes may have run under another name in this run.
@@ -55,8 +57,8 @@ def _gather(best, chosen, runs, data):
                 copies = [origin for origin in dict.fromkeys(origins) if origin != prior["origin"]]
                 if copies:
                     prior["copies"] = copies[:MAX_COPIES]
-            elif (item["kind"] in ("pe", "file") and len(items) < 2 * MAX_DUMPS and
-                  not (item["kind"] == "pe" and is_itself(source.read_bytes(), item["origin"], data))):
+            elif len(items) < 2 * MAX_DUMPS and not (
+                    item["kind"] == "pe" and is_itself(source.read_bytes(), item["origin"], data)):
                 path = f"dumped/run{number}-{source.name}"
                 (chosen / "dumped").mkdir(exist_ok=True)
                 source.replace(chosen / path)
@@ -76,22 +78,24 @@ def _merge(runs):
     return merged
 
 
-def follow_starts(pe, start, destination, timeout, sys32_dir):
+def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
     """Run a sample, and again the way it starts its own file, until one run gives a program. Returns the best run.
 
     A sample that another program started in several ways runs in each of them. What the runs released is put together.
     """
     deadline = time.monotonic() + timeout
     ways = start.others
-    data, waiting, seen, commands, runs, folders = start.data, [start, *ways], set(), [], [], []
+    data, waiting, seen, commands, runs = start.data, [start, *ways], set(), [], []
     best, most, chosen = None, -1, None
     errors = []
-    while waiting and len(runs) < MAX_RUNS and (not runs or deadline - time.monotonic() > SHORTEST_RUN):
+    attempted = 0
+    while waiting and attempted < MAX_RUNS and (not runs or deadline - time.monotonic() > SHORTEST_RUN):
         start = waiting.pop(0)
         if start.state() in seen:
             continue
         seen.add(start.state())
-        folder = destination / f"run{len(runs) + 1}"
+        attempted += 1
+        folder = destination / f"run{attempted}"
         try:
             image = pe if start.data == data else type(pe).parse(start.data)
             left = (deadline - time.monotonic()) / (1 + sum(way in ways for way in waiting))
@@ -103,14 +107,14 @@ def follow_starts(pe, start, destination, timeout, sys32_dir):
             if not runs:
                 raise
             errors.append(f"{type(exc).__name__}: {exc}")
-            shutil.rmtree(folder, ignore_errors=True)
-            continue  # What the earlier runs gave still counts.
+            continue  # What the earlier runs and this run saved still counts.
         if details.get("emulator_error"):
             errors.append(details["emulator_error"])
         waiting += details.pop("starts", ())
+        if checkpoint is not None:
+            checkpoint(folder, result, start.command, start not in ways)
         commands.append(start.command)
-        runs.append(details)
-        folders.append(folder)
+        runs.append((folder, details))
         worth = _worth(result, folder, data)
         if worth > most or worth == most and start not in ways:  # A later step of the same loader says more.
             best, most, chosen = result, worth, folder
@@ -118,17 +122,33 @@ def follow_starts(pe, start, destination, timeout, sys32_dir):
             # An unpacked program goes on as a layer of its own, which starts in all of these ways again.
             waiting = [way for way in waiting if way in ways] if result[1] is None else []
         gc.collect()  # The hooks of the finished emulator refer to it, so its memory is only free after this.
+    if checkpoint is not None:
+        return errors
+    return _finish(best, chosen, destination, data, commands, runs, errors)
+
+
+def _finish(best, chosen, destination, data, commands, runs, errors):
     details = best.details if isinstance(best, NothingUnpacked) else best[4]
     if errors:
         details["emulator_error"] = "; ".join(dict.fromkeys(errors))
     if len(runs) > 1:
-        details.update(behavior=_merge(runs), restarts=commands[1:])
+        details.update(behavior=_merge([run for _, run in runs]), restarts=commands[1:])
         if not isinstance(best, NothingUnpacked):
-            _gather(details, chosen, list(zip(folders, runs)), data)
-        logs = [destination / f"run{index + 1}" / "backend.log" for index in range(len(runs))]
-        text = "".join(f"Run {index + 1}: {command}\n{log.read_text(encoding='utf-8')}"
-                       for index, (command, log) in enumerate(zip(commands, logs)) if log.is_file())
-        (chosen / "backend.log").write_bytes(text.encode("utf-8"))
+            _gather(details, chosen, runs, data)
+        log = BackendLog()
+        for (folder, _), command in zip(runs, commands):
+            try:
+                with (folder / "backend.log").open("rb") as stream:
+                    content = stream.read(log.LIMIT).decode("utf-8", "backslashreplace")
+            except OSError:
+                continue
+            log.append(f"{folder.name}: {command}")
+            for line in content.splitlines():
+                log.append(line)
+        try:
+            log.write(chosen / "backend.log")
+        except OSError:
+            pass  # A diagnostic log must not cost the artifacts.
     for item in list(chosen.iterdir()) if chosen.is_dir() else ():
         item.replace(destination / item.name)
     for index in range(MAX_RUNS):
@@ -138,6 +158,58 @@ def follow_starts(pe, start, destination, timeout, sys32_dir):
     return best
 
 
+def _checkpoint(folder, result, command, prefer_later):
+    if isinstance(result, NothingUnpacked):
+        record = {"nothing": str(result), "details": result.details}
+    else:
+        _, rebuilt, oep, artifacts, details = result
+        record = {"oep": oep, "artifacts": artifacts, "details": details, "rebuilt": rebuilt is not None}
+    atomic_write(folder / "result.json", json.dumps(dict(record, command=command, prefer_later=prefer_later)).encode("utf-8"))
+
+
+def _read_run(folder, data, ending):
+    path = folder / "result.json"
+    early = folder / "early"
+    progress = early / "evidence.json"
+    carved = folder / "carved.json"
+    record = {"details": {}, "command": "", "prefer_later": False, "rebuilt": False, "oep": None, "artifacts": []}
+    if path.is_file():
+        record = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink()
+    elif not progress.is_file() and not carved.is_file():
+        return None
+    else:
+        record["details"]["ended"] = ending
+    if carved.is_file():
+        details = record["details"]
+        if not details.get("dumped_payloads"):
+            details.update(json.loads(carved.read_text(encoding="utf-8")))
+        carved.unlink()
+    if progress.is_file():
+        saved = json.loads(progress.read_text(encoding="utf-8"))
+        if not record["command"]:
+            record["command"] = saved["command"]
+        details = record["details"]
+        for key in ("arch", "behavior", "payloads_left_out"):
+            if key in saved:
+                details.setdefault(key, saved[key])
+        if details.get("started_files"):
+            saved.pop("started_files", None)
+        _gather(details, folder, [(folder, details), (early, saved)], data)
+    rebuilt = folder / "rebuilt.json"
+    if rebuilt.is_file():
+        if not record["rebuilt"]:
+            record.update(json.loads(rebuilt.read_text(encoding="utf-8")))
+        rebuilt.unlink()
+    if record["details"].get("dumped_payloads") and "nothing" in record:
+        record.pop("nothing")
+        record.update(rebuilt=False, oep=None, artifacts=[])
+    shutil.rmtree(early, ignore_errors=True)
+    for part in folder.rglob("*.part"):
+        part.unlink()
+    return record
+
+
 def _work(connection, pe, start, destination, timeout, sys32_dir):
     try:
         # When memory runs out, Linux should end this process and not the one that writes the report.
@@ -145,10 +217,7 @@ def _work(connection, pe, start, destination, timeout, sys32_dir):
     except OSError:
         pass  # Not Linux.
     try:
-        _, rebuilt, oep, artifacts, details = follow_starts(pe, start, destination, timeout, sys32_dir)
-        reply = {"oep": oep, "artifacts": artifacts, "details": details, "rebuilt": rebuilt is not None}
-    except NothingUnpacked as exc:
-        reply = {"nothing": str(exc), "details": exc.details}
+        reply = {"errors": follow_starts(pe, start, destination, timeout, sys32_dir, _checkpoint)}
     except (FormatError, OSError) as exc:
         reply = {"nothing": str(exc), "details": {}}
     except Exception as exc:
@@ -161,7 +230,7 @@ def _ended(process, late, timeout):
     if late:
         return f"The emulator was stopped {GRACE} seconds after its limit of {timeout:.0f} seconds"
     if process.exitcode == -9:
-        return "The emulator was killed, most likely because the sample used up the memory"
+        return "The emulator was killed (SIGKILL)"
     return f"The emulator crashed (exit code {process.exitcode})"
 
 
@@ -177,22 +246,42 @@ def run_unicorn(pe, start, destination, timeout, sys32_dir=None):
         late = not receiver.poll(max(5, timeout) + GRACE)
         if not late:
             reply = json.loads(receiver.recv_bytes())
-    except EOFError:
+    except (EOFError, OSError):
         pass  # The process ended without an answer.
     finally:
         if late:
             process.kill()
         process.join()
         receiver.close()
-    if reply is None:
+    error = _ended(process, late, timeout) if reply is None else (reply.get("details") or {}).get("emulator_error")
+    errors, commands, runs = (reply or {}).get("errors", []), [], []
+    if error:
+        errors.append(error)
+    best, most, chosen = None, -1, None
+    for number in range(1, MAX_RUNS + 1):
+        folder = destination / f"run{number}"
+        record = _read_run(folder, start.data, "time" if late else "crash")
+        if record is None:
+            continue
+        details = record["details"]
+        result = (NothingUnpacked(record["nothing"], details) if "nothing" in record else
+                  (None, True if record["rebuilt"] else None, record["oep"], record["artifacts"], details))
+        worth = _worth(result, folder, start.data)
+        if worth > most or worth == most and record["prefer_later"]:
+            best, most, chosen = result, worth, folder
+        commands.append(record["command"])
+        runs.append((folder, details))
+    if not runs:
         shutil.rmtree(destination, ignore_errors=True)
-        raise RuntimeError(_ended(process, late, timeout))
-    if "nothing" in reply:
+        if reply is None:
+            raise RuntimeError(error)
         raise NothingUnpacked(reply["nothing"], reply["details"])
-    mapped = (destination / "unpacked.bin").read_bytes()
-    rebuilt, artifacts = None, reply["artifacts"]
-    if reply["rebuilt"]:  # The caller saves this one under its own name.
-        rebuilt = (destination / "rebuilt.exe").read_bytes()
-        (destination / "rebuilt.exe").unlink()
+    _, rebuilt, oep, artifacts, details = _finish(best, chosen, destination, start.data, commands, runs, errors)
+    image = destination / "unpacked.bin"
+    mapped = image.read_bytes() if image.is_file() else b""
+    if rebuilt:  # The caller saves this one under its own name.
+        path = destination / "rebuilt.exe"
+        rebuilt = path.read_bytes()
+        path.unlink()
         artifacts = [item for item in artifacts if item["name"] != "rebuilt.exe"]
-    return mapped, rebuilt, reply["oep"], artifacts, reply["details"]
+    return mapped, rebuilt, oep, artifacts, details

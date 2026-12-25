@@ -146,6 +146,35 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(list(self.jobs.rglob("*.*")), [])
         self.assertEqual(list(self.scratch.iterdir()), [])
 
+    def test_an_oversized_backend_log_does_not_cost_the_report(self):
+        log = "backends/unicorn/backend.log"
+        payload = b"released"
+
+        def fake_cli(command, **kwargs):
+            output = Path(command[-1])
+            path = output / log
+            path.parent.mkdir(parents=True)
+            path.write_bytes(bytes(4096))
+            (output / "report.json").write_text("{}")
+            (output / "payload.bin").write_bytes(payload)
+            index = {"artifacts": [{"path": item, "sha256": sha256((output / item).read_bytes()).hexdigest()}
+                                   for item in (log, "report.json", "payload.bin")]}
+            (output / "integrity.json").write_text(json.dumps(index))
+            return type("Finished", (), {"poll": lambda self: 0, "returncode": 0})()
+
+        with patch.object(worker, "LIMIT", 1024), patch.object(worker.subprocess, "Popen", fake_cli):
+            thread, _ = self.start_worker()
+            status, _, data = self.server.request(b"input")
+            thread.join(30)
+        self.assertEqual(status, 200, data[:200])
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(archive.read("payload.bin"), payload)
+            self.assertEqual(archive.read("report.json"), b"{}")
+            self.assertNotIn(log, archive.namelist())
+            index = json.loads(archive.read("integrity.json"))
+            self.assertEqual(index["logs_omitted"], [log])
+            self.assertEqual({item["path"] for item in index["artifacts"]}, {"report.json", "payload.bin"})
+
     def test_missing_code_exports_a_verified_map_without_claiming_recovery(self):
         thread, _ = self.start_worker()
         source = pe_fixture()

@@ -10,7 +10,10 @@ A host class provides mu, base, end, vm_cursor, win32 and
     _forget_block(base, size)           drop what is known about pages that are gone
 """
 
+import ctypes
+import mmap
 import struct
+from weakref import WeakValueDictionary
 
 COMMIT, RESERVE, DECOMMIT, RELEASE, RESET = 0x1000, 0x2000, 0x4000, 0x8000, 0x1080000
 FREE, PRIVATE = 0x10000, 0x20000
@@ -19,8 +22,8 @@ READ_ONLY = frozenset((0x02, 0x10, 0x20))
 PAGE, GRANULARITY = 0x1000, 0x10000
 DWORD = 0xFFFFFFFF
 MAX_BLOCKS = 4096
+MAX_GUEST_MEMORY = 512 << 20
 MAX_KEPT_BLOCK, MAX_KEPT = 8 << 20, 64 << 20
-ZEROS = bytes(1 << 20)
 
 
 def _up(value, step=PAGE):
@@ -35,18 +38,121 @@ class Block:
         self.base, self.size, self.protect, self.contents = base, size, protect, contents
 
 
+class SectionPages:
+    """Host pages shared by every view of a section, including views in a recorded child."""
+
+    def __init__(self, data):
+        self.data, self.parts, self.size = data, [], 0
+
+    def extend(self, size):
+        end = _up(size, GRANULARITY)
+        if end > self.size:
+            memory = mmap.mmap(-1, end - self.size)
+            contents = self.data[self.size:end]
+            memory[:len(contents)] = contents
+            self.parts.append((self.size, end, memory, ctypes.addressof(ctypes.c_char.from_buffer(memory))))
+            self.size = end
+
+    def spans(self, offset, size):
+        for base, end, memory, pointer in self.parts:
+            first, last = max(offset, base), min(offset + size, end)
+            if first < last:
+                yield first - offset, first - base, last - first, memory, pointer
+
+    def read(self, offset, size):
+        return b"".join(memory[at:at + length] for _, at, length, memory, _ in self.spans(offset, size))
+
+    def write(self, offset, data):
+        for start, at, length, memory, _ in self.spans(offset, len(data)):
+            memory[at:at + length] = data[start:start + length]
+
+    def sync(self):
+        if not isinstance(self.data, bytearray):
+            return  # A file that cannot be written never changes.
+        for start, at, length, memory, _ in self.spans(0, len(self.data)):
+            self.data[start:start + length] = memory[at:at + length]
+
+
 class VirtualMemory:
-    MAX_COMMIT = MAX_RESERVE = 0x10000000
+    MAX_COMMIT, MAX_RESERVE = 0x10000000, 1 << 30
     USER_END = 0x7FFF0000  # Addresses from here on belong to Windows.
 
     def _init_memory(self):
         self.allocations, self.reserved, self.watched_blocks = [], [], {}
+        self.aligned_heap, self.free_heap = {}, {}
+        self.section_pages = WeakValueDictionary()
+        self.mu._peelback_views = self.views = {}  # Keep host pages alive as long as Unicorn can address them.
+        self._map_unchecked, self.mu.mem_map = self.mu.mem_map, self._guest_map
+
+    def _memory_available(self, size):
+        return self._memory_usage() + size <= MAX_GUEST_MEMORY
+
+    def _memory_usage(self):
+        regions = sum(end + 1 - base for base, end, _ in self.mu.mem_regions())
+        sections = sum(item.size for item in self.section_pages.values())
+        io = getattr(self, "win32", None)
+        files = {id(data): len(data) for mapping, *_ in self.views.values() if (data := mapping.get("data"))}
+        if io is not None:
+            for items in io.files.values(), io.disk.values(), getattr(self, "named_maps", {}).values(), io.deleted_files:
+                files.update((id(item["data"]), len(item["data"])) for item in items if "data" in item)
+        modules = sum(len(item.get("raw_bytes", b"")) for item in getattr(self, "dll_modules", {}).values())
+        children = sum(len(data) for child in getattr(self, "children", {}).values() for data in child.regions.values())
+        initial = len(getattr(self, "initial", b""))
+        return regions + sections + sum(files.values()) + modules + children + initial
+
+    def _guest_map(self, address, size, *args):
+        if any(start < address + size and address < end for start, end in self.reserved):
+            raise self.uc.UcError(self.uc.UC_ERR_MAP)
+        if not self._memory_available(size):
+            raise self.uc.UcError(self.uc.UC_ERR_NOMEM)
+        self._map_unchecked(address, size, *args)
+
+    def _free_heap(self, address):
+        original = self.aligned_heap.pop(address, address)
+        if original != address:
+            self.blocks.pop(address, None)
+        block = self.blocks.pop(original, None)
+        if block is None:
+            return False
+        allocation = self._block(original)
+        if allocation is not None and allocation.base == original:
+            self.api_VirtualFree((original, 0, RELEASE))
+        elif len(self.free_heap) < MAX_BLOCKS:
+            if block[0] >= 2 and bytes(self.mu.mem_read(original, 2)) == b"MZ":
+                contents = self._last_contents(original, block[0], trim=False)
+                if contents:
+                    self.allocations.append(Block(original, block[0], 4, contents))
+            self.free_heap[original] = block[1]
+        return True
+
+    def _reuse_heap(self, size):
+        for address, room in self.free_heap.items():
+            if room >= size:
+                del self.free_heap[address]
+                self._write_guest_memory(address, bytes(size))
+                return address
+        return 0
+
+    def api_HeapFree(self, a):
+        return int(self._free_heap(a[2])) if a[2] else 1
+
+    api_RtlFreeHeap = api_HeapFree
 
     def _write_guest_memory(self, address, data):
         if data:
             self.mu.mem_write(address, data)
             # Host writes bypass Unicorn's automatic invalidation for guest stores.
             self.mu.ctl_remove_cache(address, address + len(data))
+            for base, (_, size, pages, offset) in self.views.items():
+                first, end = max(base, address), min(base + size, address + len(data))
+                if pages is not None and first < end:
+                    self._invalidate_section(pages, offset + first - base, end - first)
+
+    def _invalidate_section(self, pages, offset, size):
+        for base, (_, length, other, start) in self.views.items():
+            first, end = max(start, offset), min(start + length, offset + size)
+            if other is pages and first < end:
+                self.mu.ctl_remove_cache(base + first - start, base + end - start)
 
     def nt_FlushInstructionCache(self, a):
         if self._child(a[0]) is None:
@@ -65,41 +171,113 @@ class VirtualMemory:
     def _block(self, address):
         return next((block for block in self.allocations if block.contents is None and block.base <= address < block.base + block.size), None)
 
-    def _commit(self, start, end):
+    def _clear_reserved(self, start, end):
         """Take pages out of the reserved ranges."""
         self.reserved = [(first, last) for begin, stop in self.reserved
                          for first, last in ((begin, min(stop, start)), (max(begin, end), stop)) if first < last]
 
-    def _allocate(self, size, address=0, protect=0x40, kind=COMMIT):
+    def _reserve(self, start, end):
+        adjacent = [(first, last) for first, last in self.reserved if first <= end and start <= last]
+        start = min([start, *(first for first, _ in adjacent)])
+        end = max([end, *(last for _, last in adjacent)])
+        self._clear_reserved(start, end)
+        self.reserved.append((start, end))
+
+    def _committed(self, start, end):
+        for first, last in sorted(self.reserved):
+            if last <= start or first >= end:
+                continue
+            if start < first:
+                yield start, first
+            start = last
+        if start < end:
+            yield start, end
+
+    def _execution_span(self, base, address):
+        block = self._block(base)
+        return next((first, last - first) for first, last in self._committed(base, base + block.size) if first <= address < last)
+
+    def _payload_blocks(self):
+        for block in self.allocations:
+            if block.contents is not None:
+                yield block
+            else:
+                for first, last in self._committed(block.base, block.base + block.size):
+                    yield Block(first, last - first, block.protect)
+
+    def _commit(self, start, end, protect):
+        fresh = [(max(start, first), min(end, last)) for first, last in self.reserved if first < end and start < last]
+        if not self._memory_available(sum(last - first for first, last in fresh)):
+            return self.win32.fail(8)
+        mapped = []
+        try:
+            for first, last in fresh:
+                self._map_unchecked(first, last - first)
+                mapped.append((first, last))
+        except self.uc.UcError as exc:
+            for first, last in mapped:
+                self.mu.mem_unmap(first, last - first)
+            return self.win32.fail(8 if exc.errno == self.uc.UC_ERR_NOMEM else 487)
+        self._clear_reserved(start, end)
+        self._protect(start, end - start, protect)
+        return start
+
+    def _address_ranges(self):
+        return [*self.reserved, *((base, end + 1) for base, end, _ in self.mu.mem_regions())]
+
+    def _allocate(self, size, address=0, protect=0x40, kind=COMMIT, pages=None, offset=0):
         """Map new memory, at an address if that is set. The first address, or 0."""
         base = address & -GRANULARITY
         size = _up(max(size, 1) + address - base)
-        if size > (self.MAX_COMMIT if kind & COMMIT else self.MAX_RESERVE) or len(self._live_blocks()) >= MAX_BLOCKS:
+        blocks = self._live_blocks()
+        if (size > (self.MAX_COMMIT if kind & COMMIT else self.MAX_RESERVE) or len(blocks) >= MAX_BLOCKS
+                or size + sum(block.size for block in blocks) > self.MAX_RESERVE
+                or kind & COMMIT and not self._memory_available(size)):
             return self.win32.fail(8)
         if not address:
             base = self._room(size)
             if not base:
                 return self.win32.fail(8)
+        mapped = self._map_block(base, size, protect, kind, pages, offset)
+        if mapped and not address:
             self.vm_cursor = _up(base + size, GRANULARITY)
-        return self._map_block(base, size, protect, kind)
+        return mapped
 
     def _room(self, size):
         """The next free place for this many bytes."""
-        base = self._free_range(size, self.vm_cursor)
-        for start, end, _ in sorted(self.mu.mem_regions()):
-            if start < base + size and base <= end:
-                base = self._free_range(size, _up(end + 1, GRANULARITY))
-        return base if base + size <= self.USER_END else 0
+        regions = sorted(self._address_ranges())
+        for cursor in (self.vm_cursor, GRANULARITY):
+            base = self._free_range(size, cursor)
+            for start, end in regions:
+                if start < base + size and base < end:
+                    base = self._free_range(size, _up(end, GRANULARITY))
+            if base + size <= self.USER_END:
+                return base
+        return 0
 
-    def _map_block(self, base, size, protect, kind=COMMIT):
-        try:
-            self.mu.mem_map(base, size)
-        except self.uc.UcError:
+    def _map_block(self, base, size, protect, kind=COMMIT, pages=None, offset=0):
+        if base < GRANULARITY or base + size > self.USER_END or any(
+                start < base + size and base < end for start, end in self._address_ranges()):
             return self.win32.fail(487)
-        self.allocations.append(Block(base, size, protect))
         if not kind & COMMIT:
-            self.reserved.append((base, base + size))
-            protect = NO_ACCESS
+            # Unicorn may copy the entire backing store when a protection splits a mapping.
+            self._reserve(base, base + size)
+            self.allocations.append(Block(base, size, protect))
+            self.watched_blocks[base] = self._watch_block(base, size)
+            return base
+        mapped = 0
+        try:
+            if pages is None:
+                self._guest_map(base, size)
+            else:
+                for start, at, length, _, pointer in pages.spans(offset, size):
+                    self.mu.mem_map_ptr(base + start, length, self.uc.UC_PROT_ALL, pointer + at)
+                    mapped += length
+        except self.uc.UcError as exc:
+            if mapped:
+                self.mu.mem_unmap(base, mapped)
+            return self.win32.fail(8 if exc.errno == self.uc.UC_ERR_NOMEM else 487)
+        self.allocations.append(Block(base, size, protect))
         self._protect(base, size, protect)
         self.watched_blocks[base] = self._watch_block(base, size)
         return base
@@ -121,38 +299,34 @@ class VirtualMemory:
         block = self._block(address)
         if block is None and (kind & RESERVE or not address):
             return self._allocate(size, address, protect, kind)
-        if block is None or kind & RESERVE or end > block.base + block.size:
+        if block is None or kind & RESERVE or end > block.base + block.size or block.base in self.views:
             return self.win32.fail(487)
-        self._commit(start, end)
-        self._protect(start, end - start, protect)
-        return start
+        return self._commit(start, end, protect)
 
     def api_VirtualFree(self, a):
+        return self._free_memory(a)
+
+    def _free_memory(self, a, view=False):
         address, size, kind = a[0], a[1], a[2] & DWORD
         if kind not in (DECOMMIT, RELEASE) or kind == RELEASE and size:
             return self.win32.fail(87)
         block, start = self._block(address), address & -PAGE
-        if block is None or not size and start != block.base or address + size > block.base + block.size:
+        if (block is None or not size and start != block.base or address + size > block.base + block.size
+                or not view and block.base in self.views):
             return self.win32.fail(487)
         end = _up(address + size) if size else block.base + block.size
-        if kind == DECOMMIT and any(first <= start and end <= last for first, last in self.reserved):
-            return 1
-        contents = self._last_contents(start, end - start)
-        self._commit(start, end)
+        for first, last in self._committed(start, end):
+            contents = self._last_contents(first, last - first)
+            if contents:
+                self.allocations.append(Block(first, last - first, block.protect, contents))
+            self.mu.mem_unmap(first, last - first)
+            self._forget_block(first, last - first)
         if kind == RELEASE:
-            block.contents = contents
             self._unwatch_block(start)
-            self.mu.mem_unmap(start, end - start)
-            self._forget_block(start, end - start)
-            if not contents:
-                self.allocations.remove(block)
-            return 1
-        if contents:
-            self.allocations.append(Block(start, end - start, block.protect, contents))
-        for place in range(start, end, len(ZEROS)):
-            self.mu.mem_write(place, ZEROS[:end - place])
-        self.reserved.append((start, end))
-        self._protect(start, end - start, NO_ACCESS)
+            self._clear_reserved(start, end)
+            self.allocations.remove(block)
+        else:
+            self._reserve(start, end)
         return 1
 
     def _unwatch_block(self, base):
@@ -161,9 +335,11 @@ class VirtualMemory:
         if hook is not None:
             self.mu.hook_del(hook)
 
-    def _last_contents(self, start, size):
+    def _last_contents(self, start, size, trim=True):
         """What a program gives back. When that gets too much, programs stay longest."""
-        contents = bytes(self.mu.mem_read(start, min(size, MAX_KEPT_BLOCK))).rstrip(b"\0")
+        contents = bytes(self.mu.mem_read(start, min(size, MAX_KEPT_BLOCK)))
+        if trim and contents[:2] != b"MZ":
+            contents = contents.rstrip(b"\0")
         freed = [block for block in self.allocations if block.contents]
         kept = sum(len(block.contents) for block in freed) + len(contents)
         for block in sorted(freed, key=lambda block: block.contents[:2] == b"MZ"):
@@ -206,11 +382,14 @@ class VirtualMemory:
             return block.base, block.protect, min(span, block.base + block.size) - page, RESERVE, 0, PRIVATE
         mapped = self._mapped_region(page, reach)
         if mapped is None:
-            following = min((start for start, _, _ in self.mu.mem_regions() if start > page), default=self.USER_END)
+            following = min((start for start, _ in self._address_ranges() if start > page), default=self.USER_END)
             return 0, 0, min(following, self.USER_END) - page, FREE, NO_ACCESS, 0
         base, first, end, protect, kind = mapped
         if block is not None:
             base, first, end = block.base, block.protect, min(end, block.base + block.size)
+            view = self.views.get(base)
+            if view is not None:
+                kind = 0x1000000 if view[0].get("image") else 0x40000
         end = min([end, *(start for start, _ in self.reserved if start > page)])
         return base, first, end - page, COMMIT, protect, kind
 
@@ -240,14 +419,15 @@ class VirtualMemory:
     def api_VirtualQueryEx(self, a):
         return self.api_VirtualQuery(a[1:])
 
-    def _usable(self, address, size, write=False):
+    def _usable(self, address, size, write=False, patch_code=False):
         """Whether every page of a range has the needed access."""
         end = address + max(size, 1)
         while address < end:
-            if address >= self.USER_END:
-                return False
             _, _, length, state, protect, _ = self._region(address, end)
-            if state != COMMIT or protect & GUARD or protect & 0xFF == NO_ACCESS or write and protect & 0xFF in READ_ONLY:
+            kind = protect & 0xFF
+            if state != COMMIT or protect & GUARD or kind == NO_ACCESS:
+                return False
+            if write and kind in READ_ONLY and not (patch_code and kind in (0x10, 0x20)):
                 return False
             address = (address & -PAGE) + length
         return True

@@ -68,16 +68,19 @@ def _loaded(data, start, info):
     """Whether the sections sit at their virtual addresses instead of their file offsets."""
     if all(raw == rva or not size for _, rva, size, raw in info["sections"]):
         return False
-    first = min(rva for _, rva, _, _ in info["sections"])
+    sections = sorted(info["sections"], key=lambda item: item[1])
+    first = sections[0][1]
     raw = [offset for _, _, size, offset in info["sections"] if size and offset]
-    if not raw or first > len(data) - start:
-        return not raw
+    if not raw or first >= len(data) - start:
+        return False
     if min(raw) >= first:
         return _tables_moved(data, start, info)
-    # A loader leaves zeros between the headers and the first section. A file has its first section there.
-    gap = data[start + max(min(raw), info["table"] + 40 * info["count"]):start + first]
-    if any(gap):
-        return False
+    # A loaded image has padding before and between sections. A file with a zero-filled prefix can pass the first gap.
+    end = max(min(raw), info["table"] + 40 * info["count"])
+    for virtual, rva, size, _ in sections:
+        if end < rva and any(data[start + end:start + rva]):
+            return False
+        end = max(end, rva + max(virtual, size))
     # A zero-filled prefix is also possible in the file. Check where its entry actually has bytes.
     entry = struct.unpack_from("<I", data, start + info["optional"] + 16)[0]
     if entry and not any(data[start + entry:start + entry + 16]):
@@ -86,7 +89,10 @@ def _loaded(data, start, info):
                 at = start + offset + entry - rva
                 if any(data[at:min(at + 16, start + offset + size)]):
                     return False
-    return True
+    raw_end = max(offset + size for _, _, size, offset in sections if offset and size)
+    return _tables_moved(data, start, info) or any(
+        offset and offset != rva and any(data[start + max(rva, raw_end):start + rva + size])
+        for _, rva, size, offset in sections)
 
 
 def _directory(image, optional, index):

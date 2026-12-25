@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -11,7 +12,7 @@ import unpack_child
 from tests.test_cli import pe_fixture
 from unpack import LayerWalker, Payload
 from unpack_oep import NothingUnpacked
-from unpack_start import Launch, Start, command_parts, dll_invocation, script_commands, split_command_line, started_as
+from unpack_start import Launch, Start, command_parts, command_steps, dll_invocation, script_commands, script_steps, split_command_line, started_as
 
 PATH = r"C:\My Files\a.exe"
 
@@ -32,7 +33,8 @@ class CommandLineTests(unittest.TestCase):
 
     def test_only_what_a_command_runs_counts_as_started(self):
         def launches(command):
-            return [match for part in command_parts(command) if (match := started_as(part, PATH))]
+            return [match for part in command_parts(command, exists=lambda path: path == PATH)
+                    if (match := started_as(part, PATH))]
 
         quoted = f'"{PATH}"'
         runs = {PATH: "", f"{quoted} /s": " /s", "a.exe": "", r"%TEMP%\a.exe": "", f'cmd /c start "" {quoted}': "",
@@ -62,18 +64,22 @@ class CommandLineTests(unittest.TestCase):
                               (r"other\a.exe", False), ("a.exe", False)):
             self.assertEqual(bool(started_as(command, r"C:\Work\tools\a.exe", r"C:\Work")), runs, command)
         self.assertIsNone(started_as(r"other\a.exe", r"C:\Work\tools\a.exe"))
+        target = r"C:\Work\install dir\a.exe"
+        self.assertEqual(started_as(r'"install dir/a.exe. " "two words"', target, r"C:\Work"),
+                         (f'"{target}" "two words"', "started"))
+        self.assertIsNone(started_as(r'"install dir/a "', target, r"C:\Work"))
 
     def test_scripts_are_read_for_what_they_start(self):
         def commands(name, text):
             return list(script_commands(f"C:\\Temp\\{name}", text.encode(), lambda line: line.replace("%TEMP%", "C:\\Temp")))
         self.assertEqual(commands("go.bat", '@echo off\nset "N=a.exe"\nstart "" "%TEMP%\\%N%" -x\n"%~dp0b.exe"'),
-                         ['cmd /s /c "echo off"', 'cmd /s /c "start "" "C:\\Temp\\a.exe" -x"', 'cmd /s /c ""C:\\Temp\\b.exe""'])
+                         ['start "" "C:\\Temp\\a.exe" -x', '"C:\\Temp\\b.exe"'])
         self.assertEqual(commands("go.vbs", 'Set s = CreateObject("WScript.Shell")\ns.Run "C:\\Temp\\a.exe", 0'),
                          ["C:\\Temp\\a.exe"])
         self.assertEqual(commands("go.vbs", 'p = "%TEMP%\\a.exe"\ns.Run """" & p & """ /q", 0, True'), ['"C:\\Temp\\a.exe" /q'])
         self.assertEqual(commands("go.js", r"""new ActiveXObject('Shell.Application').ShellExecute("C:\\Temp\\a.exe", '/q', "", "open", 0)"""),
                          ["C:\\Temp\\a.exe /q"])
-        self.assertEqual(commands("go.ps1", "$p = 'C:\\Temp\\a.exe'\nStart-Process $p"), ["powershell -Command Start-Process C:\\Temp\\a.exe"])
+        self.assertEqual(commands("go.ps1", "$p = 'C:\\Temp\\a.exe'\nStart-Process $p"), ["powershell Start-Process 'C:\\Temp\\a.exe'"])
         self.assertEqual(commands("go.txt", "C:\\Temp\\a.exe"), [])
 
     def test_powershell_file_arguments_reach_the_program_it_starts(self):
@@ -82,7 +88,55 @@ class CommandLineTests(unittest.TestCase):
         line, _ = started_as(command, path)
         code = b"param([string]$token)\nStart-Process 'C:\\Temp\\a.exe' -ArgumentList $token"
         action, = script_commands(path, code, str, line)
-        self.assertEqual(action, "powershell -Command Start-Process 'C:\\Temp\\a.exe' -ArgumentList 'two words'")
+        self.assertEqual(action, "powershell Start-Process 'C:\\Temp\\a.exe' -ArgumentList 'two words'")
+
+    def test_script_comments_and_literal_code_do_not_start_programs(self):
+        bad = r"C:\Temp\bad.exe"
+        scripts = {
+            "bat": f"@rem {bad}\n::{bad}",
+            "ps1": f'# Start-Process "{bad}"\n<# & "{bad}" #>\n$x = @"\nStart-Process "{bad}"\n"@',
+            "vbs": f"' s.Run \"{bad}\"\nRem s.Run \"{bad}\"",
+            "js": f"// s.Run('{bad}')\n/*\ns.Run('{bad}')\n*/\nvar x = \"s.Run('{bad}')\";",
+        }
+        for kind, source in scripts.items():
+            with self.subTest(kind=kind):
+                actions = script_commands(f"C:\\Temp\\go.{kind}", source.encode(), str)
+                self.assertFalse(any(started_as(part, bad) for action in actions for part in command_parts(action)))
+        self.assertEqual(command_parts(f'powershell -c "# Start-Process \'{bad}\'"'), ())
+
+    def test_scripts_follow_the_path_that_the_files_decide(self):
+        present = {"here.txt"}
+
+        def reached(kind, source):
+            """The programs that a script starts, with ? where the script leaves that open."""
+            steps = script_steps(f"C:\\Temp\\go.{kind}", source.encode(), str, "", lambda path: path.strip('"') in present)
+            found = []
+            for part, doubtful in steps:
+                inner = [(part, False)] if kind == "ps1" else command_steps(part, str, lambda path: path.strip('"') in present)
+                found += ["?" * (doubtful or open_) + name for command, open_ in inner for name in re.findall(r"\w+(?=\.exe)", command)]
+            return " ".join(found)
+
+        cases = [
+            ("bat", "if not exist here.txt a.exe\nb.exe", "b"),
+            ("bat", "if exist here.txt (\n a.exe\n) else (\n b.exe\n)", "a"),
+            ("bat", ":r\ndel old.txt >nul\nif exist old.txt goto r\nstart a.exe", "a"),
+            ("bat", "fc x y\nif errorlevel 1 goto one\na.exe\ngoto two\n:one\nb.exe\n:two\nc.exe", "?a ?b c"),
+            ("bat", "fc x y\nif errorlevel 1 exit /b\na.exe", "?a"),
+            ("bat", "ping -n 3 127.0.0.1 >nul && a.exe", "a"),
+            ("bat", "setlocal enabledelayedexpansion\nset n=a.exe\nif exist here.txt (\n set n=b.exe\n start !n!\n)", "b"),
+            ("bat", "call :go a.exe\ngoto :eof\n:go\nstart %1\nexit /b\nb.exe", "a"),
+            ("ps1", "if (-not (Test-Path here.txt)) { start a.exe } else { start b.exe }", "b"),
+            ("ps1", "if (![IO.File]::Exists('here.txt')) { exit }\ntry { start a.exe } catch { start b.exe }", "a"),
+            ("ps1", "function Go { start a.exe }\nfunction No { start b.exe }\nGo", "a ?b"),
+            ("ps1", "if ($x) { return }\nstart a.exe", "?a"),
+            ("vbs", 'Sub Go()\n s.Run "a.exe"\nEnd Sub\nSub No()\n s.Run "b.exe"\nEnd Sub\nGo', "a ?b"),
+            ("vbs", 'If x Then s.Run "a.exe": s.Run "b.exe"\ns.Run "c.exe"\nWScript.Quit\ns.Run "d.exe"', "?a ?b c"),
+            ("js", "function go() { s.Run('a.exe'); } if (x) { s.Run('b.exe'); } go();", "?b a"),
+            ("js", "try { s.Run('a.exe'); } catch (e) { s.Run('b.exe'); }\nWScript.Quit();\ns.Run('c.exe');", "a"),
+        ]
+        for kind, source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(reached(kind, source), expected)
 
     def test_a_dropped_program_finds_its_companions_and_its_arguments(self):
         program, data = "C:\\Temp\\two.exe", "C:\\Temp\\store.dat"
@@ -127,6 +181,28 @@ class CommandLineTests(unittest.TestCase):
         self.assertNotIn("depth_limit", walker.final_result())
         walker.layers[3]["parent"] = 1
         self.assertTrue(walker.final_result()["depth_limit"])
+
+    def test_final_uncertainty_uses_the_layer_with_competing_launches(self):
+        walker = LayerWalker(None, SimpleNamespace(max_output=1, time_limit=1, recursive=True), None)
+        walker.layers = [dict(id=i, parent=parent, status="payload-extracted", run=run, executable=True, format="pe",
+                              size=i, path=str(i), sha256=str(i)) for i, (parent, run) in enumerate([
+                                  (None, None), (0, "started"), (1, "scheduled"), (0, "started")])]
+        result = walker.final_result()
+        self.assertEqual((result["layer"], result["uncertain"], result["uncertain_layer"], result["uncertain_run"]),
+                         (2, True, 0, "started"))
+
+    def test_a_started_dll_is_a_result_when_no_standalone_program_was_started(self):
+        walker = LayerWalker(None, SimpleNamespace(max_output=1, time_limit=1, recursive=True), None)
+        for mapped in (True, False):
+            walker.layers = [dict(id=i, parent=None if i == 0 else 0, executable=True, format="pe", size=i, path=str(i),
+                                  sha256=str(i), status="payload-extracted" if i == 0 else "inspected") for i in range(2)]
+            walker.layers[1].update(dll=True, mapped_dll=mapped, run="started")
+            result = walker.final_result()
+            self.assertEqual((result["layer"], result["dll"]), (1, True))
+            walker.layers.append(dict(walker.layers[0], id=2, parent=0, path="2", status="inspected", run="started"))
+            result = walker.final_result()
+            self.assertEqual(result["layer"], 2)
+            self.assertNotIn("uncertain", result)
 
     def test_a_memory_prefix_donates_its_launch_only_to_a_unique_file(self):
         prefix = bytes(pe_fixture())

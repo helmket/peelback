@@ -357,6 +357,8 @@ class Waits:
             return self._thread_ended(item["thread"])
         if kind == "process":
             return self._child_ended(item.get("child"))
+        if kind == "process thread":
+            return item["child"].exit_code is not None or item["remote"]["started"]
         if kind == "port":
             for packet in self._packets(handle):
                 if self._signaled(packet["target"], thread):

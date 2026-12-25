@@ -301,6 +301,9 @@ class ProcessModel(ChildProcesses):
         return 1
 
     def api_GetExitCodeThread(self, a):
+        if self._child_thread(a[0]) is not None:
+            self._w32(a[1], self._child_thread_exit_code(a[0]))
+            return 1
         thread = self._thread_of(a[0])
         self._w32(a[1], thread.get("code", 0) if thread and thread["state"] == "done" else 259)
         return 1

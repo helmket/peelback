@@ -1,13 +1,73 @@
 """Helpers shared by the x86 and x64 emulators: guest strings, payload carving and import parsing."""
 
+from contextvars import ContextVar
 import ctypes
 from functools import lru_cache
 from hashlib import sha256
+import json
+import os
 import re
 import struct
+import time
 
-from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_stand_in
+from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_stand_in, pe_at
 from unpack_start import RUN_RANK
+
+
+HOST_DEADLINE = ContextVar("host_deadline", default=None)
+HOST_CHUNK = 64 * 1024
+
+
+class HostDeadline(TimeoutError):
+    """The guest exhausted its emulation time inside a Windows API model."""
+
+
+def check_deadline(deadline=None):
+    deadline = HOST_DEADLINE.get() if deadline is None else deadline
+    if deadline is not None and time.monotonic() >= deadline:
+        raise HostDeadline("Time limit reached inside a Windows API")
+
+
+def guest_chunks(mu, address, size):
+    for offset in range(0, size, HOST_CHUNK):
+        check_deadline()
+        yield mu.mem_read(address + offset, min(HOST_CHUNK, size - offset))
+
+
+class BackendLog:
+    """Keep a bounded prefix of the trace with three examples of each repeated event."""
+
+    LIMIT = 256 * 1024
+    LINE = 2048
+
+    def __init__(self):
+        self.data = bytearray()
+        self.repeats = {}
+        self.omitted = 0
+
+    def allows(self, key):
+        if len(self.data) < self.LIMIT - self.LINE and self.repeats.get(key, 0) < 3:
+            self.repeats[key] = self.repeats.get(key, 0) + 1
+            return True
+        self.omitted += 1
+        return False
+
+    def line(self, message):
+        raw = message[:self.LINE].replace("\r", r"\r").replace("\n", r"\n").encode("utf-8", "backslashreplace")
+        if len(message) > self.LINE or len(raw) >= self.LINE:
+            raw = raw[:self.LINE - 4].decode("utf-8", "ignore").encode("utf-8") + b"..."
+        if len(self.data) + len(raw) + 1 <= self.LIMIT - 80:
+            self.data.extend(raw + b"\n")
+        else:
+            self.omitted += 1
+
+    def append(self, message, key=None):
+        if self.allows(message[:self.LINE] if key is None else key):
+            self.line(message)
+
+    def write(self, path):
+        suffix = f"{self.omitted} log lines omitted (repeats or size limit).\n".encode("ascii") if self.omitted else b""
+        atomic_write(path, self.data + suffix)
 
 
 def _align_up(val, align=0x1000):
@@ -50,6 +110,8 @@ def _read_text(mu, addr, unit, maxlen):
     """Read up to a terminator one page at a time. A string may end right before unmapped memory."""
     raw = bytearray()
     while addr and len(raw) < maxlen * unit:
+        if raw:
+            check_deadline()
         size = min(0x1000 - (addr & 0xFFF), maxlen * unit - len(raw))
         try:
             chunk = bytes(mu.mem_read(addr, size))
@@ -78,6 +140,86 @@ MAX_REGION = 32 * 1024 * 1024
 MAX_DUMP_BYTES = 128 * 1024 * 1024
 
 
+def payload_record(blob, va, kind, origin, run, digest, index):
+    if isinstance(va, str):
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", va).strip(".")[-64:] or "file"
+        name = f"dumped/file-{index}-{safe}"
+    else:
+        stem, extension = ("payload", "dll" if is_dll(blob) else "exe") if kind == "pe" else ("shellcode", "bin")
+        name = f"dumped/{stem}-{index}-{va:x}.{extension}"
+    return {"path": name, "va": va if isinstance(va, int) else None, "size": len(blob), "sha256": digest,
+            "kind": kind, "origin": origin, **({run: True} if run in ("started", "scheduled") else {})}
+
+
+def atomic_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".part")
+    temporary.write_bytes(data)
+    temporary.replace(path)
+
+
+class PayloadJournal:
+    """Publish recovery records only after their bytes are on disk."""
+
+    def __init__(self, folder, arch, command):
+        self.folder = folder
+        self.arch = arch
+        self.command = command
+        self.items = {}
+        self.missed = 0
+        self.launches = []
+
+    def add(self, captured, launches=()):
+        changed = False
+        evicted = []
+        for origin, address, blob, run in captured:
+            if not blob or is_stand_in(blob):
+                continue
+            run = "started" if run is True else run or None
+            digest = sha256(blob).hexdigest()
+            kind = "pe" if blob[:2] == b"MZ" else "file" if isinstance(address, str) else "shellcode"
+            old = self.items.get(digest)
+            if old is None:
+                item = payload_record(blob, address, kind, origin, run, digest, "early-" + digest)
+                ordered = sorted([*self.items.values(), item], key=lambda row: (not row.get("started"), not row.get("scheduled")))
+                kept, size, counts = {}, 0, {True: 0, False: 0}
+                for row in ordered:
+                    is_pe = row["kind"] == "pe"
+                    if counts[is_pe] < MAX_DUMPS and size + row["size"] <= MAX_DUMP_BYTES:
+                        counts[is_pe] += 1
+                        size += row["size"]
+                        kept[row["sha256"]] = row
+                if digest not in kept:
+                    self.missed += 1
+                    changed = True
+                    continue
+                atomic_write(self.folder / item["path"], blob)
+                removed = [old for key, old in self.items.items() if key not in kept]
+                evicted.extend(removed)
+                self.missed += len(removed)
+                self.items = kept
+                changed = True
+            elif run in ("started", "scheduled") and not old.get("started") and not old.get(run):
+                old.pop("scheduled", None)
+                if origin != old["origin"]:
+                    old["copies"] = [old["origin"]]
+                old.update({run: True, "origin": origin})
+                changed = True
+        if launches and launches != self.launches:
+            self.launches = launches
+            changed = True
+        if changed:
+            self.publish()
+            for item in evicted:
+                if item["sha256"] not in self.items:
+                    (self.folder / item["path"]).unlink(missing_ok=True)
+
+    def publish(self, details=None):
+        record = {"arch": self.arch, "command": self.command, "started_files": self.launches, "payloads_left_out": self.missed,
+                  "dumped_payloads": list(self.items.values()), **(details or {})}
+        atomic_write(self.folder / "evidence.json", json.dumps(record).encode("utf-8"))
+
+
 def _damaged_pe(raw):
     """Offset of a PE whose signatures survive although its headers no longer parse, as some loaders leave it."""
     position = raw.find(b"MZ")
@@ -89,7 +231,7 @@ def _damaged_pe(raw):
     return None
 
 
-def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), others=()):
+def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), others=(), journal=None):
     """Dump PE images and executed shellcode from memory the sample allocated.
 
     `blocks` are the allocations of the sample, with the last contents of those that it freed.
@@ -159,8 +301,10 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
             continue
         # Offset 0 of the image is the sample itself. What was already in the file is found there.
         for offset, blob, layout in find_pes(raw, start=1 if initial else 0, address=base):
-            if initial[offset:offset + len(blob)] != blob:
-                add(blob, base + offset, "pe", f"{layout} {label}")
+            before = pe_at(initial, offset, image_base=base + offset) if initial else None
+            if before is not None and before[0] == blob and before[2] == layout:
+                continue
+            add(blob, base + offset, "pe", f"{layout} {label}")
 
     dumped, count = [], {True: 0, False: 0}
     for digest, item in sorted(found.items(), key=lambda pair: -RUN_RANK[pair[1]["run"]]):
@@ -169,17 +313,19 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
             missed += 1
             continue
         count[kind == "pe"] += 1
-        (destination / "dumped").mkdir(parents=True, exist_ok=True)
-        if isinstance(va, str):
-            safe = re.sub(r"[^A-Za-z0-9._-]", "_", va).strip(".")[-64:] or "file"
-            name = f"dumped/file-{len(dumped):02d}-{safe}"
+        record = payload_record(blob, va, kind, item["origin"], item["run"], digest, f"{len(dumped):02d}")
+        path = destination / record["path"]
+        prior = journal.items.get(digest) if journal is not None else None
+        if prior and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.link(journal.folder / prior["path"], path)
         else:
-            stem = "payload" if kind == "pe" else "shellcode"
-            name = f"dumped/{stem}-{len(dumped):02d}-{va:x}.{'bin' if kind != 'pe' else 'dll' if is_dll(blob) else 'exe'}"
-        (destination / name).write_bytes(blob)
-        dumped.append({"path": name, "va": va if isinstance(va, int) else None, "size": len(blob), "sha256": digest,
-                       "kind": kind, "origin": item["origin"], **({item["run"]: True} if item["run"] else {}),
-                       **({"copies": item["copies"][:MAX_COPIES]} if item["copies"] else {})})
+            atomic_write(path, blob)
+        if item["copies"]:
+            record["copies"] = item["copies"][:MAX_COPIES]
+        dumped.append(record)
+        if journal is not None:
+            atomic_write(destination / "carved.json", json.dumps({"dumped_payloads": dumped}).encode("utf-8"))
     return dumped, missed
 
 

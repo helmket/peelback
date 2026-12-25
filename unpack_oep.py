@@ -111,14 +111,18 @@ def dll_export_calls(box):
     return calls
 
 
-def recover_run(box, execute, destination, started):
+def recover_run(box, execute, destination, started, deadline=None):
     """Run the guest and save each kind of evidence independently, even after an emulator fault."""
     wide, pe = box.PTR == 8, box.pe
     details = {"arch": "x64" if wide else "x86"}
+    journal = unpack_unicorn_ext.PayloadJournal(destination / "early", details["arch"], box.start.command)
 
     def attempt(action, *args, default=None):
         try:
             return action(*args)
+        except unpack_unicorn_ext.HostDeadline:
+            box.host_timed_out = True
+            return default
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             details.setdefault("emulator_error", error)
@@ -131,41 +135,70 @@ def recover_run(box, execute, destination, started):
 
     def saved_files():
         # Reading another process can fail before collect_children gets to the files.
-        return [(WRITTEN_TO + file["path"], ntpath.basename(file["path"]), bytes(file["data"]),
+        return [(WRITTEN_TO + file["path"], ntpath.basename(file["path"]), file["data"],
                  max((launch.run for launch in file.get("launches", ())), key=RUN_RANK.get, default=None))
                 for file in box._changed_files()]
+
+    def checkpoint(captured, launches=()):
+        attempt(journal.add, captured, launches)
+
+    note_started = box.win32.note_started
+
+    def note_and_save(*args, **kwargs):
+        before = box.win32.launch_count
+        note_started(*args, **kwargs)
+        if box.win32.launch_count != before:
+            checkpoint(attempt(saved_files, default=[]), attempt(box.started_files, default=[]))
+
+    box.win32.note_started = note_and_save
+    box.checkpoint_payloads = checkpoint
 
     def rebuild():
         return rebuild_with_imports(mapped, pe, oep_rva, box.known_apis(), trace=box.trace_pointer,
                                     original=box.data, trace_exit=None if wide else box.trace_exit)
 
     def save(name, blob):
-        (destination / name).write_bytes(blob)
+        unpack_unicorn_ext.atomic_write(destination / name, blob)
         artifacts.append({"name": name, "size": len(blob), "sha256": sha256(blob).hexdigest()})
         return blob
 
     def save_log():
-        (destination / "backend.log").write_bytes(("\n".join(box.log) + "\n").encode("utf-8", "replace"))
+        box.log.write(destination / "backend.log")
 
-    attempt(execute)
+    def save_network():
+        record = box.network.write(journal.folder)
+        (journal.folder / "network.json").replace(destination / "network.json")
+        return record
+
+    token = unpack_unicorn_ext.HOST_DEADLINE.set(deadline)
+    try:
+        attempt(execute)
+    finally:
+        unpack_unicorn_ext.HOST_DEADLINE.reset(token)
+    box.checkpoint_payloads = None
+    box.win32.note_started = note_started
     ending = attempt(box.how_it_ended, default={})
+    if box.host_timed_out:
+        ending["ended"] = "time"
     tick, sleeps = box.win32.clock(), box.win32.sleeps
     waited = {child.pid for child in box.children.values() if child.waited}
     parent_running = bool(ending) and ending.get("ended") in (None, "time", "waiting")
     destination.mkdir(parents=True, exist_ok=True)
-    network = attempt(box.network.write, destination)
+    network = attempt(save_network)
     artifacts = [network] if network else []
     attempt(box.settle_best)
     captured = attempt(box.collect_children)
     if captured is None:
         captured = attempt(saved_payloads, default=[])
         captured.extend(attempt(saved_files, default=[]))
+    attempt(journal.publish, {"started_files": attempt(box.started_files, default=[]),
+                              "behavior": attempt(box.behavior, default={})})
     hits = box.dyn_exec_hits if wide else box.dyn_exec
-    carved = attempt(unpack_unicorn_ext.carve_dynamic_payloads, box.mu, box.allocations, hits, destination,
-                     captured, attempt(box.payload_regions, default=[]))
+    carved = attempt(unpack_unicorn_ext.carve_dynamic_payloads, box.mu, box._payload_blocks(), hits, destination,
+                     captured, attempt(box.payload_regions, default=[]), journal)
     if carved is None and captured:
-        # A bad memory region should not cost the files that were already complete.
-        carved = attempt(unpack_unicorn_ext.carve_dynamic_payloads, box.mu, (), (), destination, captured)
+        checkpoint(captured, attempt(box.started_files, default=[]))
+        carved = attempt(unpack_unicorn_ext.carve_dynamic_payloads, box.mu, (), (), destination, captured, (), journal)
     dumped, missed = carved or ([], 0)
     unimplemented = box.unimplemented if wide else box.unmodeled
 
@@ -215,10 +248,13 @@ def recover_run(box, execute, destination, started):
     if wide and oep_rva is None and any(any(mapped[s.rva:s.rva + min(s.virtual_size, 0x10000)]) for s in pe.missing_sections):
         oep_rva = pe.entry_rva
     rebuilt, iat = None, {"entries": 0, "dlls": 0}
-    if mapped and oep_rva is not None:
+    if mapped and oep_rva is not None and attempt(save, "unpacked.bin", mapped) is not None:
         rebuilt, iat = attempt(rebuild, default=(None, iat))
         if rebuilt is not None:
             rebuilt = attempt(save, "rebuilt.exe", rebuilt)
+            if rebuilt is not None:
+                record = {"rebuilt": True, "oep": oep_rva, "artifacts": artifacts}
+                attempt(unpack_unicorn_ext.atomic_write, destination / "rebuilt.json", json.dumps(record).encode("utf-8"))
     if rebuilt is None and not dumped:
         attempt(save_log)
         if details.get("ended") == "time":
@@ -236,7 +272,6 @@ def recover_run(box, execute, destination, started):
     if wide:
         meta += (f"veh_dispatches={box.veh_dispatches}\nveh_handlers={','.join(map(hex, handlers))}\n"
                  f"anti_checks={','.join(box.anti_checks)}\n")
-    attempt(save, "unpacked.bin", mapped)
     attempt(save, "unpacked.meta", meta.encode("ascii", "replace"))
     attempt(save_log)
     details.update(oep_reason=box.oep_reason, rebuilt_iat_entries=iat["entries"], rebuilt_iat_dlls=iat["dlls"],
@@ -255,6 +290,8 @@ class EntryWatch:
     # How the last thing that ran came to its end: "returned", "exit", "time", "crash" or "waiting".
     ended = exit_code = None
     exports_run = 0
+    checkpoint_payloads = None
+    host_timed_out = False
     # System DLLs the sample may write to: base address to (bytes before that, hook handle).
     module_watch, module_patches = {}, 0
 
@@ -286,6 +323,12 @@ class EntryWatch:
 
     def _model_failed(self, name, exc):
         """Note a fault in the emulator itself, so that it shows in the report instead of ending the analysis."""
+        if isinstance(exc, unpack_unicorn_ext.HostDeadline):
+            self.host_timed_out = self.stopped = True
+            self.ended = "time"
+            self.log.append(f"Emulation time limit reached in {name}")
+            self.mu.emu_stop()
+            return
         if isinstance(exc, self.uc.UcError):
             return  # The sample passed a bad pointer, and the call fails as it does on Windows.
         where = exc.__traceback__
@@ -299,11 +342,35 @@ class EntryWatch:
     def program_started(self, address, base, size):
         """Called for the first instruction executed in an allocation. True when a payload took over."""
         self._left_stub()
-        if self._program_started(address, base, size) and not self.candidates:
+        before = len(self.captured)
+        started = self._program_started(address, base, size)
+        if self.checkpoint_payloads is not None and len(self.captured) > before:
+            self.checkpoint_payloads(self.captured[before:])
+        if started and not self.candidates:
             # The payload is on hand. A little more time shows whether anything else follows.
             self.settle = time.monotonic() + SETTLE_SECONDS
             return True
         return False
+
+    def _child_start(self, child, address, how="remote thread"):
+        super()._child_start(child, address, how)
+        if self.checkpoint_payloads is not None and (child.written or child.shared) and len(child.starts) <= MAX_STARTED:
+            try:
+                captured = self.collect_children()
+            except Exception as exc:
+                self._model_failed(how, exc)
+            else:
+                self.checkpoint_payloads(item for item in captured if item[3] is True)
+
+    def _close_file(self, handle):
+        file = self.win32.files.get(handle)
+        closed = super()._close_file(handle)
+        if self.checkpoint_payloads is not None and file and file.get("writes") and file.get("name"):
+            item = self.win32.created(file["name"])
+            if item and item["data"] and item["data"] != item.get("known"):
+                path = item["path"]
+                self.checkpoint_payloads([(WRITTEN_TO + path, ntpath.basename(path), item["data"], None)])
+        return closed
 
     def _watch_module(self, address):
         """The sample is about to write over a system DLL, where a payload can hide. Watch for code that is not the DLL's."""

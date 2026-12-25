@@ -69,6 +69,11 @@ def references(report):
     for item in (report.get("resources") or {}).get("rcdata", ()):
         if item.get("path"):
             yield item
+    for backend in report.get("backends", ()):
+        if backend.get("backend") == "unicorn":
+            for item in backend.get("dumped_payloads", ()):
+                if item.get("retained") is not False and item.get("path") and item.get("sha256"):
+                    yield {**item, "path": "backends/unicorn/" + item["path"]}
     if (report.get("network") or {}).get("sha256"):
         yield report["network"]
 

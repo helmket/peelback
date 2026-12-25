@@ -274,10 +274,10 @@ async function add(items, run) {
   let bytes = 0, changed = 0;
   const total = items.reduce((n,item) => n + item.file.size + 1, 0);
   const start = performance.now();
+  items = items.map(item => ({...item, path:engine.safePath(item.path,incoming)}));
+  let read = 0;
   for (const {file, path, extracted} of items) {
-    if (!engine.localPath(path) || incoming.has(path)) throw Error('Invalid or repeated path: ' + path);
-    incoming.add(path);
-    progress('Reading ' + incoming.size + ' of ' + items.length + ': ' + path, bytes, total, start);
+    progress('Reading ' + ++read + ' of ' + items.length + ': ' + path, bytes, total, start);
     const row = await engine.inspect(file, path);
     row.extracted = !!extracted;
     if (engine.isSession(row.doc)) {
@@ -330,7 +330,8 @@ async function add(items, run) {
   }
   const messages = [];
   if (changed) messages.push(changed + ' paths changed since the previous snapshot.');
-  const errors = all().filter(r => r.error);
+  // A sample can hold any number of .json files that are not JSON. Only Peelback's own are worth a notice.
+  const errors = all().filter(r => r.error && (!r.sha256 || /(^|\/)(report|integrity|network|session)\.json$/i.test(r.path)));
   if (errors.length) messages.push(errors.length === 1 ? 'One file was unreadable. See Files for details.' :
     errors.length + ' unreadable files. See Files for details.');
   notice(messages.join(' '));
@@ -422,7 +423,7 @@ function filesView() {
       name.append(el('strong','',...breakable(r.path.slice(cut))));
       if (r.error) name.append(text(r.error));
       const actions = el('div','actions file-actions');
-      if (unpackEndpoint && r.file && !r.doc && !r.error &&
+      if (unpackEndpoint && r.file && !r.doc && r.sha256 &&
           (!r.extracted || /\.(exe|dll|sys)$/i.test(r.path))) {
         actions.append(button('Unpack', () => unpackLocal(r), 'primary unpack'));
       } else if (r.file && r.sha256 && (r.archive || /\.(zip|gz|tgz)$/i.test(r.path))) {
@@ -462,7 +463,7 @@ function reportOverview(row, item) {
   fact('Rebuilt file',doc.rebuilt_pe?.path);
   fact('Section map',doc.section_map?.path);
   fact('Recovered sections',engine.list(doc.recovered_sections).map(s => s?.section).filter(Boolean).join(', '));
-  fact('Missing sections',engine.list(doc.sections_without_file_data).map(s => s?.section).filter(Boolean).join(', '));
+  fact('Missing sections',engine.list(doc.sections_without_file_data).map(s => s?.section || 'Unnamed').join(', '));
   fact('Sections still zero at the original entry',engine.list(doc.zero_filled_sections)
     .map(s => s?.section || 'Unnamed').join(', '));
   if (doc.network) fact('Recorded network events', doc.network.event_count);
@@ -685,8 +686,9 @@ function reportsView() {
   if (layers.length) output.append(layersPanel(layers,folder));
   if (item.checks) {
     // The rebuild checks must describe the file on offer, which can be a program further inside.
-    const inner = outputKind === 'Innermost program' && engine.list(doc.layers)[doc.final_result.layer]?.pe_report;
-    const rebuild = inner === false ? item : results.find(r => r.path === folder + inner);
+    const own = outputKind === 'Innermost program' && engine.list(doc.layers)[doc.final_result.layer];
+    const inner = own && (own.result ? own.pe_report : undefined);
+    const rebuild = outputKind !== 'Innermost program' ? item : results.find(r => r.path === folder + inner);
     if (Number.isInteger(rebuild?.score)) {
       const labels = ['Rebuilt file matches the report','All recovered sections match','Required library links are complete',
         'The file can load at a different memory address','Windows loaded the rebuilt file'];
@@ -753,7 +755,7 @@ function reportsView() {
 
 function layersPanel(layers, folder) {
   const file = path => path && rows.get(folder + path);
-  return panel(title('Layers'),text('Everything Peelback found inside this file, in the order it was opened.'),
+  return panel(title('Layers'),text('What Peelback found inside this file, in the order it was opened.'),
     table(['Layer','Found in','Result','Size'],layers,layer => {
       const name = el('div','layer-name',el('strong','',layer.name));
       name.style.setProperty('--depth',layer.depth - 1);

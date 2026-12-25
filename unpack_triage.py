@@ -1475,24 +1475,46 @@ def render_summary_markdown(report):
                      f"{network['dropped_events']} events dropped at the capture limit. "
                      f"[Request log]({network['path']})")
 
+    layers = report.get("layers", ())
+    by_id = {layer["id"]: layer for layer in layers}
     if "layers" in report:
         lines.append("")
         lines.append("## Layers")
         lines.append("")
         lines.append("| ID | Inside | Format | Status | Size | Name | Found in | Saved path |")
         lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
-        for layer in report["layers"]:
+        for layer in layers:
             inside = "" if layer["parent"] is None else layer["parent"]
+            run = {"started": "started by the loader", "scheduled": "set to run later"}.get(layer.get("run"), "")
+            origin = ", ".join(filter(None, (layer.get("origin"), run,
+                                            "may be started by a script" if layer.get("launch_uncertain") else "")))
             lines.append(
                 f"| {layer['id']} | {inside} | `{layer['format']}` | `{layer['status']}` "
-                f"| {layer['size']:,} | `{layer['name']}` | {layer.get('origin', '')} | {layer.get('path', '')} |"
+                f"| {layer['size']:,} | `{layer['name']}` | {origin} | {layer.get('path', '')} |"
             )
-        for reason in dict.fromkeys(layer["reason"] for layer in report["layers"]
+        for reason in dict.fromkeys(layer["reason"] for layer in layers
                                     if layer["status"] == "blocked" and layer.get("reason")):
             lines.append(f"\n- {reason}")
-    if report.get("final_result"):
+    if final := report.get("final_result"):
         lines.append("")
-        lines.append(f"- **Innermost program:** `{report['final_result']['path']}`")
+        layer = by_id.get(final.get("layer"), {})
+        label = "DLL" if final.get("dll") else "Innermost program"
+        lines.append(f"- **{label}:** `{final['path']}`")
+        if final.get("dll"):
+            lines.append("- A DLL runs inside a host process.")
+        if final.get("uncertain"):
+            choice = by_id.get(final.get("uncertain_layer"))
+            if choice is None:
+                lines.append("- There was more than one program to choose from on the way to this one. Check the layers above.")
+            else:
+                who = "The loader" if choice["id"] == 0 else f"`{choice['name']}`"
+                rule = {
+                    "started": "started more than one program. Peelback followed the one it started first.",
+                    "scheduled": "set more than one program to run later, and nothing shows which one runs first.",
+                }.get(final.get("uncertain_run"), "released more than one program, and nothing shows which one it runs.")
+                lines.append(f"- {who} {rule} Check the layers above.")
+        if layer.get("launch_uncertain"):
+            lines.append("- A script or command line may start this file, but Peelback could not tell whether it does.")
     if report["format"] == "pe":
         hints = report.get("fingerprints") or []
         if hints:
