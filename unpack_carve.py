@@ -1,11 +1,13 @@
 """Find PE images inside buffers and turn loaded images back into files."""
 
+from itertools import islice
 import re
 import struct
 
 PAGE = 0x1000
 MAX_IMAGE = 64 * 1024 * 1024
 MAX_IMPORT_SLOTS = 0x10000
+MAX_HEADERS = 4096  # Places in one buffer that are tried as the start of a program.
 MAX_DRIFT = 0.05  # Share of a section that a program may change in its own data while it starts.
 # Payloads that a loader has already changed in memory, unlike a file it wrote or carried.
 LOADED_ORIGINS = ("loaded image", "process image", "memory of", "program started", "program without", "damaged")
@@ -206,7 +208,21 @@ def image_to_file(image, info=None, entry_rva=None, image_base=None, runs=False)
     return bytes(out)
 
 
-def pe_at(data, start=0, entry_rva=None, image_base=None, mapped=False):
+def program_start(starts, address, blob):
+    """Given starts in this allocation, return the launch evidence and observed entry RVA of one PE."""
+    info = _headers(blob, 0)
+    if not starts or info is None:
+        return None, None
+    entry = struct.unpack_from("<I", blob, info["optional"] + 16)[0]
+    if entry < info["image_size"] and address + entry in starts:
+        return True, entry
+    for start in starts:
+        if address <= start < address + info["image_size"]:
+            return True, start - address
+    return "uncertain", None
+
+
+def pe_at(data, start=0, entry_rva=None, image_base=None, mapped=False, complete=False):
     """Return (file bytes, bytes consumed, layout) for the PE at start, or None.
 
     `mapped` says that the image is known to run where it is, so its sections sit at their virtual addresses.
@@ -216,12 +232,14 @@ def pe_at(data, start=0, entry_rva=None, image_base=None, mapped=False):
         return None
     if mapped or _loaded(data, start, info):
         size = min(info["image_size"], len(data) - start)
+        if complete and size < info["image_size"]:
+            return None
         runs = mapped or entry_rva is not None
         return image_to_file(data[start:start + size], info, entry_rva, image_base, runs), size, "loaded image"
     size = max([info["headers_size"]] + [raw + length for _, _, length, raw in info["sections"] if raw and length])
     if not info["headers_size"] or size > len(data) - start:
         # Truncated copies are still worth keeping when most of the file is present.
-        if size > MAX_IMAGE or len(data) - start < max(0x200, size // 2):
+        if complete or size > MAX_IMAGE or len(data) - start < max(0x200, size // 2):
             return None
         size = len(data) - start
     # A signature follows the sections and is part of the file.
@@ -230,6 +248,13 @@ def pe_at(data, start=0, entry_rva=None, image_base=None, mapped=False):
     if length and size <= offset <= size + PAGE and offset + length <= len(data) - start:
         size = offset + length
     return bytes(data[start:start + size]), size, "file"
+
+
+def has_pe(data):
+    """Check headers without rebuilding an image just to decide whether to keep a buffer."""
+    if b"MZ" not in data or b"PE\0\0" not in data:
+        return False
+    return any(_headers(data, match.start()) for match in islice(re.finditer(rb"MZ", data), MAX_HEADERS))
 
 
 def find_pes(data, limit=16, start=0, address=None):
@@ -340,14 +365,8 @@ def is_stand_in(blob):
                 or blob[ordinals + 2 * names:end].translate(None, TEXT_BYTES))
 
 
-def _view(data, info):
-    """The image as it looks in memory, with the slots of its imports left empty."""
-    view = bytearray(info["image_size"])
-    for virtual, rva, size, raw in info["sections"]:
-        part = data[raw:raw + min(size, info["image_size"] - rva)] if raw else b""
-        view[rva:rva + len(part)] = part
-    head = data[:min(info["table"] + 40 * info["count"], len(view))]
-    view[:len(head)] = head
+def _import_slots(view, info):
+    """Where Windows writes the addresses of the imports, as (RVA, size) pairs."""
     step = 8 if struct.unpack_from("<H", view, info["optional"])[0] == 0x20B else 4
     tables = [_directory(view, info["optional"], 12)]
     position, _ = _directory(view, info["optional"], 1)
@@ -362,9 +381,47 @@ def _view(data, info):
             left -= 1
         tables.append((thunk, end - lookup))
         position += 20
+    return tables
+
+
+def _without(view, tables):
     for rva, size in tables:
         view[rva:rva + size] = bytes(len(view[rva:rva + size]))
     return view
+
+
+def _view(data, info):
+    """The image as it looks in memory, with the slots of its imports left empty."""
+    view = bytearray(info["image_size"])
+    for virtual, rva, size, raw in info["sections"]:
+        part = data[raw:raw + min(size, info["image_size"] - rva)] if raw else b""
+        view[rva:rva + len(part)] = part
+    head = data[:min(info["table"] + 40 * info["count"], len(view))]
+    view[:len(head)] = head
+    return _without(view, _import_slots(view, info))
+
+
+def loaded_from(file, wrapped):
+    """Whether a program that started without headers, and that wrap_image put into a file, was loaded from this file."""
+    info, other = _headers(file, 0), _headers(wrapped, 0)
+    if info is None or other is None or info["image_size"] <= PAGE:
+        return False
+    magic, entry = struct.unpack_from("<H14xI", file, info["optional"])
+    if (magic, entry) != struct.unpack_from("<H14xI", wrapped, other["optional"]):
+        return False
+    # The body of the wrapped file starts at the second page, so that offsets in it equal RVAs.
+    view, body = _view(file, info), bytearray(wrapped[:info["image_size"]])
+    _relocate(view, info["optional"], preferred_base(wrapped))
+    _without(body, _import_slots(load_image(file), info))
+    compared = False
+    for index, (virtual, rva, size, _) in enumerate(info["sections"]):
+        size = min(size, virtual or size, len(view) - rva)
+        writable = struct.unpack_from("<I", file, info["table"] + 40 * index + 36)[0] & 0x80000000
+        left, right = (int.from_bytes(bytes(data[rva:rva + size]).ljust(size, b"\0"), "little") for data in (view, body))
+        if size - (left ^ right).to_bytes(size, "little").count(0) > (size * MAX_DRIFT if writable else 0):
+            return False
+        compared = compared or rva <= entry < rva + size
+    return compared
 
 
 def _differences(one, other, ignore_bss=False):

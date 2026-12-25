@@ -1487,7 +1487,7 @@ def render_summary_markdown(report):
             inside = "" if layer["parent"] is None else layer["parent"]
             run = {"started": "started by the loader", "scheduled": "set to run later"}.get(layer.get("run"), "")
             origin = ", ".join(filter(None, (layer.get("origin"), run,
-                                            "may be started by a script" if layer.get("launch_uncertain") else "")))
+                                            "may be started by the loader" if layer.get("launch_uncertain") else "")))
             lines.append(
                 f"| {layer['id']} | {inside} | `{layer['format']}` | `{layer['status']}` "
                 f"| {layer['size']:,} | `{layer['name']}` | {origin} | {layer.get('path', '')} |"
@@ -1514,7 +1514,7 @@ def render_summary_markdown(report):
                 }.get(final.get("uncertain_run"), "released more than one program, and nothing shows which one it runs.")
                 lines.append(f"- {who} {rule} Check the layers above.")
         if layer.get("launch_uncertain"):
-            lines.append("- A script or command line may start this file, but Peelback could not tell whether it does.")
+            lines.append("- The loader may start this file, but Peelback could not tell whether it does.")
     if report["format"] == "pe":
         hints = report.get("fingerprints") or []
         if hints:
@@ -1672,6 +1672,8 @@ def render_summary_markdown(report):
                     lines.append(f"  - Dumped Stage-2 Payloads: {len(b['dumped_payloads'])} file(s)")
                 for command in (b.get("behavior") or {}).get("commands", ()):
                     lines.append(f"  - Started `{command}`")
+                for command in (b.get("behavior") or {}).get("starts_not_followed", ()):
+                    lines.append(f"  - A script starts something that Peelback could not follow: `{command}`")
                 for command in b.get("restarts", ()):
                     lines.append(f"  - Peelback ran the file again as `{command}`")
                 for process in (b.get("behavior") or {}).get("processes", ()):

@@ -9,7 +9,8 @@ from unpack import dump_regions, PE, Section
 from unpack_desktop import REGISTRY, Desktop
 from unpack_loader import ChildProcesses, DroppedFiles
 from unpack_pipes import BROKEN_PIPE, IO_INCOMPLETE, IO_PENDING, Pipes
-from unpack_start import Launch, Start, script_commands
+from unpack_script import World, script_commands, script_contexts
+from unpack_start import Launch, Start
 from unpack_waits import Waits
 
 
@@ -351,6 +352,49 @@ class SystemModelTests(unittest.TestCase):
         host._close_pipe(writer)
         self.assertEqual((host.api_GetOverlappedResult(result), self.io.last_error), (0, BROKEN_PIPE))
 
+    def followed(self, name, script, *paths):
+        """How a script in C:\\Work starts each of the files at these paths."""
+        io = unpack_win32io.Win32IO(self.mu, 8, Start.first(b"", "sample.exe"), 0x140000000, {})
+        go = f"C:\\Work\\{name}"
+        for path, data in ((go, script.encode()), *((path, b"MZ") for path in paths)):
+            io.disk[path.casefold()] = {"path": path, "data": data}
+        for folder in (r"C:\Work", r"C:\Work\Bin"):
+            io.directories[folder.casefold()] = folder
+        runner = {"bat": "cmd /c ", "ps1": "powershell -File ", "vbs": "wscript ", "js": "wscript "}[name.rpartition(".")[2]]
+        io.note_started(runner + go, cwd=r"C:\Work")
+        launches = (io.disk[path.casefold()].get("launches", ()) for path in paths)
+        return ["".join(sorted({"?" if launch.uncertain else launch.run for launch in ways})) for ways in launches]
+
+    def test_a_script_starts_what_its_folder_and_variables_name(self):
+        here, below = r"C:\Work\a.exe", r"C:\Work\Bin\a.exe"
+        for name, script, expected in (
+                ("go.bat", "cd /d C:\\Work\\Bin\na.exe", ["", "started"]),
+                ("go.bat", "pushd Bin\npopd\na.exe", ["started", ""]),
+                ("go.bat", "cd %random%\na.exe", ["?", "?"]),
+                ("go.bat", "st%unset%art a.%junk%exe", ["started", ""]),
+                ("go.bat", "echo 1 > C:\\Work\\lock\nif exist lock a.exe", ["started", ""]),
+                ("go.bat", "set p=b.exe\nsetlocal\nset p=a.exe\nendlocal\n%p%", ["", ""]),
+                ("go.bat", "tasklist >nul 2>&1 & if not exist C:\\no a.exe", ["started", ""]),
+                ("go.bat", "del C:\\Work\\old >nul 2>&1 && a.exe", ["started", ""]),
+                ("go.bat", "mkdir %random% && a.exe", ["started", ""]),
+                ("go.bat", "md Bin && a.exe", ["", ""]),
+                ("go.bat", "copy a.exe b.exe && C:\\Work\\b.exe", ["?", "?"]),
+                ("go.bat", "copy C:\\Windows\\unknown.exe C:\\Work\\b.exe && a.exe", ["started", ""]),
+                ("go.bat", "if exist C:\\Windows\\unknown.exe a.exe", ["?", ""]),
+                ("go.ps1", "$p = Start-Process a.exe -PassThru", ["started", ""]),
+                ("go.ps1", "Start-Process a.exe -WhatIf", ["", ""]),
+                ("go.ps1", "switch ($x) { 1 { exit } }\na.exe", ["?", ""]),
+                ("go.ps1", "Start-Process ($PSScriptRoot + '\\Bin\\a.exe')", ["", "started"]),
+                ("go.ps1", "Start-Process $unknown", ["", ""]),
+                ("go.vbs", 's.CurrentDirectory = "C:\\Work\\Bin"\ns.Run "a.exe"', ["", "started"]),
+                ("go.vbs", 'For i = 1 To n\n WScript.Quit\nNext\ns.Run "a.exe"', ["?", ""]),
+                ("go.vbs", 's.Run unknown & "\\a.exe"', ["?", "?"]),
+                ("go.ps1", "$x.Create('a.exe')", ["?", ""]),
+                ("go.ps1", "([wmiclass]'Win32_Process').Create('a.exe')", ["started", ""]),
+                ("go.js", 'while (n) WScript.Quit();\ns.Run("a.exe");', ["?", ""])):
+            with self.subTest(script=script):
+                self.assertEqual(self.followed(name, script, here, below), expected)
+
     def test_scripts_cannot_make_the_analysis_endless(self):
         """Text that doubles with every line, and hundreds of scripts that start each other."""
         doubling = "set a=xxxxxxxx\n" + "set a=%a%%a%\n" * 60 + "%a%\n"
@@ -360,6 +404,22 @@ class SystemModelTests(unittest.TestCase):
             self.io.disk[path] = {"path": path, "data": f"C:\\t\\{number + 1}.bat".encode()}
         self.io.note_started("C:\\t\\0.bat")
         self.assertEqual(sum("launches" in item for item in self.io.disk.values()), unpack_win32io.MAX_SCRIPT_STEPS + 1)
+        self.assertIn("too long", self.io.unresolved_launches[0][0])
+
+    def test_oversized_scripts_stay_within_one_budget(self):
+        """What asks for too much is unknown, and what follows it is still read, or the script is marked as cut."""
+        start = "\nStart-Process a.exe"
+        for kind, text, cut in (
+                ("ps1", "$a = 'xxxxxxxx'\n" + "$a = [IO.Path]::Combine($a, $a)\n" * 60 + start, False),
+                ("ps1", "$a = [Text.Encoding]::ASCII.GetString(2000000000)" + start, False),
+                ("ps1", "$a = " + "@{x=" * 3000 + "1" + "}" * 3000 + start, False),
+                ("js", "\\'" * 60000 + "\ns.Run('a.exe');", False),
+                ("vbs", "".join(f"Sub P{i}\n" + f"P{i + 1}\n" * 900 + "End Sub\n" for i in range(3)) + "Sub P3\nEnd Sub\nP0", True),
+                ("bat", "set x=" + "y" * 8000 + "\n" + "".join(f"set a{i}=%x%\n" for i in range(4000)), True)):
+            with self.subTest(text=text[:40]):
+                world = World()
+                steps = [part for part, doubtful, _ in script_contexts(f"C:\\go.{kind}", text.encode(), world) if not doubtful]
+                self.assertEqual((world.cut, "a.exe" in "".join(steps)), (cut, not cut))
 
     def test_critical_section_tracks_recursion(self):
         self.mu.mem_write(BUFFER, b"\xcc" * 40)

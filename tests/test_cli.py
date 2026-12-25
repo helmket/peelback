@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 from unpack import LayerWalker, PE, automatic_mergen, automatic_vmp
 from unpack_formats import BUNDLE_SIGNATURE
+from unpack_integrity import assess_report
 from unpack_triage import render_summary_markdown
 from unpack_win32io import Win32IO
 # These tests run the internal CLI on the host with synthetic fixtures only.
@@ -113,6 +114,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return output, json.loads((output / "report.json").read_text(encoding="utf-8"))
 
+    def test_omitted_files_do_not_pass_rebuild_checks(self):
+        report = {"recovered_sections": [{"retained": False}], "rebuilt_pe": {"retained": False}}
+        assess_report(self.root, report)
+        self.assertEqual(report["reconstruction_quality"]["score"], 0)
+
     def test_nested_archive(self):
         archive = self.root / "nested.zip"
         with zipfile.ZipFile(archive, "w") as zip_file:
@@ -156,7 +162,7 @@ class CliTest(unittest.TestCase):
         summary = render_summary_markdown(report)
         self.assertIn("**DLL:** `layers/final.dll`", summary)
         self.assertIn("`loader.exe` started more than one program. Peelback followed the one it started first.", summary)
-        self.assertIn("may be started by a script", summary)
+        self.assertIn("may be started by the loader", summary)
         self.assertIn("Peelback could not tell whether it does", summary)
         final["uncertain_run"] = "scheduled"
         self.assertIn("`loader.exe` set more than one program to run later", render_summary_markdown(report))

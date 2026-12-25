@@ -15,6 +15,8 @@ import mmap
 import struct
 from weakref import WeakValueDictionary
 
+from unpack_carve import has_pe
+
 COMMIT, RESERVE, DECOMMIT, RELEASE, RESET = 0x1000, 0x2000, 0x4000, 0x8000, 0x1080000
 FREE, PRIVATE = 0x10000, 0x20000
 NO_ACCESS, GUARD = 0x01, 0x100
@@ -32,10 +34,11 @@ def _up(value, step=PAGE):
 
 class Block:
     """One allocation. When the program frees it, its last contents stay here because they may be a payload."""
-    __slots__ = "base", "size", "protect", "contents"
+    __slots__ = "base", "size", "protect", "contents", "program"
 
-    def __init__(self, base, size, protect=0x40, contents=None):
+    def __init__(self, base, size, protect=0x40, contents=None, program=False):
         self.base, self.size, self.protect, self.contents = base, size, protect, contents
+        self.program = program
 
 
 class SectionPages:
@@ -117,19 +120,17 @@ class VirtualMemory:
         allocation = self._block(original)
         if allocation is not None and allocation.base == original:
             self.api_VirtualFree((original, 0, RELEASE))
-        elif len(self.free_heap) < MAX_BLOCKS:
-            if block[0] >= 2 and bytes(self.mu.mem_read(original, 2)) == b"MZ":
-                contents = self._last_contents(original, block[0], trim=False)
-                if contents:
-                    self.allocations.append(Block(original, block[0], 4, contents))
-            self.free_heap[original] = block[1]
+        else:
+            self._last_contents(original, block[1])
+            if len(self.free_heap) < MAX_BLOCKS:
+                self.free_heap[original] = block[1]
         return True
 
     def _reuse_heap(self, size):
         for address, room in self.free_heap.items():
             if room >= size:
                 del self.free_heap[address]
-                self._write_guest_memory(address, bytes(size))
+                self._write_guest_memory(address, bytes(size), save=False)
                 return address
         return 0
 
@@ -138,8 +139,10 @@ class VirtualMemory:
 
     api_RtlFreeHeap = api_HeapFree
 
-    def _write_guest_memory(self, address, data):
+    def _write_guest_memory(self, address, data, save=True):
         if data:
+            if save:
+                self._last_contents(address, len(data))
             self.mu.mem_write(address, data)
             # Host writes bypass Unicorn's automatic invalidation for guest stores.
             self.mu.ctl_remove_cache(address, address + len(data))
@@ -316,9 +319,7 @@ class VirtualMemory:
             return self.win32.fail(487)
         end = _up(address + size) if size else block.base + block.size
         for first, last in self._committed(start, end):
-            contents = self._last_contents(first, last - first)
-            if contents:
-                self.allocations.append(Block(first, last - first, block.protect, contents))
+            self._last_contents(first, last - first, block.protect)
             self.mu.mem_unmap(first, last - first)
             self._forget_block(first, last - first)
         if kind == RELEASE:
@@ -335,19 +336,26 @@ class VirtualMemory:
         if hook is not None:
             self.mu.hook_del(hook)
 
-    def _last_contents(self, start, size, trim=True):
-        """What a program gives back. When that gets too much, programs stay longest."""
-        contents = bytes(self.mu.mem_read(start, min(size, MAX_KEPT_BLOCK)))
-        if trim and contents[:2] != b"MZ":
+    def _last_contents(self, start, size, protect=None):
+        """Keep programs before reuse. Released pages may also hold shellcode or damaged headers."""
+        if protect is None and size < 0x100:
+            return
+        contents = self.mu.mem_read(start, min(size, MAX_KEPT_BLOCK))
+        program = has_pe(contents)
+        if not program:
+            if protect is None:
+                return
             contents = contents.rstrip(b"\0")
+        if not contents:
+            return
+        self.allocations.append(Block(start, size, protect or 4, bytes(contents), program))
         freed = [block for block in self.allocations if block.contents]
-        kept = sum(len(block.contents) for block in freed) + len(contents)
-        for block in sorted(freed, key=lambda block: block.contents[:2] == b"MZ"):
-            if kept <= MAX_KEPT:
+        kept = sum(len(block.contents) for block in freed)
+        for index, block in enumerate(sorted(freed, key=lambda block: block.program)):
+            if kept <= MAX_KEPT and len(freed) - index <= MAX_BLOCKS:
                 break
             kept -= len(block.contents)
             self.allocations.remove(block)
-        return contents
 
     def api_VirtualProtect(self, a):
         address, size, protect, old = a[0], a[1], a[2] & DWORD, a[3]

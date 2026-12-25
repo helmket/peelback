@@ -16,7 +16,7 @@ from unpack_formats import FormatError
 from unpack_oep import NothingUnpacked
 from unpack_start import Launch
 import unpack_unicorn
-from unpack_unicorn_ext import BackendLog, MAX_COPIES, MAX_DUMPS, atomic_write
+from unpack_unicorn_ext import ATOMIC_DIR, BackendLog, MAX_DUMPS, atomic_write, merge_payload_record
 
 GRACE = 15  # Seconds after the emulation time for saving payloads and rebuilding imports.
 MAX_RUNS, SHORTEST_RUN = 4, 5
@@ -25,12 +25,12 @@ METHOD = "fork" if "fork" in multiprocessing.get_all_start_methods() else "spawn
 
 
 def _worth(result, folder, data):
-    """How much a run recovered: 3 for a program that ran, 2 for code that ran, 1 for what was only released, or 0."""
+    """How much a run recovered: 3 for a program that ran, 2 for code that ran, 1 for an image or what was only released, or 0."""
     if isinstance(result, NothingUnpacked):
         return 0
     if result[1] is not None:
         return RUNNABLE
-    worth = 0
+    worth = int((folder / "unpacked.bin").is_file())
     for item in result[4].get("dumped_payloads", ()):
         if not (item["kind"] == "pe" and is_itself((folder / item["path"]).read_bytes(), item["origin"], data)):
             ran = {"pe": RUNNABLE, "file": 1}.get(item["kind"], 2) if item.get("started") else 1
@@ -50,15 +50,13 @@ def _gather(best, chosen, runs, data):
             prior = known.get(item["sha256"])
             if prior is not None:
                 # The same bytes may have run under another name in this run.
-                origins = [prior["origin"], *prior.get("copies", ()), item["origin"], *item.get("copies", ())]
-                if not prior.get("started") and (item.get("started") or item.get("scheduled") and not prior.get("scheduled")):
-                    prior.pop("scheduled", None)
-                    prior.update(item, path=prior["path"])
-                copies = [origin for origin in dict.fromkeys(origins) if origin != prior["origin"]]
-                if copies:
-                    prior["copies"] = copies[:MAX_COPIES]
-            elif len(items) < 2 * MAX_DUMPS and not (
-                    item["kind"] == "pe" and is_itself(source.read_bytes(), item["origin"], data)):
+                merged = merge_payload_record(prior, item)
+                prior.clear()
+                prior.update(merged)
+            elif not (item["kind"] == "pe" and is_itself(source.read_bytes(), item["origin"], data)):
+                if len(items) >= 2 * MAX_DUMPS:
+                    best["payloads_left_out"] = best.get("payloads_left_out", 0) + 1
+                    continue
                 path = f"dumped/run{number}-{source.name}"
                 (chosen / "dumped").mkdir(exist_ok=True)
                 source.replace(chosen / path)
@@ -168,45 +166,39 @@ def _checkpoint(folder, result, command, prefer_later):
 
 
 def _read_run(folder, data, ending):
-    path = folder / "result.json"
-    early = folder / "early"
-    progress = early / "evidence.json"
-    carved = folder / "carved.json"
-    record = {"details": {}, "command": "", "prefer_later": False, "rebuilt": False, "oep": None, "artifacts": []}
+    """What one run saved: its result, or else what its record says it had saved when it ended."""
+    path, early = folder / "result.json", folder / "early"
+    journal = early / "evidence.json"
+    saved = json.loads(journal.read_text(encoding="utf-8")) if journal.is_file() else None
+
+    def present(items):
+        return [item for item in items if (folder / item["path"]).is_file()]
+
     if path.is_file():
         record = json.loads(path.read_text(encoding="utf-8"))
         path.unlink()
-    elif not progress.is_file() and not carved.is_file():
+    elif saved is None:
         return None
     else:
-        record["details"]["ended"] = ending
-    if carved.is_file():
-        details = record["details"]
-        if not details.get("dumped_payloads"):
-            details.update(json.loads(carved.read_text(encoding="utf-8")))
-        carved.unlink()
-    if progress.is_file():
-        saved = json.loads(progress.read_text(encoding="utf-8"))
-        if not record["command"]:
-            record["command"] = saved["command"]
-        details = record["details"]
-        for key in ("arch", "behavior", "payloads_left_out"):
-            if key in saved:
-                details.setdefault(key, saved[key])
-        if details.get("started_files"):
-            saved.pop("started_files", None)
-        _gather(details, folder, [(folder, details), (early, saved)], data)
-    rebuilt = folder / "rebuilt.json"
-    if rebuilt.is_file():
-        if not record["rebuilt"]:
-            record.update(json.loads(rebuilt.read_text(encoding="utf-8")))
-        rebuilt.unlink()
-    if record["details"].get("dumped_payloads") and "nothing" in record:
-        record.pop("nothing")
-        record.update(rebuilt=False, oep=None, artifacts=[])
+        image = (folder / "unpacked.bin").is_file()
+        details = {key: saved[key] for key in ("arch", "behavior", "oep_reason", "started_files") if key in saved}
+        details.update(ended=ending, dumped_payloads=present(saved.get("carved_payloads", ())),
+                       payloads_left_out=saved.get("carving_missed", saved["payloads_left_out"]))
+        record = {"details": details, "command": saved["command"], "prefer_later": False, "rebuilt": saved.get("rebuilt", False),
+                  "oep": saved.get("oep") if image else None,
+                  "artifacts": [item for item in saved.get("artifacts", ()) if (folder / item["name"]).is_file()]}
+    details = record["details"]
+    if "dumped_payloads" in details:
+        details["dumped_payloads"] = present(details["dumped_payloads"])
+    if saved is not None and not saved.get("carving_complete"):
+        # The run did not collect everything, so what it saved on the way counts too.
+        details["dumped_payloads"] = details.get("dumped_payloads") or present(saved.get("carved_payloads", ()))
+        _gather(details, folder, [(folder, details), (early, {"dumped_payloads": saved["dumped_payloads"]})], data)
+        if details["dumped_payloads"] and record.pop("nothing", None) is not None:
+            record.update(rebuilt=False, oep=None, artifacts=[])
     shutil.rmtree(early, ignore_errors=True)
-    for part in folder.rglob("*.part"):
-        part.unlink()
+    for temporary in list(folder.rglob(ATOMIC_DIR)):
+        shutil.rmtree(temporary, ignore_errors=True)  # A write that the end of the process cut off.
     return record
 
 

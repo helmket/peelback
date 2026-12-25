@@ -22,16 +22,18 @@ import unpack
 import unpack_child
 import unpack_unicorn
 from unpack import PE, REPACKED, EmulationTime, LayerWalker, Output, Payload
-from unpack_carve import find_pes, image_identity, pe_at, restore_signatures, wrap_image
+from unpack_carve import find_pes, image_identity, load_image, pe_at, restore_signatures, wrap_image
 from unpack_decode import find_encoded, find_packed, lznt1, xpress, xpress_huffman
 from unpack_dotnet import inspect_dotnet
 from unpack_formats import FormatError
 from unpack_iat import rebuild_with_imports
+import unpack_oep
 from unpack_oep import NothingUnpacked
 from unpack_start import Launch, Start, WRITTEN_TO
 from unpack_triage import encoded_managed_resource, loader_signs, packing_signs, parse_pe_imports
+from unpack_loader import Child
 from unpack_memory import Block
-from unpack_unicorn_ext import BackendLog, HOST_DEADLINE, HostDeadline, _read_cstr, _read_wstr, carve_dynamic_payloads
+from unpack_unicorn_ext import ATOMIC_DIR, BackendLog, HOST_DEADLINE, HostDeadline, PayloadJournal, _read_cstr, _read_wstr, carve_dynamic_payloads
 from unpack_wincrypt import Aes, Rc4, hash_guest
 
 CODE, DATA, WRITABLE_CODE = 0x60000020, 0xC0000040, 0xE0000020
@@ -393,7 +395,7 @@ class LimitTests(unittest.TestCase):
     def test_output_limit_keeps_the_started_program_before_diagnostics(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
-            payloads = [{"path": "decoy"}, {"path": "started", "started": True}]
+            payloads = [{"path": "decoy", "kind": "pe", "origin": ""}, {"path": "started", "kind": "pe", "started": True}]
             for name in ("decoy", "started", "unpacked.bin", "backend.log"):
                 (path / name).write_bytes(b"data")
             artifacts = [{"name": "unpacked.bin"}]
@@ -403,6 +405,15 @@ class LimitTests(unittest.TestCase):
             self.assertFalse(payloads[0]["retained"])
             self.assertFalse(artifacts)
             self.assertIn("backend.log", warnings[0])
+
+    def test_an_image_without_a_rebuilt_file_comes_before_plain_files(self):
+        for only_image, kept in ((True, "unpacked.bin"), (False, "assets.dat")):
+            with tempfile.TemporaryDirectory() as folder:
+                for name in ("assets.dat", "unpacked.bin"):
+                    (Path(folder) / name).write_bytes(b"data")
+                payloads = [{"path": "assets.dat", "kind": "file", "origin": WRITTEN_TO + "assets.dat"}]
+                unpack.fit_emulator_output(Path(folder), payloads, [], 4, 9, [], only_image)
+                self.assertEqual([item.name for item in Path(folder).iterdir()], [kept])
 
     def test_programs_without_signs_leave_time_for_packed_ones(self):
         clock = EmulationTime(85, follow=True)
@@ -492,6 +503,30 @@ class LayerTests(unittest.TestCase):
                          [("file.exe", "started"), ("near.exe", None), ("other.bin", None), ("twin.exe", None)])
         self.assertEqual([item["size"] for item in visited[0]["copies"]], [len(loaded)])
 
+    def test_a_program_started_without_headers_gives_way_to_its_intact_file(self):
+        for wide in (False, True):
+            directory = bytearray(noise(0x400, seed=3))
+            struct.pack_into("<IIIII", directory, 0, 0x2040, 0, 0, 0x2080, 0x2060)  # One import, bound by the loader.
+            directory[20:40], directory[0x40:0x70] = bytes(20), struct.pack("<QQQQ", 0x2090, 0, 0x2090, 0) + bytes(16)
+            pointer = struct.pack("<Q" if wide else "<I", IMAGE_BASE + 0x1234)
+            program = build_pe([(b".text", 0x1000, noise(0x100) + pointer + noise(0x600, seed=4), CODE),
+                                (b".rdata", 0x2000, bytes(directory), 0x40000040), (b".data", 0x3000, b"settings" * 40, DATA),
+                                (b".reloc", 0x4000, struct.pack("<IIHH", 0x1000, 12, (10 if wide else 3) << 12 | 0x100, 0),
+                                 0x42000040)], wide, 0x1010, {1: (0x2000, 40), 5: (0x4000, 12)})
+            memory = bytearray(load_image(program, 0x20000000))
+            memory[:0x1000], memory[0x2060:0x2064], memory[0x3000] = bytes(0x1000), b"\x10\x20\x30\x70", 1
+            started = Payload("memory.exe", "program without headers, started from memory",
+                              wrap_image(memory, 0x20000000, 0x20001010, wide), "started")
+            twin = bytearray(program)
+            twin[0x500] ^= 1
+            for files, expected in (([program, bytes(twin)], [("0.exe", "started"), ("1.exe", "released")]),
+                                    ([bytes(twin)], [("memory.exe", "started"), ("0.exe", "released")])):
+                walker, visited = self.walker((None, "payload-extracted", {"depth": 0, "name": "loader.exe"})), []
+                walker.visit = lambda data, name, *_, run=None, **__: visited.append({"name": name, "run": run}) or visited[-1]
+                walker.follow([started, *(Payload(f"{index}.exe", "file in memory", data, "released")
+                                          for index, data in enumerate(files))], walker.layers[0])
+                self.assertEqual([(entry["name"], entry["run"]) for entry in visited], expected)
+
 
 class EmulatedLayerTests(unittest.TestCase):
     """Whole reports, with a stand-in for the emulator."""
@@ -523,6 +558,81 @@ class EmulatedLayerTests(unittest.TestCase):
         folder.mkdir(parents=True)
         (folder / "payload.bin").write_bytes(payload)
         return load(data), None, None, [], {"dumped_payloads": [{"path": "payload.bin", "kind": kind, "origin": origin, **more}]}
+
+    def test_the_probe_is_the_only_run_of_the_restored_program(self):
+        runs = []
+        clean = build_pe([(b".text", 0x1000, b"\x31\xc0\xc3", CODE)])
+
+        def emulate(data, pe, name, folder, *_):
+            if data == self.PACKED:
+                return self.restored(data, folder)[0], clean, 0x1000, [], {}
+            if data == PROGRAM:
+                raise FormatError("nothing was unpacked")
+            runs.append(data)
+            if len(runs) > 1:
+                raise FormatError("time limit")
+            return self.released(data, folder, PROGRAM, "pe", r"written to C:\next.exe", started=True)
+        report = self.report(self.PACKED, emulate)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(report["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
+
+    def test_separate_launches_keep_both_files_and_the_first_wins(self):
+        def emulate(data, pe, name, folder, *_):
+            if data != self.PACKED:
+                raise FormatError("nothing was unpacked")
+            result = self.released(data, folder, PROGRAM + b"configuration", "pe", r"written to C:\second.exe", started=True)
+            (folder / "first.exe").write_bytes(PROGRAM)
+            result[4]["dumped_payloads"].append(dict(path="first.exe", kind="pe", origin=r"written to C:\first.exe", started=True))
+            result[4]["started_files"] = [vars(Launch(path, path, order=i))
+                                          for i, path in enumerate((r"C:\first.exe", r"C:\second.exe"))]
+            return result
+        report = self.report(self.PACKED, emulate)
+        self.assertEqual([row["name"] for row in report["layers"][1:]], ["first.exe", "second.exe"])
+        self.assertTrue(report["final_result"]["uncertain"])
+        self.assertEqual(report["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
+
+    def test_possible_launch_is_released_until_confirmed(self):
+        for extra in ({}, {"scheduled": True}):
+            report = self.report(self.PACKED, lambda data, pe, name, folder, *_: self.released(
+                data, folder, PROGRAM, "pe", r"written to C:\stage.dat", launch_uncertain=True, **extra))
+            layer = report["layers"][1]
+            self.assertEqual((layer["run"], bool(layer.get("launch_uncertain"))),
+                             ("scheduled", False) if extra else ("released", True))
+
+    def test_a_possible_launch_beats_programs_without_any(self):
+        other = build_pe([(b".text", 0x1000, b"\x31\xc0\xc3" + b"other" * 9, CODE)])
+
+        def emulate(data, pe, name, folder, *_):
+            if data != self.PACKED:
+                raise FormatError("nothing was unpacked")
+            result = self.released(data, folder, other, "pe", r"written to C:\other.exe")
+            (folder / "stage.exe").write_bytes(PROGRAM)
+            result[4]["dumped_payloads"].append(dict(path="stage.exe", kind="pe", origin="memory of a.exe", launch_uncertain=True))
+            return result
+        final = self.report(self.PACKED, emulate)["final_result"]
+        self.assertEqual((final["sha256"], final.get("uncertain")), (sha256(PROGRAM).hexdigest(), None))
+
+    def test_rebuild_precedes_plain_files_and_an_interrupted_rebuild_keeps_the_image(self):
+        def emulate(data, pe, name, folder, *_):
+            if data != self.PACKED:
+                raise FormatError("nothing was unpacked")
+            image, rebuilt, oep, artifacts, details = self.restored(data, folder)
+            if interrupted:
+                return image, None, None, artifacts, {"emulator_error": "stopped"}
+            (folder / "assets.dat").write_bytes(bytes(1 << 20))
+            details["dumped_payloads"] = [dict(path="assets.dat", kind="file", origin=r"written to C:\assets.dat")]
+            return image, rebuilt, oep, artifacts, details
+        interrupted = False
+        report = self.report(self.PACKED, emulate, 1)
+        self.assertIn("rebuilt_pe", report)
+        self.assertFalse(report["backends"][0]["dumped_payloads"][0]["retained"])
+        self.assertIn("assets.dat", " ".join(report["warnings"]))
+        interrupted = True
+        report = self.report(self.PACKED, emulate, 1)
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["analysis_image"]["path"], "backends/unicorn/unpacked.bin")
+        self.assertNotIn("rebuilt_pe", report)
+        self.assertIn("rebuild", " ".join(report["warnings"]).lower())
 
     def test_data_behind_a_packed_program_stays_with_the_rebuilt_file(self):
         def emulate(data, pe, name, folder, *_):
@@ -786,6 +896,112 @@ class EmulatorTests(unittest.TestCase):
         self.assertEqual([item["origin"] for item in saved if item.get("started")],
                          ["written by a.exe", "loaded image in memory"])
         self.assertEqual(len(saved) + missed, 42)
+
+    def test_completed_run_uses_final_payloads_and_ignores_missing_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            journal = PayloadJournal(path / "early", "x86", "a.exe")
+            origin = WRITTEN_TO + r"C:\stage.part"
+            journal.add([(origin, "stage.part", PROGRAM, None)])
+            current = PROGRAM + b"appended"
+            items, _ = carve_dynamic_payloads(None, (), (), path, [(origin, "stage.part", current, None)], journal=journal)
+            details = {"dumped_payloads": [*items, dict(items[0], path="missing.exe")]}
+            unpack_child._checkpoint(path, (b"", None, None, [], details), "a.exe", True)
+            record = unpack_child._read_run(path, b"sample", "crash")
+            item, = record["details"]["dumped_payloads"]
+            self.assertEqual((path / item["path"]).read_bytes(), current)
+
+    def test_an_unfinished_run_keeps_each_file_as_it_was_last(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            journal = PayloadJournal(path / "early", "x86", "a.exe")
+            origin = WRITTEN_TO + r"C:\stage.part"
+            row = (origin, "stage.part", PROGRAM + b"new", None)
+            journal.add([row], replace_files=True)
+            # A snapshot from an earlier launch comes after the current contents, and a wipe before deleting is no payload.
+            journal.add([(origin, "stage.part", PROGRAM, None)])
+            journal.add([(origin, "stage.part", bytes(64), None)], replace_files=True)
+            (path / "early" / ATOMIC_DIR).mkdir()
+            (path / "early" / ATOMIC_DIR / "evidence.json").write_bytes(b"{")
+            items = unpack_child._read_run(path, b"sample", "crash")["details"]["dumped_payloads"]
+            self.assertEqual({(path / item["path"]).read_bytes() for item in items}, {PROGRAM, PROGRAM + b"new"})
+            self.assertEqual(list(path.rglob(ATOMIC_DIR)), [])
+
+    def test_journal_replaces_obsolete_closes_under_its_limit(self):
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn_ext.MAX_DUMPS", 2):
+            path = Path(folder)
+            journal = PayloadJournal(path / "early", "x86", "a.exe")
+            origin = WRITTEN_TO + r"C:\stage.exe"
+            for blob, run in ((PROGRAM, "started"), (PROGRAM + b"old", None), (PROGRAM + b"new", None)):
+                journal.add([(origin, "stage.exe", blob, run)], replace_files=True)
+            record = unpack_child._read_run(path, b"sample", "time")
+            items = record["details"]["dumped_payloads"]
+            self.assertEqual({(path / item["path"]).read_bytes() for item in items}, {PROGRAM, PROGRAM + b"new"})
+            self.assertEqual(sum(bool(item.get("started")) for item in items), 1)
+
+    def test_uncertain_payload_evidence_is_upgraded_without_changing_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            early = PayloadJournal(path / "early", "x86", "a.exe")
+            early.add([("in process", 0x1000, PROGRAM, "uncertain")])
+            item, = early.items.values()
+            self.assertTrue(item["launch_uncertain"])
+            saved, _ = carve_dynamic_payloads(None, (), (), path, [("scheduled", 0x2000, PROGRAM, "scheduled")])
+            details = {"dumped_payloads": saved}
+            unpack_child._gather(details, path, [(path, details), (early.folder, {"dumped_payloads": [item]})], b"sample")
+            self.assertTrue(saved[0]["scheduled"])
+            self.assertNotIn("launch_uncertain", saved[0])
+            items, _ = carve_dynamic_payloads(None, (), (), path, [("in process", 0x1000, PROGRAM, "uncertain")])
+            self.assertTrue(items[0]["launch_uncertain"])
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem() or unpack_child.METHOD != "fork", "requires Unicorn and fork")
+    def test_a_rebuild_that_ends_the_process_or_fails_preserves_the_memory_image(self):
+        from unpack_oep import recover_run
+
+        def emulate(data, pe, start, destination, **kwargs):
+            box = unpack_unicorn.unpack_x86.Sandbox32(data, pe, start, {})
+
+            def execute():
+                box.oep = box.base + pe.entry_rva
+                box.oep_reason = "fixture entry point"
+
+            return recover_run(box, execute, destination, 0)
+
+        def die(*_, **__):
+            os._exit(1)
+
+        for failure, error in ((die, "exit code 1"), (ValueError("no imports"), "no imports")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as folder, \
+                    patch("unpack_unicorn.run_unicorn_unpack", emulate), \
+                    patch("unpack_oep.rebuild_with_imports", side_effect=failure):
+                path = Path(folder)
+                pe = PE.parse(PROGRAM)
+                mapped, rebuilt, oep, artifacts, details = unpack_child.run_unicorn(pe, Start.first(PROGRAM, "a.exe"), path, 5)
+                self.assertEqual(mapped, (path / "unpacked.bin").read_bytes())
+                self.assertIsNone(rebuilt)
+                self.assertEqual((oep, details["oep_reason"]), (pe.entry_rva, "fixture entry point"))
+                self.assertIn(error, details["emulator_error"])
+                self.assertIn("unpacked.bin", [item["name"] for item in artifacts])
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "requires Unicorn")
+    def test_a_started_program_that_is_wiped_in_the_other_process_is_kept(self):
+        data = build_pe([(b".text", 0x1000, b"\xc3", CODE)])
+        box = unpack_unicorn.unpack_x86.Sandbox32(data, PE.parse(data), Start.first(data, "a.exe"), {})
+
+        def execute():
+            child = Child("b.exe", 4242)
+            box.children[child.pid] = child
+            address = child.allocate(0x10000000, len(PROGRAM))
+            self.assertTrue(child.write(address, PROGRAM))
+            box._child_start(child, address)
+            self.assertTrue(child.write(address, bytes(64)))
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            details = unpack_oep.recover_run(box, execute, path, 0)[4]
+            started = [(path / item["path"]).read_bytes() for item in details["dumped_payloads"]
+                       if item.get("started") and item["kind"] == "pe"]
+            self.assertEqual(started, [PROGRAM])
 
     @unittest.skipUnless(unpack_child.METHOD == "fork", "the patched emulator only reaches a forked process")
     def test_a_dead_emulator_is_reported_as_an_error(self):

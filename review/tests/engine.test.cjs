@@ -57,6 +57,19 @@ test('a consolidated section verifies only against bytes in its own folder', asy
   assert.equal((await engine.assess(report,rows)).checks[1].state,'Invalid path');
 });
 
+test('a verified section map cannot stand in for a missing section', async () => {
+  const file = new Blob(['data']);
+  const doc = {recovered_sections:[{retained:false}],section_map:{path:'map',sha256:await engine.sha256(file)}};
+  const rows = new Map([['map',await engine.inspect(file,'map')]]);
+  assert.equal((await engine.assess({doc,path:'report.json'},rows)).score,0);
+});
+
+test('the final program type takes precedence over its storage name', () => {
+  const doc = {format:'pe',final_result:{path:'stage.dat',dll:true}};
+  const item = {checks:[{kind:'Innermost program',path:'stage.dat',state:'Match'}]};
+  assert.equal(engine.describeResult(doc,item).extension,'.dll');
+});
+
 test('duplicates keep paths, session stores only one copy of each document', async () => {
   const source = new Blob([JSON.stringify({mode:'offline-simulated',events:[
     {headers:'private',payloads:[{captured_bytes:7,text_utf8:'private',truncated:true}]}]})]);
@@ -368,7 +381,7 @@ test('a program that is only set to run later is not called started', () => {
   assert.doesNotMatch(say(),/Whether it runs/);
   delete doc.final_result.dll;
   assert.doesNotMatch(say(),/did not see/);
-  assert.equal(engine.layerRows(doc)[0].origin,'may be started by a script');
+  assert.equal(engine.layerRows(doc)[0].origin,'may be started by the loader');
   doc.layers[1] = {id:1,parent:0,depth:1,executable:true,run:'scheduled'};
   Object.assign(doc.final_result,{uncertain:true,uncertain_layer:0,uncertain_run:'scheduled'});
   assert.match(say(),/The loader sets more than one program to run later/);
@@ -390,9 +403,9 @@ test('a program that is only set to run later is not called started', () => {
 
 test('behavior from the emulator is listed and malformed records are ignored', () => {
   const facts = engine.behaviorFacts({backends:[null,{backend:'vmpunpack'},{anti_checks:['IsDebuggerPresent'],restarts:['a.exe -x'],behavior:{
-    commands:['cmd /c x'],processes:[{name:'explorer.exe',memory_written:true},{name:'child.exe'}],files_written:[{path:'C:\\a'}],
+    commands:['cmd /c x'],starts_not_followed:['s.Run a'],processes:[{name:'explorer.exe',memory_written:true},{name:'child.exe'}],files_written:[{path:'C:\\a'}],
     registry_written:[{key:'HKCU\\Run',name:'x',value:'a.exe'}]}}]});
-  assert.deepEqual(facts,[['Started','cmd /c x'],['Ran again as','a.exe -x'],['Wrote into another process','explorer.exe'],['Wrote a file','C:\\a'],
+  assert.deepEqual(facts,[['Started','cmd /c x'],['Script start not followed','s.Run a'],['Ran again as','a.exe -x'],['Wrote into another process','explorer.exe'],['Wrote a file','C:\\a'],
     ['Set a registry value','HKCU\\Run\\x = a.exe'],
     ['Made checks that can reveal analysis','IsDebuggerPresent']]);
   assert.deepEqual(engine.behaviorFacts({backends:'bad'}),[]);

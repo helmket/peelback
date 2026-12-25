@@ -25,7 +25,7 @@ import unpack_diff
 import unpack_integrity
 import unpack_session
 import unpack_dotnet
-from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_itself, LOADED_ORIGINS, same_program
+from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_itself, loaded_from, LOADED_ORIGINS, same_program
 import unpack_child
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
@@ -247,6 +247,9 @@ class Payload:
     run: str = None  # "started", "scheduled" or "released" by the emulated loader. None for what was found without running it.
     saved: str = None  # Its path in the folder of the parent, or "" for a part of the input that needs no copy.
     start: Start = None  # Its command line and the files around it, when the emulated loader decided those.
+
+    def has_launch(self):
+        return self.run in ("started", "scheduled") or bool(self.start and self.start.launch.uncertain)
 
 
 @dataclass
@@ -817,14 +820,21 @@ def is_released_code(item, suspected=True):
     that they do not start, such as a driver.
     """
     return bool(item.get("started") or item.get("scheduled")) or item["kind"] != "file" and (
-        suspected or not item["origin"].startswith(WRITTEN_TO))
+        suspected or item.get("launch_uncertain") or not item["origin"].startswith(WRITTEN_TO))
 
 
-def fit_emulator_output(folder, payloads, artifacts, room, files, warnings):
-    """Keep released files first when the emulator used more than its share of the output."""
+def fit_emulator_output(folder, payloads, artifacts, room, files, warnings, image_first=False):
+    """Keep released programs first when the emulator used more than its share of the output.
+
+    image_first says that the memory image is all there is of the unpacked program, so plain files come after it.
+    """
     paths = {item["path"]: item for item in payloads}
-    ordered = sorted(payloads, key=lambda item: (not item.get("started"), not item.get("scheduled")))
+    ordered = sorted(payloads, key=lambda item: (not item.get("started"), not item.get("scheduled"),
+                                                item.get("kind") == "file", not item.get("launch_uncertain")))
     names = [item["path"] for item in ordered] + ["unpacked.bin", "unpacked.meta", "network.json", "backend.log"]
+    if image_first:
+        programs = sum(is_released_code(item) for item in ordered)
+        names.insert(programs, names.pop(len(ordered)))
     omitted = []
     for name in names:
         path = folder / name
@@ -863,26 +873,6 @@ def save_rebuilt(output, rebuilt, appended, warnings):
         return None
     return {**output.save("images/" + program_name("rebuilt", rebuilt), bytes(rebuilt) + appended),
             **({"appended_size": len(appended)} if appended else {})}
-
-
-def unpacks_more(pe, start, clock, opts):
-    """Whether an unpacked program that shows no signs of packing still releases another program when it runs."""
-    seconds = clock.allow(True, False)
-    if not seconds or opts.no_backends or unpack_unicorn.unicorn_problem():
-        return False
-    started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="unpack-again-") as folder:
-        try:
-            _, rebuilt, oep, _, details = unpack_child.run_unicorn(pe, start, Path(folder) / "run", seconds, opts.sys32)
-            return rebuilt is not None and oep != pe.entry_rva or any(
-                is_released_code(item, suspected=False) and
-                not (item["kind"] == "pe" and
-                     is_itself((Path(folder) / "run" / item["path"]).read_bytes(), item["origin"], start.data))
-                for item in details.get("dumped_payloads") or ())
-        except (FormatError, OSError, RuntimeError):
-            return False
-        finally:
-            clock.probed(time.monotonic() - started)
 
 
 def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False, allow_lift=True, found=None, start=None,
@@ -1014,7 +1004,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                            "Packed native PE with missing executable section data"),
             }
 
-    unicorn_recovered = False
+    unicorn_recovered = interrupted = False
     zero_filled = []
     u_rebuilt = None
     uni_dumped_payloads, started_files = [], []
@@ -1039,8 +1029,11 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             fit_emulator_output(uni_dir, [], [], room, files, warnings)
         except RuntimeError as exc:
             uni_record.update(status="failed", error=str(exc))
+            fit_emulator_output(uni_dir, [], [], room, files, warnings)
         else:
-            if reopened and u_oep == original.entry_rva:
+            same = reopened and u_oep == original.entry_rva
+            interrupted = u_rebuilt is None and not same and (uni_dir / "unpacked.bin").is_file()
+            if same:
                 u_rebuilt = None  # What the packer left behind ran again and led to the same program.
             uni_record.update(status="completed", artifacts=u_artifacts)
             if u_extra.get("ended") == "time":
@@ -1063,15 +1056,21 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                     dumped.unlink()
                     uni_dumped_payloads.remove(item)
                     uni_record["copies_itself"] = True
-                elif item["origin"].startswith("file ") and not item.get("started") and any(
+                elif item["origin"].startswith("file ") and not any(
+                        item.get(key) for key in ("started", "scheduled", "launch_uncertain")) and any(
                         disk_file["data"].startswith(blob) for disk_file in start.disk.values()):
                     dumped.unlink()
                     uni_dumped_payloads.remove(item)
-            fit_emulator_output(uni_dir, uni_dumped_payloads, u_artifacts, room, files, warnings)
+            # The rebuilt program is in memory until save_rebuilt. Reserve its space before keeping lesser files.
+            if u_rebuilt is not None and len(u_rebuilt) <= room:
+                room -= len(u_rebuilt)
+                if len(appended) <= room:
+                    room -= len(appended)
+            fit_emulator_output(uni_dir, uni_dumped_payloads, u_artifacts, room, files, warnings, interrupted)
             if not any(item.get("retained") is not False for item in uni_dumped_payloads):
                 if not uni_dumped_payloads:
                     uni_record.pop("dumped_payloads", None)
-                if u_rebuilt is None:
+                if u_rebuilt is None and not interrupted:
                     reason = ("The released payloads did not fit the output limit" if uni_dumped_payloads else
                               "The program only released copies of itself" if uni_record.get("copies_itself") else
                               "The program released no new payloads")
@@ -1082,7 +1081,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             if u_extra.get("payloads_left_out"):
                 warnings.append(f"The sample released more payloads than Peelback keeps. {u_extra['payloads_left_out']} "
                                 "of them were not saved.")
-            if u_rebuilt is not None:
+            if interrupted:
+                warnings.append("The emulator saved a memory image but did not finish rebuilding the program.")
+                report["rebuild_incomplete"] = True
+            if u_rebuilt is not None or interrupted:
                 dump = uni_dir / "unpacked.bin"
                 dump_data = u_mapped
                 lifted_image = u_rebuilt
@@ -1128,7 +1130,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         else:
             image_record = {"sha256": sha256(dump_data).hexdigest()}
         entry_val = (vmp_record["oep_rva"] if vmp_recovered else
-                     uni_record["oep_rva"] if unicorn_recovered else pe.entry_rva)
+                     uni_record.get("oep_rva", pe.entry_rva) if unicorn_recovered else pe.entry_rva)
         report["analysis_image"] = {
             "name": "unpacked.bin" if emu_recovered else dump.name,
             "layout": "mapped" if mapped else "file",
@@ -1136,15 +1138,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             "entry_rva": entry_val,
             **image_record,
         }
-        if mapped:
+        if mapped and not interrupted:
             try:
                 rebuilt_bytes = (u_rebuilt if unicorn_recovered and u_rebuilt is not None
                                  else unpack_triage.rebuild_pe_image(dump_data, pe, oep_rva=entry_val))
-                if (unicorn_recovered and "path" in report["analysis_image"] and
-                        output.left() < len(rebuilt_bytes) <= output.left() + len(dump_data)):
-                    (stage / report["analysis_image"].pop("path")).unlink()
-                    uni_record["artifacts"] = [item for item in uni_record["artifacts"] if item["name"] != "unpacked.bin"]
-                    warnings.append("The memory image was left out because of the output limit. The rebuilt file has the same data.")
                 rebuilt_file = save_rebuilt(output, rebuilt_bytes, appended, warnings)
                 if rebuilt_file:
                     report["rebuilt_pe"] = rebuilt_file
@@ -1425,21 +1422,24 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         for item, blob, begin in zip(released, blobs, starts):
             if item["kind"] in ("pe", "file"):
                 run = "started" if item.get("started") else begin.launch.run or ("scheduled" if item.get("scheduled") else "released")
+                if run == "released" and item.get("launch_uncertain"):
+                    begin.launch = replace(begin.launch, uncertain=True)
                 origin = WRITTEN_TO + begin.program if begin.launch.run and item["origin"].startswith(WRITTEN_TO) else item["origin"]
                 found.append(Payload(begin.name, origin, blob, run, saved="backends/unicorn/" + item["path"], start=begin))
             else:
                 found += [Payload(f"{Path(item['path']).stem}-{offset:x}.exe", f"executed memory, {method}", plain, "released")
                           for offset, plain, method, _ in unpack_decode.find_encoded(blob, budget=budget)]
-        if u_rebuilt is not None:
+        if u_rebuilt is not None and report.get("rebuilt_pe"):
             # The restored program may read data appended to its own file.
-            restored = bytes(u_rebuilt) + appended
-            restored_pe = PE.parse(restored)
-            again, _ = unpack_triage.packing_signs(restored, restored_pe, sum(map(len, merged_imports.values())))
-            if (again >= unpack_triage.TRY_SCORE or unpack_triage.loader_signs(restored, restored_pe, merged_imports) or
-                    not depth_limited and unpacks_more(restored_pe, start.of(restored), clock, opts)):
-                kept = report.get("rebuilt_pe") or {}
-                found.append(Payload(program_name("rebuilt", restored), REPACKED, restored, "started",
-                                     kept["path"] if kept.get("size") == len(restored) else None, start.of(restored)))
+            program = bytes(u_rebuilt) + appended
+            pe = PE.parse(program)
+            again, _ = unpack_triage.packing_signs(program, pe, sum(map(len, merged_imports.values())))
+            # Probe clean programs in their own layer so a successful run never needs to be repeated.
+            if (again >= unpack_triage.TRY_SCORE or unpack_triage.loader_signs(program, pe, merged_imports) or
+                    not depth_limited and clock.allow(True, False) and not opts.no_backends):
+                kept = report["rebuilt_pe"]
+                found.append(Payload(program_name("rebuilt", program), REPACKED, program, "started",
+                                     kept["path"] if kept["size"] == len(program) else None, start.of(program)))
     if output.left_out:
         warnings.append(f"Files left out because of the output limit: {output.left_out}")
     if budget.exhausted:
@@ -1450,9 +1450,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     released_code = dump_data is None and any(item.get("retained") is not False and is_released_code(item, suspected)
                                                for item in uni_dumped_payloads)
     payloads_omitted = any(item.get("retained") is False for item in uni_dumped_payloads)
+    incomplete = interrupted or (u_rebuilt is not None and "rebuilt_pe" not in report)
     report["status"] = ("payload-extracted" if released_code else
-                        "partial" if report["sections_without_file_data"] or unrecovered or payloads_omitted else
-                        "sections-recovered" if restored else "inspected")
+                        "partial" if report["sections_without_file_data"] or unrecovered or payloads_omitted or incomplete else
+                        "sections-recovered" if restored or report.get("rebuilt_pe") else "inspected")
     if report["status"] in ("partial", "inspected") and dump_data is None and (
             packed_score >= unpack_triage.TRY_SCORE or indicators or report["packer_candidates"] or
             any(sign != INJECTION_IMPORT_SIGN for sign in payload_signs)):
@@ -1531,7 +1532,7 @@ class LayerWalker:
             payloads = [item for item in payloads or () if not self.is_known(item, entry)]
         if payloads and not deepest:
             self.follow(payloads, entry)
-        elif payloads and any(item.run in ("started", "scheduled") or identify(item.data, self.opts) not in FINAL_FORMATS
+        elif payloads and any(item.has_launch() or identify(item.data, self.opts) not in FINAL_FORMATS
                               for item in payloads):
             entry["depth_limit"] = True
             self.warnings.append(f"Nesting depth limit reached inside {name}")
@@ -1543,9 +1544,14 @@ class LayerWalker:
         while layer.get("origin") == REPACKED:
             layer = self.layers[layer["parent"]]
             for item in self.known.get(layer["id"], ()):
-                if RUN_RANK[payload.run] <= RUN_RANK[item.run] and (
-                        payload.data in item.payload.data or identity is not None and identity == item.identity and
-                        same_program(item.payload.data, payload.data)):
+                if RUN_RANK[payload.run] > RUN_RANK[item.run] or payload.has_launch() and not item.payload.has_launch():
+                    continue
+                if payload.data == item.payload.data:
+                    return True
+                if payload.has_launch() or payload.origin.startswith(WRITTEN_TO):
+                    continue
+                if payload.data in item.payload.data or (identity is not None and identity == item.identity and
+                                                         same_program(item.payload.data, payload.data)):
                     return True
         return False
 
@@ -1568,6 +1574,8 @@ class LayerWalker:
                           start.launch.uncertain and not prior.launch.run and not prior.launch.uncertain):
                 target.payload = replace(target.payload, start=start.of(target.payload.data))
             target.run = max(target.run, source.run, key=RUN_RANK.get)
+            if target.run != target.payload.run:
+                target.payload = replace(target.payload, run=target.run)
 
         def copy_of(item):
             return {"origin": item.payload.origin, "size": len(item.payload.data), "sha256": item.digest.hex()}
@@ -1589,6 +1597,17 @@ class LayerWalker:
                 ambiguous.add(item.digest)
                 ambiguous.update(file.digest for file in matches)
 
+        # A program that started without its headers is damaged. The intact file it was loaded from is the better result.
+        for item in records:
+            if item.payload.origin.startswith("program without headers"):
+                sources = {file.digest: file for file in records if file.identity is not None and
+                           not file.payload.origin.startswith(LOADED_ORIGINS) and loaded_from(file.payload.data, item.payload.data)}
+                if len(sources) == 1:
+                    file, = sources.values()
+                    file.copies.append(copy_of(item))
+                    evidence(file, item)
+                    prefixes.add(id(item))
+
         kept = []
         for item in records:
             if id(item) in prefixes:
@@ -1604,8 +1623,9 @@ class LayerWalker:
                 if len(changes) == 1 or changes and changes[0][0] < changes[1][0]:
                     same = changes[0][1]
                     same.copies.append(copy_of(item))
-            if same is None and digest not in ambiguous:
-                # A part of something larger turns up again when that is opened, unless this is what the loader started.
+            if (same is None and digest not in ambiguous and not payload.has_launch() and
+                    not payload.origin.startswith(WRITTEN_TO)):
+                # Static finds inside a larger file turn up again when it is opened.
                 same = next((prior for prior in kept if payload.data in prior.payload.data and
                              RUN_RANK[item.run] <= RUN_RANK[prior.run]), None)
             if same is None:
@@ -1615,8 +1635,10 @@ class LayerWalker:
                         RUN_RANK[item.run] > RUN_RANK[same.run]):
                     same.copies.append(copy_of(same))
                     same.payload = payload
+                elif same.digest == digest and payload.saved and not same.payload.saved:
+                    same.payload = replace(same.payload, saved=payload.saved)
                 same.copies.extend(item.copies)
-                if same.digest == digest:
+                if same.digest == digest or loaded:
                     evidence(same, item)
                 else:
                     same.run = max(same.run, item.run, key=RUN_RANK.get)
@@ -1626,7 +1648,8 @@ class LayerWalker:
         # What the loader started comes first, in case a limit cuts the rest short.
         def priority(item):
             start = item.payload.start
-            return -RUN_RANK[item.run], start.launch.order if start and start.launch.run else float("inf")
+            order = start.launch.order if start and start.launch.run else float("inf")
+            return -RUN_RANK[item.run], not item.payload.has_launch(), order
 
         for item in sorted(kept, key=priority):
             payload = item.payload
@@ -1644,6 +1667,7 @@ class LayerWalker:
                 entry["mapped_dll"] = True
             if item.copies:
                 entry["copies"] = item.copies
+        del self.known[parent["id"]]
         if skipped:
             self.warnings.append(f"Layer-count or output limit reached inside {parent['name']}. Payloads not saved: {skipped}")
 
@@ -1654,6 +1678,7 @@ class LayerWalker:
         if self.seen[entry["sha256"]] is not entry:
             return
         del self.seen[entry["sha256"]]
+        self.starts.pop(entry["sha256"], None)
         if entry["path"].startswith("layers/"):  # Otherwise it is the file of its parent.
             (self.stage / entry["path"]).unlink()
             self.output_left += entry["size"]
@@ -1681,12 +1706,17 @@ class LayerWalker:
             return
         if (entry.get("origin") == REPACKED and not entry.get("unpacked") and
                 not entry.get("depth_limit") and len(self.layers) == layer_id + 1):
+            self.warnings.extend(f"{name}: {warning}" for warning in report["warnings"])
+            if entry.get("not_emulated"):
+                self.warnings.append(f"{name}: {NOT_EMULATED}")
             shutil.rmtree(folder)
             self.forget(entry, *before)
             return
         entry["pe_report"] = f"pe/{layer_id:04d}/report.json"
         if report.get("rebuilt_pe"):
             entry["result"] = {**report["rebuilt_pe"], "path": f"pe/{layer_id:04d}/{report['rebuilt_pe']['path']}"}
+        elif report.get("rebuild_incomplete"):
+            entry.update(status="partial", reason="The emulator did not finish rebuilding the program")
         elif entry.get("unpacked"):
             entry.update(status="extracted", reason="The unpacked program did not fit in the output limit")
         write_report(folder, report)
@@ -1904,8 +1934,11 @@ class LayerWalker:
                 observed = [item for item in inside if item.get("run") == "started"]
                 if following is None and (observed or layer["status"] == "payload-extracted" and inside):
                     # Follow what the loader was seen to start. Anything else it carries can be a decoy.
-                    following = max(inside, key=lambda item: RUN_RANK[item.get("run")])
-                    rivals = [item for item in inside if item.get("run") == following.get("run")]
+                    def evidence(item):
+                        return RUN_RANK[item.get("run")], bool(item.get("launch_uncertain"))
+
+                    following = max(inside, key=evidence)
+                    rivals = [item for item in inside if evidence(item) == evidence(following)]
                     if len(rivals) > 1 and not uncertainty:
                         uncertainty = {"uncertain": True, "uncertain_layer": layer["id"]}
                         if following.get("run"):

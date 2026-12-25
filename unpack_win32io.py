@@ -5,13 +5,17 @@ from fnmatch import fnmatchcase
 from hashlib import sha256
 from itertools import islice
 import ntpath
+import re
 import struct
 
 from unpack_carve import image_identity
-from unpack_start import Launch, MAX_WAYS, RUN_RANK, command_steps, dll_invocation, script_steps, split_command_line, started_as
-from unpack_start import process_candidates, start_target, task_commands
-from unpack_start import USER_HOME, with_program
+from unpack_script import MAX_SCRIPT, SCRIPT_STARTS, World, command_contexts, script_contexts, task_commands
+from unpack_start import Launch, MAX_WAYS, RUN_RANK, USER_HOME, dll_invocation, process_candidates, shell_path, split_command_line
+from unpack_start import start_target, started_as, with_program
 
+PROGRAMS = (".exe", ".com", ".scr", ".pif", ".dll", ".bat", ".cmd", ".vbs", ".js", ".ps1")
+# What in a script gives a file another name.
+COPIES = re.compile(r"\b(?:copy|xcopy|move|ren|rename|copyfile|movefile|copy-item|move-item|rename-item)\b", re.I)
 SPECIAL_FOLDERS = {
     0x00: USER_HOME + "\\Desktop", 0x02: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
     0x05: USER_HOME + "\\Documents", 0x07: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
@@ -31,6 +35,7 @@ SPECIAL_FOLDERS = {
 }
 SYSTEM_DIR = "C:\\Windows\\System32"
 WINDOWS_DIR = "C:\\Windows"
+SYSTEM_TREES = ("c:\\windows\\", "c:\\program files\\", "c:\\program files (x86)\\")
 TEMP_DIR = USER_HOME + "\\AppData\\Local\\Temp"
 
 FILE_ARGS = {"ReadFile": 5, "WriteFile": 5, "GetFileSize": 2, "GetFileSizeEx": 2,
@@ -141,6 +146,7 @@ class Win32IO:
         self.program = start.program
         self.own_file = {"path": start.program, "data": start.data}
         self.script_steps = MAX_SCRIPT_STEPS
+        self.unresolved_launches = []
         self.restarts = {}  # Launches of the sample's own file and their contents.
         self.tasks = {}
         self.services = {}
@@ -313,12 +319,16 @@ class Win32IO:
             calls = ()
             if invocation:
                 target, calls = invocation
-                item = self.process_file(self.expand(target), folder)
-                return ((item, f'"{item["path"]}"', "started", calls),) if item else ()
+                target = shell_path(expand(target), folder)
+                if target:
+                    item = self.process_file(target)
+                    return ((item, f'"{item["path"]}"', "started", calls),) if item else ()
+                return [(item, f'"{item["path"]}"', "started", calls) for item in self.disk.values()
+                        if ntpath.basename(item["path"]).casefold() == ntpath.basename(invocation[0]).casefold()]
             elif ntpath.basename(split_command_line(part)[0]).casefold().removesuffix(".exe") in ("regsvr32", "rundll32"):
                 return ()
             return [(item, *match, calls) for item in (self.own_file, *self.disk.values())
-                    if (match := started_as(part, item["path"], folder))]
+                    if (match := started_as(part, item["path"], folder, allow_relative=folder is None))]
 
         def expand(text):
             if environment is None:
@@ -327,63 +337,111 @@ class Win32IO:
                 return next((value for key, value in environment.items() if key.casefold() == text[1:-1].casefold()), text)
             return text
 
-        def glob(path, folder=None, directories=False):
-            quoted = path.startswith('"')
-            path = path.strip('"')
-            if not path or path.startswith("\\\\") or any(char in path for char in "$%"):
+        def glob(path, directories=False):
+            key = path.rstrip("\\").casefold()
+            if key.startswith(SYSTEM_TREES):
                 return None
-            key = self.full_path(path, folder or cwd).rstrip("\\").casefold()
             if key.endswith("\\*.*"):
                 key = key[:-2]
             candidates = (self.own_file["path"], *(item["path"] for item in self.disk.values()),
                           *(self.directories.values() if directories else ()))
-            matches = (ntpath.join(ntpath.dirname(path), ntpath.basename(item)) for item in candidates
+            matches = (item for item in candidates
                        if ntpath.dirname(item.casefold()) == ntpath.dirname(key) and fnmatchcase(item.casefold(), key))
-            return tuple(f'"{item}"' if quoted else item for item in islice(matches, MAX_SNAPSHOT_FILES))
+            return tuple(f'"{item}"' if " " in item else item for item in islice(matches, MAX_SNAPSHOT_FILES))
 
-        def exists(path, folder=None):
-            if not path or path.startswith("\\\\") or any(char in path for char in "$%"):
-                return None
-            key = self.full_path(path, folder or cwd).rstrip("\\").casefold()
+        def known(path, found):
+            """Windows and installed programs have more files than the model, so one that is missing there says nothing."""
+            return found or (None if path.casefold().startswith(SYSTEM_TREES) else False)
+
+        def directory(path):
+            return known(path, path.rstrip("\\").casefold() in self.directories)
+
+        def exists(path):
+            key = path.rstrip("\\").casefold()
             if "*" in key or "?" in key:
-                return bool(glob(path, folder, directories=True))
-            return key in self.disk or key in self.directories or key == self.program.casefold()
+                return known(path, bool(glob(path, directories=True)))
+            return known(path, key in self.disk or key in self.directories or key == self.program.casefold())
 
-        def actions_for(part, folder, doubtful, target_dir):
+        def named_in(text):
+            """Dropped files that a script names: what a start may mean whose target the model cannot tell."""
+            if text not in named:
+                folded = text.casefold()
+                programs = ((ntpath.basename(item["path"]).casefold(), item) for item in self.disk.values()
+                            if item["path"].casefold().endswith(PROGRAMS) or item["data"][:2] == b"MZ")
+                named[text] = [item for name, item in programs
+                               if name in folded and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", folded)]
+            return named[text]
+
+        def not_followed(line, folder):
+            entry = line[:1024], folder or ""
+            if len(self.unresolved_launches) < MAX_SCRIPT_STEPS and entry not in self.unresolved_launches:
+                self.unresolved_launches.append(entry)
+
+        def unfollowed(part, text, folder):
+            """The files that a script's start may run although it names none that the model has."""
+            program = split_command_line(part)[0]
+            if not (re.search(r"\$\w|^@\w|%\w+%|!\w+!", program) or SCRIPT_STARTS.search(part)):
+                # A program that is not there may be a copy under another name.
+                target = shell_path(program, folder)
+                if not (target and target.casefold().endswith(PROGRAMS) and not exists(target)
+                        and not target.casefold().startswith(SYSTEM_TREES) and COPIES.search(text)):
+                    return []
+            else:
+                not_followed(part, folder)
+            return named_in(text)
+
+        def actions_for(part, folder, doubtful, target_dir, script=""):
             part, start_dir = start_target(part)
             if start_dir:
-                folder = target_dir = self.full_path(start_dir, folder)
+                folder = target_dir = shell_path(start_dir, folder)
+                if folder is not None and not directory(folder):
+                    folder = target_dir = None
+            if not part:
+                return
+            doubtful = doubtful or folder is None or target_dir is None
             actions = self.scheduled_actions(part, not doubtful)
             if actions is None:
-                for item, args, kind, calls in matches(part, folder):
+                found = matches(part, folder)
+                if not found and script:
+                    program = re.sub(r"^powershell (?=\S)", "", part)
+                    found = [(item, f'"{item["path"]}"', "started", ()) for item in unfollowed(program, script, folder)]
+                    doubtful = doubtful or bool(found)
+                for item, args, kind, calls in found:
                     yield item, args, kind, False, calls, doubtful, target_dir
                 return
             for action, kind, as_service in actions:
-                for line, uncertain in command_steps(self.expand(action), expand, exists, glob):
-                    for item, args, _, calls in matches(line, folder):
-                        yield item, args, kind, as_service, calls, doubtful or uncertain, target_dir
+                for line, uncertain, child_dir in command_contexts(expand(action), world, target_dir):
+                    line, working = start_target(line)
+                    if working:
+                        child_dir = shell_path(working, child_dir)
+                    for item, args, _, calls in matches(line, child_dir):
+                        yield item, args, kind, as_service, calls, doubtful or uncertain or child_dir is None, child_dir
 
         def script_runs(item, line, uncertain, folder):
-            local_exists = lambda path: exists(path, folder)
-            local_glob = lambda path: glob(path, folder)
             powershell = item["path"].casefold().endswith(".ps1")
-            for command, doubtful in script_steps(item["path"], item["data"], expand, line, local_exists, local_glob):
+            text = bytes(item["data"][:MAX_SCRIPT]).replace(b"\0", b"").decode("latin-1")
+            steps = script_contexts(item["path"], item["data"], world, line, folder)
+            for command, doubtful, current in steps:
                 if not self.script_steps:
                     break
                 self.script_steps -= 1
-                actions = ((command, False),) if powershell else command_steps(command, expand, local_exists, local_glob)
-                for part, conditional in actions:
-                    yield from actions_for(part, folder, uncertain or doubtful or conditional, folder)
+                actions = ((command, False, current),) if powershell else command_contexts(command, world, current)
+                for part, conditional, child_dir in actions:
+                    yield from actions_for(part, child_dir, uncertain or doubtful or conditional, child_dir, script=text)
+            if world.cut or not self.script_steps:
+                not_followed(f"{ntpath.basename(item['path'])} is too long to be read to its end", folder)
 
+        world, named = World(expand, exists, glob, directory), {}
         cwd = self.full_path(cwd) if cwd else self.cwd
         exact, line = self.resolve_process(command, application)
         if exact:  # A separate application name takes precedence over argv[0].
             found = [(exact, line or f'"{exact["path"]}"', run, False, (), False, cwd)]
         else:
             shown = with_program(application, command)
-            plain = command_steps(shown, expand, exists, glob)
-            found = (match for part, doubtful in plain
-                     for match in actions_for(part, self.cwd if part == shown else cwd, doubtful, cwd))
+            plain = command_contexts(shown, world, cwd)
+            found = (match for part, doubtful, folder in plain
+                     for match in actions_for(part, self.cwd if part == shown else folder, doubtful, folder,
+                                              script=shown if part != shown else ""))
         empty = tuple(islice((item["path"] for item in reversed(self.disk.values()) if not item["data"]), MAX_EMPTY_FILES))
         steps = [(iter(found), run, service)]
         snapshots = {}
@@ -406,8 +464,8 @@ class Win32IO:
             if item["data"] and item is not self.own_file:
                 program_digest = self._remember_file(item) or sha256(item["data"]).hexdigest()
             files = self._files_at_launch(item)
-            launch = Launch(item["path"], line, target_dir, kind, service or as_service, order=self.launch_count, empty_files=empty,
-                            dll_calls=calls, mapped_dll=mapped_dll, context=snapshot, changes=changes,
+            launch = Launch(item["path"], line, target_dir or "", kind, service or as_service,
+                            order=self.launch_count, empty_files=empty, dll_calls=calls, mapped_dll=mapped_dll, context=snapshot, changes=changes,
                             program_digest=program_digest, files=files, named_changes=named_changes,
                             tick=self.clock(), sleeps=self.sleeps, child_pid=child_pid, disk_captured=True, uncertain=doubtful)
             if not doubtful and len(self.restarts) < MAX_RESTARTS and self.is_sample(item["data"]):

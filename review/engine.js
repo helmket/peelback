@@ -73,7 +73,8 @@ function reviewEngine() {
     if (report.analysis_image?.path) add('Analysis image', report.analysis_image);
     if (report.section_map?.path) add('Section map', report.section_map);
     for (const section of list(report.recovered_sections)) {
-      add('Section ' + (section?.section ?? '?'), section || {});
+      if (section?.retained !== false) refs.push({kind:'Section ' + (section?.section ?? '?'),
+        path:section?.path, obj:section || {}, section:true});
     }
     for (const key of ['layers', 'embedded_pe', 'gzip_resources', 'qml', 'drivers', 'annotations', 'artifacts']) {
       for (const item of list(report[key])) if (item?.path) add(key, item);
@@ -153,7 +154,7 @@ function reviewEngine() {
     const criteria = [
       ['Rebuilt file matches', checks.some(c => c.kind === 'Rebuilt file' && c.state === 'Match')],
       ['All recorded sections match', sections > 0 && !missing &&
-        checks.filter(c => c.kind.startsWith('Section ') && c.state === 'Match').length === sections],
+        checks.filter((c,i) => refs[i].section && c.state === 'Match').length === sections],
       ['Complete imports reported', q.imports?.complete === true],
       ['Relocation test reported', q.image_base?.relocation_round_trip_verified === true],
       ['Windows load test reported', q.normal_windows_loading_verified === true],
@@ -314,7 +315,7 @@ function reviewEngine() {
         messages.push('This program is set to run later. Peelback did not see it run.');
       }
       if (own?.launch_uncertain) {
-        messages.push('A script or command line may start this program, but Peelback could not tell whether it does.');
+        messages.push('The loader may start this program, but Peelback could not tell whether it does.');
       }
       if (final.entry_unknown) messages.push(packedStart);
       messages.push(final.dll ? 'It is a DLL, so it runs inside another program and does not start by itself.' :
@@ -334,7 +335,7 @@ function reviewEngine() {
       }
       if (quality?.normal_windows_loading_verified !== true) messages.push('Whether it runs on Windows is still unknown.');
     } else if (doc.format === 'pe') {
-      const recovered = list(doc.recovered_sections).length;
+      const recovered = list(doc.recovered_sections).filter(section => section?.retained !== false).length;
       const inside = directLayers(doc);
       const found = inside.filter(layer => layer.executable && layer.status !== 'invalid' && layer.duplicate_of !== 0);
       const programs = new Set(found.map(layer => layer.duplicate_of ?? layer.id)).size;
@@ -427,8 +428,13 @@ function reviewEngine() {
         'The emulator stopped early with an error, so the check could not be finished. Something may be hidden in this file.');
       if (stopped && behaviorFacts(doc).length) messages.push('View report lists what the program did before that.');
     }
+    if (doc.rebuild_incomplete) messages.push('The emulator did not finish rebuilding the program.');
+    if (list(item.warnings ?? doc.warnings).some(w => /output limit|payloads than Peelback keeps/.test(w))) {
+      messages.push('Some files or data did not fit. See Warnings for what was left out.');
+    }
     if (problems.length) messages.push('Some file checks failed. See the file checks below for details.');
     return {heading, messages, partial:output?.[0] === 'Innermost program' ? rebuiltPart : partial,
+      extension:output?.[0] === 'Innermost program' && (final.dll || own?.dll || own?.mapped_dll) ? '.dll' : undefined,
       verifiedPath:output && !failed ? localPath(output[1].path) : null,
       outputKind:output?.[0], saveLabel:output?.[2]};
   }
@@ -447,7 +453,7 @@ function reviewEngine() {
       name:String(layer.name ?? 'Unnamed'), depth:Math.min(validSize(layer.depth) ? layer.depth : 1,8),
       inside:String(layers[layer.parent]?.name ?? ''),
       origin:[layer.origin,layer.run === 'started' && 'started by the loader',layer.run === 'scheduled' && 'set to run later',
-        layer.launch_uncertain && 'may be started by a script']
+        layer.launch_uncertain && 'may be started by the loader']
         .filter(Boolean).map(String).join(', '),
       state:changed.has(layer.path) || changed.has(layer.result?.path) ? 'Could not verify the file' :
         layer.depth_limit ? 'More inside, nesting limit reached' :
@@ -471,6 +477,7 @@ function reviewEngine() {
     for (const backend of list(doc.backends)) {
       const seen = backend?.behavior ?? {};
       for (const command of list(seen.commands)) facts.push(['Started',String(command)]);
+      for (const command of list(seen.starts_not_followed)) facts.push(['Script start not followed',String(command)]);
       for (const command of list(backend?.restarts)) facts.push(['Ran again as',String(command)]);
       for (const process of list(seen.processes)) {
         if (process?.memory_written) facts.push(['Wrote into another process',String(process.name)]);

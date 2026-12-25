@@ -11,6 +11,7 @@ from unittest.mock import patch
 import unpack_child
 import unpack_unicorn
 from unpack import PE
+from unpack_carve import find_pes, load_image
 from unpack_loader import Child
 from unpack_start import Launch, Start
 from unpack_system import WindowsBasics
@@ -29,6 +30,62 @@ class MessageTests(unittest.TestCase):
         yes_no, second, third = 4, 0x100, 0x200
         for style, answer in ((0, 1), (yes_no, 6), (yes_no | second, 7), (3 | third, 2), (2, 5), (0x2134, 7), (second, 1)):
             self.assertEqual(WindowsBasics.api_MessageBox(SimpleNamespace(log=[]), [0, 0, 0, style], False), answer, hex(style))
+
+
+@unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        from tests.test_recovery import PROGRAM
+        self.data, self.pe = PROGRAM, PE.parse(PROGRAM)
+        self.box = Sandbox32(PROGRAM, self.pe, Start.first(PROGRAM, "parent.exe"), unpack_unicorn.BASE_DLL_EXPORTS)
+
+    def test_only_a_complete_copy_can_inherit_a_start_at_its_destination(self):
+        box, child = self.box, Child("child.exe", 50000)
+        process, _ = box._add_child(child)
+        source = box._heap(len(self.data))
+        box.mu.mem_write(source, self.data)
+        base = child.allocate(0, 0x8000)
+        other = child.allocate(0, 0x1000)
+        for size in (2, self.pe.headers_size):
+            self.assertTrue(box._write_child(process, base + 0x1000, source, size, 0))
+            self.assertFalse(any(blob == self.data for _, _, blob, _ in box.collect_children()))
+        self.assertTrue(box._write_child(process, base + 0x1000, source, len(self.data), 0))
+        for address, expected in ((other, None), (base, "uncertain"), (base + 0x1000 + self.pe.entry_rva, True)):
+            box._child_start(child, address)
+            copies = [run for _, _, blob, run in box.collect_children() if blob == self.data]
+            self.assertTrue(copies)
+            self.assertEqual(set(copies), {expected})
+        self.assertTrue(box.api_VirtualFreeEx((process, base, 0, 0x8000)))
+        child.allocate(base, 0x8000)
+        child.write(base + 0x1000, self.data)
+        self.assertIsNone(box.collect_children()[-1][3])
+
+    def test_a_start_past_the_image_does_not_replace_its_entry_point(self):
+        child, base = Child("child.exe", 50000), 0x100000
+        image = load_image(self.data) + bytes(0x1000)
+        child.allocate(base, len(image))
+        child.starts.append(base + self.pe.image_size)
+        for expected in ("uncertain", True):
+            _, _, blob, run = next(self.box._child_payloads(child, base, image))
+            self.assertEqual((run, PE.parse(blob).entry_rva), (expected, self.pe.entry_rva))
+            child.starts.append(base + self.pe.entry_rva)
+
+    def test_a_prefixed_file_survives_reuse_with_its_zero_padding(self):
+        box, data = self.box, b"size" + self.data
+        for kind in ("heap", "virtual", "overwrite"):
+            with self.subTest(kind):
+                address = box._heap(len(data)) if kind == "heap" else box._allocate(len(data))
+                box.mu.mem_write(address, data)
+                if kind == "heap":
+                    self.assertTrue(box._free_heap(address))
+                    self.assertEqual(box._heap(len(data)), address)
+                elif kind == "virtual":
+                    self.assertTrue(box.api_VirtualFree((address, 0, 0x8000)))
+                else:
+                    box.crt_memset((address, 0, len(data)))
+                found = [b.base + off for b in box._payload_blocks() if b.contents
+                         for off, blob, _ in find_pes(b.contents) if blob == self.data]
+                self.assertIn(address + 4, found)
 
 
 @unittest.skipIf(packers.compiler_missing() or unpack_unicorn.unicorn_problem(),

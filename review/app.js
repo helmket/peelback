@@ -646,7 +646,7 @@ function reportsView() {
   const row = rows.get(item.path);
   const doc = row.doc;
   const folder = item.path.slice(0, item.path.lastIndexOf('/') + 1);
-  const {heading, messages, verifiedPath, outputKind, saveLabel, partial} = engine.describeResult(doc,item);
+  const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension} = engine.describeResult(doc,item);
   const header = panel(title(heading),text(messages.join(' ')));
   header.classList.add('outcome');
   if (results.length > 1 && doc.input?.name && doc.input.name !== rows.keys().next().value.split('/')[0]) {
@@ -661,17 +661,17 @@ function reportsView() {
   const actions = el('div','actions output',button('View report', () => previewFile(row,folder),'primary'));
   if (result?.file) {
     const stem = name.replace(programName,'');
-    const extension = programName.exec(result.file.name)?.[0] ?? '.exe';
+    const suffix = extension ?? programName.exec(result.file.name)?.[0] ?? '.exe';
     let filename = result.file.name;
     if (outputKind === 'Section map') filename = stem + '.sections.bin';
     if (outputKind === 'Innermost program') {
       const state = partial ? '.partial' : saveLabel === 'Save inner program' ? '.inner' :
         saveLabel === 'Save rebuilt file' ? '.rebuilt' : '.unpacked';
-      filename = stem + state + extension;
+      filename = stem + state + suffix;
     }
     if (outputKind === 'Analysis image') filename = stem + '.memory.bin';
     if (outputKind === 'Rebuilt file' && (row.bundle || partial)) {
-      filename = stem + (partial ? '.partial' : '.rebuilt') + extension;
+      filename = stem + (partial ? '.partial' : '.rebuilt') + suffix;
     }
     header.append(el('div','result-file',el('strong','',filename),el('span','',size(result.size))));
     actions.append(button(saveLabel, () => download(filename,result.file)));

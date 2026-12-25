@@ -15,7 +15,7 @@ import re
 import struct
 import uuid
 
-from unpack_carve import find_pes, load_image, pe_at, preferred_base
+from unpack_carve import find_pes, load_image, pe_at, preferred_base, program_start
 from unpack_decode import lznt1, xpress, xpress_huffman
 from unpack_desktop import FIRST_THREAD, REGISTRY, SYSTEM_PROGRAMS, VM_NAMES, WINDOWS_FILES
 from unpack_formats import FormatError
@@ -135,6 +135,8 @@ class CRuntime:
     def crt_realloc(self, a):
         if not a[0]:
             return self._heap(a[1])
+        if 0 < a[1] < self._block_size(a[0], 0):
+            self._last_contents(a[0], self._block_size(a[0], 0))
         moved = self._grow(a[0], a[1]) if a[1] else 0
         if moved and moved != a[0] or not a[1]:
             self._free_heap(a[0])
@@ -182,9 +184,10 @@ class CRuntime:
 
     def _fill(self, address, value, size):
         """Fill guest memory piece by piece. A size far past the end faults there and costs the host nothing."""
+        self._last_contents(address, size)
         piece = bytes([value & 0xFF]) * min(size, 1 << 20)
         for offset in range(0, size, 1 << 20):
-            self._write_guest_memory(address + offset, piece[:size - offset])
+            self._write_guest_memory(address + offset, piece[:size - offset], save=False)
 
     def crt_memset(self, a):
         self._fill(a[0], a[1], a[2])
@@ -1935,6 +1938,7 @@ class Child:
         self.available = available
         self.written = False
         self.starts = []
+        self.code_started = False
         self.exit_code = None
         self.first_thread = {"entry": entry, "suspend_count": 0, "started": True, "apcs": []}
         self.launch = None  # The command line and the program that run once a suspended process is resumed.
@@ -2037,6 +2041,7 @@ class ChildProcesses:
 
     def _child_start(self, child, address, how="remote thread"):
         self.log.append(f"{child.name}: {how} at {address:#x}")
+        child.code_started = True
         child.starts.append(address)
 
     def _new_child_thread(self, child, entry, suspended):
@@ -2224,14 +2229,13 @@ class ChildProcesses:
         self._w32(a[1], self._child_exit_code(self._child(a[0])))
         return 1
 
-    def _capture(self, child, address):
-        """Keep the payload file the sample is about to copy into another process."""
-        if len(self.captured) >= MAX_CAPTURED or bytes(self.mu.mem_read(address, 2)) != b"MZ":
+    def _capture(self, child, address, data):
+        """Keep only complete programs in successful writes, tied to their destination."""
+        if len(self.captured) >= MAX_CAPTURED:
             return
-        end = next((end for start, end, _ in self.mu.mem_regions() if start <= address <= end), address)
-        found = pe_at(bytes(self.mu.mem_read(address, min(end + 1 - address, 32 * 1024 * 1024))))
-        if found and all(found[0] != item[2] for item in self.captured):
-            self._keep_child_payloads(((f"written to {child.name}", address, found[0], child),))
+        found = pe_at(data, image_base=address, complete=True)
+        if found and not any(run == (child, address) and blob == found[0] for _, _, blob, run in self.captured):
+            self._keep_child_payloads(((f"written to {child.name}", address, found[0], (child, address)),))
 
     def _write_child(self, handle, address, source, size, written, patch_code=False):
         child = self._child(handle)
@@ -2242,10 +2246,10 @@ class ChildProcesses:
         if child is None:
             self._write_guest_memory(address, data)
         else:
-            if data[:2] == b"MZ":
-                self._capture(child, source)
             if data and not child.write(address, data):
                 return False
+            if data[:2] == b"MZ":
+                self._capture(child, address, data)
             base = child._find(address)
             view = child.shared.get(base)
             if data and view is not None:
@@ -2332,9 +2336,7 @@ class ChildProcesses:
             return self.win32.fail(87)
         if region is None or address in child.shared:
             return self.win32.fail(487)
-        if child.written:
-            self._keep_child_payloads(self._child_payloads(child, address, region))
-        del child.regions[address]
+        self._unmap_child(child, address)
         return 1
 
     def nt_FreeVirtualMemory(self, a):
@@ -2532,7 +2534,7 @@ class ChildProcesses:
         entry = struct.unpack_from("<I", item["data"], struct.unpack_from("<I", item["data"], 0x3C)[0] + 40)[0]
         child = Child(name, self._new_id(), load_image(item["data"]), base, base + entry, self.PEB, self.PTR)
         if len(self.captured) < MAX_CAPTURED:
-            self._keep_child_payloads((("behind a new process", name, item["data"], child),))
+            self._keep_child_payloads((("behind a new process", name, item["data"], (child, base)),))
         self.log.append(f"Process {name!r} made from a section")
         self._wp(a[0], self._add_child(child)[0])
         return 0
@@ -2594,6 +2596,13 @@ class ChildProcesses:
             return False
         if child.written or base in child.shared:
             self._keep_child_payloads(self._child_payloads(child, base, child.read(base, len(child.regions[base]))))
+        # Freeze evidence before another allocation can take the same addresses.
+        end = base + len(child.regions[base])
+        for index, item in enumerate(self.captured):
+            target = item[3]
+            if isinstance(target, tuple) and target[0] is child and base <= target[1] < end:
+                self.captured[index] = self._resolve_copy(item)
+        child.starts = [s for s in child.starts if not base <= s < end]
         view = child.shared.pop(base, None)
         if view is not None:
             view["pages"].sync()
@@ -2644,7 +2653,8 @@ class ChildProcesses:
         """What the sample did to other processes and to the disk, for the report."""
         found = {
             "commands": self.commands,
-            "processes": [{"name": child.name, "memory_written": child.written, "code_started": bool(child.starts)}
+            "starts_not_followed": [line for line, _ in self.win32.unresolved_launches[:16]],
+            "processes": [{"name": child.name, "memory_written": child.written, "code_started": child.code_started}
                           for child in self.children.values()],
             "files_written": [{"path": file["path"], "size": len(file["data"])} for file in self._changed_files()
                               if file["data"] != file.get("known")][:64],
@@ -2653,12 +2663,20 @@ class ChildProcesses:
         }
         return {name: items for name, items in found.items() if items}
 
+    def _resolve_copy(self, item):
+        origin, address, blob, target = item
+        if not isinstance(target, tuple):
+            return item
+        child, destination = target
+        base = child._find(destination)
+        starts = [s for s in child.starts if base <= s < base + len(child.regions[base])]
+        return origin, address, blob, program_start(starts, destination, blob)[0]
+
     def collect_children(self):
         """Payloads that left the process, as (origin, address or file name, bytes, whether it was started or scheduled)."""
         for pages in list(self.section_pages.values()):
             pages.sync()
-        payloads = [(origin, address, blob, started is True or bool(getattr(started, "starts", ())))
-                    for origin, address, blob, started in self.captured]
+        payloads = [self._resolve_copy(item) for item in self.captured]
         for child in self.children.values():
             child.written |= bool(child.shared)
             if not child.written:
@@ -2674,19 +2692,22 @@ class ChildProcesses:
     def _child_payloads(self, child, base, data):
         if base == child.peb or not data.rstrip(b"\0"):
             return
-        start = next((s for s in (*child.starts, child.entry) if base <= s < base + len(data)), None)
-        started = any(base <= s < base + len(data) for s in child.starts)
-        loaded = pe_at(data, 0, start - base if start is not None else None, base)
-        if loaded and loaded[2] == "loaded image":
-            if base != child.base or data != self.initial:
-                yield f"process image in {child.name}", base, loaded[0], started
-            return
+        starts = [s for s in child.starts if base <= s < base + len(data)]
         found = False
-        for offset, blob, _ in find_pes(data, address=base):
+        for offset, blob, layout in find_pes(data, address=base):
             found = True
-            yield f"memory of {child.name}", base + offset, blob, started
-        if not found and start is not None and base != child.base:
-            yield f"code injected into {child.name}", start, data.rstrip(b"\0"), started
+            address = base + offset
+            run, entry = program_start(starts, address, blob)
+            if layout == "loaded image":
+                if address == child.base and data == self.initial:
+                    continue
+                if entry is not None:
+                    blob = pe_at(data, offset, entry, address, mapped=True)[0]
+                yield f"process image in {child.name}", address, blob, run
+            else:
+                yield f"memory of {child.name}", address, blob, run
+        if not found and base != child.base and (starts or base <= child.entry < base + len(data)):
+            yield f"code injected into {child.name}", starts[0] if starts else child.entry, data.rstrip(b"\0"), True if starts else None
 
     def _keep_child_payloads(self, payloads):
         used = sum(len(item[2]) for item in self.captured)

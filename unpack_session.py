@@ -91,14 +91,8 @@ def external_inputs(opts):
 def sources():
     # Archive only project sources, never a sample, local configuration or an
     # arbitrary script found next to the user's input.
-    names = ("unpack.py", "requirements.txt", "unpack_backends.py", "unpack_callbacks.py", "unpack_carve.py", "unpack_child.py",
-             "unpack_decode.py", "unpack_diff.py", "unpack_dotnet.py", "unpack_formats.py", "unpack_guest.py",
-             "unpack_iat.py", "unpack_integrity.py", "unpack_loader.py", "unpack_loader64.py", "unpack_memory.py",
-             "unpack_native.py", "unpack_network.py", "unpack_oep.py", "unpack_pipes.py",
-             "unpack_resources.py", "unpack_session.py", "unpack_start.py", "unpack_system.py", "unpack_triage.py",
-             "unpack_unicorn.py", "unpack_unicorn_ext.py", "unpack_waits.py", "unpack_win32io.py", "unpack_win32ui.py", "unpack_wincrypt.py",
-             "unpack_wrappers.py", "unpack_x64seh.py", "unpack_x86.py", "unpack_yara.py",
-             "data/winapi-x86.json.gz", "rules/anti_debug_crypto.yar", "rules/byovd.yar", "rules/packers.yar")
+    names = (*sorted(path.name for path in ROOT.glob("unpack*.py")), "requirements.txt", "data/winapi-x86.json.gz",
+             "rules/anti_debug_crypto.yar", "rules/byovd.yar", "rules/packers.yar")
     return {name: (ROOT / name).read_bytes() for name in names}
 
 

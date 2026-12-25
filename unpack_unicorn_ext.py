@@ -11,7 +11,7 @@ import struct
 import time
 
 from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_stand_in, pe_at
-from unpack_start import RUN_RANK
+from unpack_start import RUN_RANK, WRITTEN_TO
 
 
 HOST_DEADLINE = ContextVar("host_deadline", default=None)
@@ -138,6 +138,9 @@ MAX_COPIES = 16
 MAX_DUMPS = 16  # For executables, and once more for everything else.
 MAX_REGION = 32 * 1024 * 1024
 MAX_DUMP_BYTES = 128 * 1024 * 1024
+ATOMIC_DIR = ".peelback-write"
+PAYLOAD_RANK = {**RUN_RANK, "uncertain": 1.5}
+RUN_FIELDS = {"started": "started", "scheduled": "scheduled", "uncertain": "launch_uncertain"}
 
 
 def payload_record(blob, va, kind, origin, run, digest, index):
@@ -148,18 +151,54 @@ def payload_record(blob, va, kind, origin, run, digest, index):
         stem, extension = ("payload", "dll" if is_dll(blob) else "exe") if kind == "pe" else ("shellcode", "bin")
         name = f"dumped/{stem}-{index}-{va:x}.{extension}"
     return {"path": name, "va": va if isinstance(va, int) else None, "size": len(blob), "sha256": digest,
-            "kind": kind, "origin": origin, **({run: True} if run in ("started", "scheduled") else {})}
+            "kind": kind, "origin": origin, **({RUN_FIELDS[run]: True} if run in RUN_FIELDS else {})}
+
+
+def payload_rank(item):
+    return next((PAYLOAD_RANK[run] for run, field in RUN_FIELDS.items() if item.get(field)), 0)
+
+
+def merge_payload_record(prior, item):
+    origins = dict.fromkeys([prior["origin"], *prior.get("copies", ()), item["origin"], *item.get("copies", ())])
+    path = prior["path"]
+    merged = dict(item if payload_rank(item) > payload_rank(prior) else prior, path=path)
+    merged.pop("copies", None)
+    del origins[merged["origin"]]
+    if origins:
+        merged["copies"] = list(origins)[:MAX_COPIES]
+    return merged
+
+
+def without_replaced_files(item, replaced):
+    """Drop obsolete copies unless their bytes were started or scheduled."""
+    if payload_rank(item) >= RUN_RANK["scheduled"]:
+        return item
+    origins = [item["origin"], *item.get("copies", ())]
+    kept = [origin for origin in origins if not origin.startswith(WRITTEN_TO) or origin.casefold() not in replaced]
+    if kept == origins:
+        return item
+    if not kept:
+        return None
+    origin, *copies = kept
+    item = dict(item, origin=origin, copies=copies)
+    if origin != origins[0]:
+        item.pop("launch_uncertain", None)
+    return item
 
 
 def atomic_write(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".part")
+    temporary = path.parent / ATOMIC_DIR / path.name
+    temporary.parent.mkdir(parents=True, exist_ok=True)
     temporary.write_bytes(data)
     temporary.replace(path)
+    try:
+        temporary.parent.rmdir()
+    except OSError:
+        pass
 
 
 class PayloadJournal:
-    """Publish recovery records only after their bytes are on disk."""
+    """What a run has saved so far, for when it does not finish. A record is published after its file is on disk."""
 
     def __init__(self, folder, arch, command):
         self.folder = folder
@@ -168,55 +207,63 @@ class PayloadJournal:
         self.items = {}
         self.missed = 0
         self.launches = []
+        self.progress = {}
+        self.carved = []
 
-    def add(self, captured, launches=()):
-        changed = False
-        evicted = []
+    def add(self, captured, launches=(), replace_files=False):
+        """Keep each payload once. With replace_files, the files in `captured` are what their paths hold now,
+        and earlier contents of those paths only stay when they were started or scheduled."""
+        changed = bool(launches and launches != self.launches)
+        if changed:
+            self.launches = launches
         for origin, address, blob, run in captured:
-            if not blob or is_stand_in(blob):
-                continue
+            if not blob or blob.count(0) == len(blob) or is_stand_in(blob):
+                continue  # A file that is wiped before it is deleted holds no new payload.
             run = "started" if run is True else run or None
             digest = sha256(blob).hexdigest()
             kind = "pe" if blob[:2] == b"MZ" else "file" if isinstance(address, str) else "shellcode"
             old = self.items.get(digest)
+            item = payload_record(blob, address, kind, origin, run, digest, "early-" + digest)
+            rows = dict(self.items)
+            if replace_files:
+                replaced = {origin.casefold()}
+                for key, row in self.items.items():
+                    if key != digest:
+                        remaining = without_replaced_files(row, replaced)
+                        if remaining is None:
+                            del rows[key]
+                        else:
+                            rows[key] = remaining
+            rows[digest] = merge_payload_record(old, item) if old else item
+            if rows == self.items:
+                continue
+            kept, size, counts = {}, 0, {True: 0, False: 0}
+            for row in sorted(rows.values(), key=lambda row: -payload_rank(row)):
+                is_pe = row["kind"] == "pe"
+                if counts[is_pe] < MAX_DUMPS and size + row["size"] <= MAX_DUMP_BYTES:
+                    counts[is_pe] += 1
+                    size += row["size"]
+                    kept[row["sha256"]] = row
+            if digest not in kept:
+                self.missed += 1
+                changed = True
+                continue
             if old is None:
-                item = payload_record(blob, address, kind, origin, run, digest, "early-" + digest)
-                ordered = sorted([*self.items.values(), item], key=lambda row: (not row.get("started"), not row.get("scheduled")))
-                kept, size, counts = {}, 0, {True: 0, False: 0}
-                for row in ordered:
-                    is_pe = row["kind"] == "pe"
-                    if counts[is_pe] < MAX_DUMPS and size + row["size"] <= MAX_DUMP_BYTES:
-                        counts[is_pe] += 1
-                        size += row["size"]
-                        kept[row["sha256"]] = row
-                if digest not in kept:
-                    self.missed += 1
-                    changed = True
-                    continue
                 atomic_write(self.folder / item["path"], blob)
-                removed = [old for key, old in self.items.items() if key not in kept]
-                evicted.extend(removed)
-                self.missed += len(removed)
-                self.items = kept
-                changed = True
-            elif run in ("started", "scheduled") and not old.get("started") and not old.get(run):
-                old.pop("scheduled", None)
-                if origin != old["origin"]:
-                    old["copies"] = [old["origin"]]
-                old.update({run: True, "origin": origin})
-                changed = True
-        if launches and launches != self.launches:
-            self.launches = launches
-            changed = True
+            removed = [row for key, row in self.items.items() if key not in kept]
+            self.items, self.missed = kept, self.missed + len(rows) - len(kept)
+            self.publish()
+            changed = False
+            for row in removed:
+                (self.folder / row["path"]).unlink(missing_ok=True)
         if changed:
             self.publish()
-            for item in evicted:
-                if item["sha256"] not in self.items:
-                    (self.folder / item["path"]).unlink(missing_ok=True)
 
     def publish(self, details=None):
+        """Replace the one record of the run."""
+        self.progress.update(details or {})
         record = {"arch": self.arch, "command": self.command, "started_files": self.launches, "payloads_left_out": self.missed,
-                  "dumped_payloads": list(self.items.values()), **(details or {})}
+                  "dumped_payloads": list(self.items.values()), **self.progress}
         atomic_write(self.folder / "evidence.json", json.dumps(record).encode("utf-8"))
 
 
@@ -235,7 +282,7 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
     """Dump PE images and executed shellcode from memory the sample allocated.
 
     `blocks` are the allocations of the sample, with the last contents of those that it freed.
-    `captured` lists (origin, address, bytes, whether it was started or scheduled) for payloads seen on their way out, with
+    `captured` lists (origin, address, bytes, launch evidence) for payloads seen on their way out, with
     a file name instead of an address for files.
     `others` lists (label, address, size, bytes at load time) for the heap, the stack and the image itself.
     Returns the saved payloads and the number of payloads left out.
@@ -251,7 +298,7 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
         run = "started" if started is True else started or None
         if item is not None:
             item["copies"].append(origin)
-            if RUN_RANK[run] > RUN_RANK[item["run"]]:
+            if PAYLOAD_RANK[run] > PAYLOAD_RANK[item["run"]]:
                 # The copy that runs tells where the program is and what it gets.
                 item["copies"][-1] = item["origin"]
                 item.update(va=va, kind=kind, origin=origin, run=run)
@@ -260,7 +307,7 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
         held += len(blob)
         # A sample can release any number of files. What it started matters most, and then what came first.
         while held > MAX_DUMP_BYTES:
-            last = min(reversed(found), key=lambda key: RUN_RANK[found[key]["run"]])
+            last = min(reversed(found), key=lambda key: PAYLOAD_RANK[found[key]["run"]])
             held -= len(found.pop(last)["blob"])
             missed += 1
 
@@ -306,26 +353,34 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
                 continue
             add(blob, base + offset, "pe", f"{layout} {label}")
 
-    dumped, count = [], {True: 0, False: 0}
-    for digest, item in sorted(found.items(), key=lambda pair: -RUN_RANK[pair[1]["run"]]):
+    dumped = journal.carved if journal is not None else []
+    saved = {item["sha256"] for item in dumped}
+    count = {True: sum(item["kind"] == "pe" for item in dumped)}
+    count[False] = len(dumped) - count[True]
+    for digest, item in sorted(found.items(), key=lambda pair: -PAYLOAD_RANK[pair[1]["run"]]):
+        if digest in saved:
+            continue
         blob, va, kind = item["blob"], item["va"], item["kind"]
         if count[kind == "pe"] >= MAX_DUMPS:
             missed += 1
             continue
         count[kind == "pe"] += 1
         record = payload_record(blob, va, kind, item["origin"], item["run"], digest, f"{len(dumped):02d}")
+        copies = list(dict.fromkeys(origin for origin in item["copies"] if origin != item["origin"]))
+        if copies:
+            record["copies"] = copies[:MAX_COPIES]
         path = destination / record["path"]
         prior = journal.items.get(digest) if journal is not None else None
-        if prior and not path.exists():
+        if prior and (journal.folder / prior["path"]).is_file():
             path.parent.mkdir(parents=True, exist_ok=True)
             os.link(journal.folder / prior["path"], path)
         else:
             atomic_write(path, blob)
-        if item["copies"]:
-            record["copies"] = item["copies"][:MAX_COPIES]
         dumped.append(record)
         if journal is not None:
-            atomic_write(destination / "carved.json", json.dumps({"dumped_payloads": dumped}).encode("utf-8"))
+            journal.publish({"carved_payloads": dumped})
+    if journal is not None:
+        journal.publish({"carved_payloads": dumped, "carving_complete": True, "carving_missed": missed})
     return dumped, missed
 
 

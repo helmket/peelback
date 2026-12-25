@@ -19,8 +19,8 @@ from unittest.mock import patch
 import zipfile
 
 from review import serve, worker
-from test_cli import pe_fixture
-from test_executables import bundle
+from tests.test_cli import pe_fixture
+from tests.test_executables import bundle
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ["docker", "compose", "--project-directory", str(ROOT)]

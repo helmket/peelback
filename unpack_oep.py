@@ -12,7 +12,7 @@ import re
 import struct
 import time
 
-from unpack_carve import pe_at, restore_signatures, wrap_image
+from unpack_carve import image_identity, pe_at, restore_signatures, wrap_image
 from unpack_formats import FormatError
 from unpack_iat import rebuild_with_imports
 from unpack_start import Launch, RUN_RANK, Start, WRITTEN_TO
@@ -131,7 +131,11 @@ def recover_run(box, execute, destination, started, deadline=None):
             return default
 
     def saved_payloads():
-        return [(origin, va, blob, ran is True or bool(getattr(ran, "starts", None))) for origin, va, blob, ran in box.captured]
+        found = []
+        for item in box.captured:
+            origin, va, blob, ran = attempt(box._resolve_copy, item, default=(*item[:3], None))
+            found.append((origin, va, blob, ran))
+        return found
 
     def saved_files():
         # Reading another process can fail before collect_children gets to the files.
@@ -139,8 +143,16 @@ def recover_run(box, execute, destination, started, deadline=None):
                  max((launch.run for launch in file.get("launches", ())), key=RUN_RANK.get, default=None))
                 for file in box._changed_files()]
 
-    def checkpoint(captured, launches=()):
-        attempt(journal.add, captured, launches)
+    def checkpoint(captured, launches=(), replace_files=False):
+        attempt(journal.add, captured, launches, replace_files)
+
+    def lost_starts(captured):
+        """Memory that was started and that a later write, or a fault, took out of the final collection."""
+        held = {(origin, va, image_identity(blob)) for origin, va, blob, _ in captured}
+        saved = ((item, (journal.folder / item["path"]).read_bytes()) for item in journal.items.values()
+                 if item.get("started") and item["va"] is not None)
+        return [(item["origin"], item["va"], blob, True) for item, blob in saved
+                if (item["origin"], item["va"], image_identity(blob)) not in held]
 
     note_started = box.win32.note_started
 
@@ -157,9 +169,12 @@ def recover_run(box, execute, destination, started, deadline=None):
         return rebuild_with_imports(mapped, pe, oep_rva, box.known_apis(), trace=box.trace_pointer,
                                     original=box.data, trace_exit=None if wide else box.trace_exit)
 
+    def describe(name, blob):
+        return {"name": name, "size": len(blob), "sha256": sha256(blob).hexdigest()}
+
     def save(name, blob):
         unpack_unicorn_ext.atomic_write(destination / name, blob)
-        artifacts.append({"name": name, "size": len(blob), "sha256": sha256(blob).hexdigest()})
+        artifacts.append(describe(name, blob))
         return blob
 
     def save_log():
@@ -191,7 +206,8 @@ def recover_run(box, execute, destination, started, deadline=None):
     if captured is None:
         captured = attempt(saved_payloads, default=[])
         captured.extend(attempt(saved_files, default=[]))
-    attempt(journal.publish, {"started_files": attempt(box.started_files, default=[]),
+    captured = captured + attempt(lost_starts, captured, default=[])
+    attempt(journal.publish, {"artifacts": artifacts, "started_files": attempt(box.started_files, default=[]),
                               "behavior": attempt(box.behavior, default={})})
     hits = box.dyn_exec_hits if wide else box.dyn_exec
     carved = attempt(unpack_unicorn_ext.carve_dynamic_payloads, box.mu, box._payload_blocks(), hits, destination,
@@ -247,15 +263,19 @@ def recover_run(box, execute, destination, started, deadline=None):
     oep_rva = box.oep - box.base if box.oep is not None else None
     if wide and oep_rva is None and any(any(mapped[s.rva:s.rva + min(s.virtual_size, 0x10000)]) for s in pe.missing_sections):
         oep_rva = pe.entry_rva
-    rebuilt, iat = None, {"entries": 0, "dlls": 0}
-    if mapped and oep_rva is not None and attempt(save, "unpacked.bin", mapped) is not None:
+    rebuilt, iat, image_saved = None, {"entries": 0, "dlls": 0}, False
+    if mapped and oep_rva is not None:
+        # The record comes with the image, so that a death while rebuilding still leaves an image to offer.
+        attempt(journal.publish, {"oep": oep_rva, "oep_reason": box.oep_reason,
+                                  "artifacts": [*artifacts, describe("unpacked.bin", mapped)]})
+        image_saved = attempt(save, "unpacked.bin", mapped) is not None
+    if image_saved:
         rebuilt, iat = attempt(rebuild, default=(None, iat))
         if rebuilt is not None:
             rebuilt = attempt(save, "rebuilt.exe", rebuilt)
             if rebuilt is not None:
-                record = {"rebuilt": True, "oep": oep_rva, "artifacts": artifacts}
-                attempt(unpack_unicorn_ext.atomic_write, destination / "rebuilt.json", json.dumps(record).encode("utf-8"))
-    if rebuilt is None and not dumped:
+                attempt(journal.publish, {"rebuilt": True, "artifacts": artifacts})
+    if rebuilt is None and not dumped and not image_saved:
         attempt(save_log)
         if details.get("ended") == "time":
             message = "Unicorn emulation reached its time limit"
@@ -360,7 +380,7 @@ class EntryWatch:
             except Exception as exc:
                 self._model_failed(how, exc)
             else:
-                self.checkpoint_payloads(item for item in captured if item[3] is True)
+                self.checkpoint_payloads(item for item in captured if item[3])
 
     def _close_file(self, handle):
         file = self.win32.files.get(handle)
@@ -369,7 +389,7 @@ class EntryWatch:
             item = self.win32.created(file["name"])
             if item and item["data"] and item["data"] != item.get("known"):
                 path = item["path"]
-                self.checkpoint_payloads([(WRITTEN_TO + path, ntpath.basename(path), item["data"], None)])
+                self.checkpoint_payloads([(WRITTEN_TO + path, ntpath.basename(path), item["data"], None)], replace_files=True)
         return closed
 
     def _watch_module(self, address):

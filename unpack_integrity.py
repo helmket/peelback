@@ -60,7 +60,7 @@ def references(report):
         return
     for key in ("input", "analysis_image", "rebuilt_pe", "section_map", "final_result"):
         item = report.get(key)
-        if item and item.get("path") and (key != "input" or item.get("sha256")):
+        if item and item.get("retained") is not False and item.get("path") and (key != "input" or item.get("sha256")):
             yield item
     for key in ("recovered_sections", "layers", "embedded_pe", "gzip_resources", "qml", "drivers", "annotations"):
         for item in report.get(key, ()):
@@ -109,10 +109,12 @@ class IntegrityError(Exception):
 def assess_report(root, report):
     """Check original artifact references before taking the final folder snapshot."""
     seen = {}
+    verified = set()
     matched = 0
     for item in references(report):
         try:
             check_file(root, item, seen)
+            verified.add(id(item))
             matched += 1
         except (OSError, ValueError, KeyError, RuntimeError) as exc:
             raise IntegrityError(f"Integrity check failed for {item.get('path')}: {exc}") from exc
@@ -122,8 +124,9 @@ def assess_report(root, report):
         return
     quality = report.setdefault("reconstruction_quality", {})
     criteria = {
-        "rebuilt_file_matches": bool(report.get("rebuilt_pe")),
-        "all_sections_match": bool(sections) and not report.get("sections_without_file_data"),
+        "rebuilt_file_matches": id(report.get("rebuilt_pe")) in verified,
+        "all_sections_match": bool(sections) and not report.get("sections_without_file_data") and
+                              all(id(section) in verified for section in sections),
         "complete_imports": quality.get("imports", {}).get("complete") is True,
         "relocation_test": quality.get("image_base", {}).get("relocation_round_trip_verified") is True,
         "windows_load_test": quality.get("normal_windows_loading_verified") is True,
