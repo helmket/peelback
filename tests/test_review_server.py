@@ -59,6 +59,7 @@ class Server:
             client.close()
 
 
+@unittest.skipIf(os.name == "nt", "both ends of the queue only run in Linux containers")
 class QueueTests(unittest.TestCase):
     """The web side and the worker side of the queue, run on the host with a temporary folder."""
 

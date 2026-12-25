@@ -676,7 +676,7 @@ static void native(void)
 
     CHECK(!((NTSTATUS (NTAPI *)(void *))find("NtQuerySystemTime"))(&now[0]) && now[0] >> 32 > 0x01D00000);
     CHECK(!((NTSTATUS (NTAPI *)(void *, void *))find("NtQueryPerformanceCounter"))(&now[0], &now[1]) && now[1]);
-    CHECK(!((Handles)find("NtCreateMutant"))(&both[0], MUTEX_ALL_ACCESS, NULL, FALSE, 0));
+    CHECK(!((NTSTATUS (NTAPI *)(HANDLE *, ULONG, void *, BOOLEAN))find("NtCreateMutant"))(&both[0], MUTEX_ALL_ACCESS, NULL, FALSE));
     CHECK(!((Handles)find("NtCreateSemaphore"))(&both[1], SEMAPHORE_ALL_ACCESS, NULL, 0, 5));
     limit.QuadPart = -100000;
     CHECK(((NTSTATUS (NTAPI *)(ULONG, HANDLE *, int, BOOLEAN, LARGE_INTEGER *))find("NtWaitForMultipleObjects"))(
