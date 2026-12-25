@@ -1,3 +1,4 @@
+import os
 import contextlib
 import gzip
 from hashlib import sha256
@@ -14,9 +15,11 @@ from zipfile import ZipFile
 import unpack
 import unpack_integrity
 from unpack_diff import diff_bytes
+# These tests run the internal CLI on the host with synthetic fixtures only.
+os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
 
-CLI = Path(__file__).resolve().parents[1] / "peelback.py"
+CLI = Path(__file__).resolve().parents[1] / "unpack.py"
 
 
 class SessionTests(unittest.TestCase):
@@ -48,7 +51,7 @@ class SessionTests(unittest.TestCase):
         session = json.loads(saved)
         self.assertEqual(session["options"]["xor_key"], [42, 43])
         with ZipFile(self.first / "scripts.zip") as archive:
-            self.assertIn("peelback.py", archive.namelist())
+            self.assertIn("unpack.py", archive.namelist())
             self.assertNotIn(self.input.name, archive.namelist())
             self.assertEqual(session["sources"], {
                 name: sha256(archive.read(name)).hexdigest() for name in archive.namelist()})
@@ -87,7 +90,7 @@ class SessionTests(unittest.TestCase):
             write(root, *args)
             (root / "summary.md").write_bytes(b"changed")
 
-        with patch.object(sys, "argv", ["peelback.py", str(self.input), "-o", str(self.first)]), \
+        with patch.object(sys, "argv", ["unpack.py", str(self.input), "-o", str(self.first)]), \
                 patch.object(unpack_integrity, "write_index", corrupt), \
                 contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
             unpack.main()

@@ -1,0 +1,319 @@
+import datetime
+import struct
+import unittest
+from unittest.mock import patch
+
+import unpack_unicorn
+import unpack_win32io
+from unpack import dump_regions, PE, Section
+from unpack_desktop import REGISTRY, Desktop
+from unpack_loader import ChildProcesses, DroppedFiles
+from unpack_pipes import BROKEN_PIPE, IO_INCOMPLETE, IO_PENDING, Pipes
+from unpack_start import Launch, Start, script_commands
+from unpack_waits import Waits
+
+
+BUFFER = 0x10000
+
+
+class SystemModelTests(unittest.TestCase):
+    """Version, clock, locale and lock models shared by the x86 and x64 emulators."""
+
+    def setUp(self):
+        if unpack_unicorn.unicorn_problem():
+            self.skipTest("unicorn package not installed")
+        from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
+        self.mu = Uc(UC_ARCH_X86, UC_MODE_64)
+        self.mu.mem_map(BUFFER, 0x10000)
+        self.io = unpack_win32io.Win32IO(self.mu, 8, Start.first(b"", "sample.exe"), 0x140000000, {})
+
+    def read(self, size, address=BUFFER):
+        return bytes(self.mu.mem_read(address, size))
+
+    def write_text(self, text, address, wide=True):
+        self.mu.mem_write(address, text.encode("utf-16le" if wide else "cp1252") + bytes(2 if wide else 1))
+
+    def test_local_time_follows_the_emulated_clock(self):
+        self.io.clock = lambda: 0
+        self.io.handle("GetLocalTime", [BUFFER])
+        first = struct.unpack("<8H", self.read(16))
+        self.io.clock = lambda: 61000
+        self.io.handle("GetLocalTime", [BUFFER])
+        later = struct.unpack("<8H", self.read(16))
+        start = datetime.datetime(1601, 1, 1) + datetime.timedelta(
+            microseconds=unpack_win32io.FILETIME_BASE // 10)
+        self.assertEqual(first[:2] + first[3:7], (start.year, start.month, start.day, start.hour,
+                                                  start.minute, start.second))
+        self.assertEqual(first[2], (start.weekday() + 1) % 7)
+        self.assertEqual(later[6], (first[6] + 1) % 60)
+        self.io.handle("GetSystemTimeAsFileTime", [BUFFER])
+        self.assertEqual(struct.unpack("<Q", self.read(8))[0], unpack_win32io.FILETIME_BASE + 610000000)
+
+    def test_version_matches_the_peb_profile(self):
+        self.assertEqual(self.io.handle("GetVersion", []), 19045 << 16 | 10)
+        self.mu.mem_write(BUFFER, struct.pack("<I", 284) + b"\xcc" * 280)
+        self.assertEqual(self.io.handle("GetVersionExW", [BUFFER]), 1)
+        self.assertEqual(struct.unpack("<5I", self.read(20)), (284, 10, 0, 19045, 2))
+        self.assertEqual(self.read(2, BUFFER + 20), b"\0\0")
+        self.assertEqual(struct.unpack("<HHHB", self.read(7, BUFFER + 276)), (0, 0, 0x100, 1))
+        self.mu.mem_write(BUFFER, struct.pack("<I", 100))
+        self.assertEqual(self.io.handle("GetVersionExA", [BUFFER]), 0)
+        self.assertEqual(self.io.last_error, 122)
+
+    def test_locale_queries(self):
+        self.assertEqual(self.io.handle("GetLocaleInfoW", [0x409, 0x0E, 0, 0]), 2)
+        self.assertEqual(self.io.handle("GetLocaleInfoW", [0x400, 0x1F, BUFFER, 64]), 9)
+        self.assertEqual(self.read(18).decode("utf-16le"), "M/d/yyyy\0")
+        self.assertEqual(self.io.handle("GetLocaleInfoA", [0x409, 0x44, BUFFER, 64]), 4)
+        self.assertEqual(self.read(4), b"Jan\0")
+        self.assertEqual(self.io.handle("GetLocaleInfoW", [0x409, 0x20000000 | 0x100C, BUFFER, 2]), 2)
+        self.assertEqual(struct.unpack("<I", self.read(4))[0], 6)
+        self.assertEqual(self.io.handle("GetLocaleInfoW", [0x409, 0x1F, BUFFER, 3]), 0)
+        self.assertEqual(self.io.last_error, 122)
+        self.assertEqual(self.io.handle("GetLocaleInfoW", [0x409, 0x7777, BUFFER, 64]), 0)
+        self.assertEqual(self.io.last_error, 1004)
+        self.assertEqual(self.io.handle("GetACP", []), 1252)
+        self.assertEqual(self.io.handle("GetCPInfo", [0, BUFFER]), 1)
+        self.assertEqual(self.read(6), struct.pack("<I", 1) + b"?\0")
+
+    def test_compare_string(self):
+        self.write_text("Alpha", BUFFER)
+        self.write_text("alpha", BUFFER + 0x100)
+        args = [0x409, 0, BUFFER, 0xFFFFFFFF, BUFFER + 0x100, 0xFFFFFFFF]
+        self.assertEqual(self.io.handle("CompareStringW", args), 1)
+        args[1] = 1  # NORM_IGNORECASE
+        self.assertEqual(self.io.handle("CompareStringW", args), 2)
+        self.assertEqual(self.io.handle("CompareStringW", [0x409, 1, BUFFER, 3, BUFFER + 0x100, 5]), 1)
+
+    def test_console_state_follows_the_subsystem(self):
+        self.assertEqual(self.io.handle("GetStdHandle", [0xFFFFFFF5]), 0)
+        self.assertEqual(self.io.handle("GetConsoleCP", []), 0)
+        self.io.console = True
+        self.assertNotEqual(self.io.handle("GetStdHandle", [0xFFFFFFF5]), 0)
+        self.assertEqual(self.io.handle("GetConsoleOutputCP", []), 437)
+        self.assertEqual(self.io.handle("GetStdHandle", [5]), 0xFFFFFFFFFFFFFFFF)
+
+    def test_console_output_is_kept_and_devices_are_not_files(self):
+        self.io.console = True
+        console = self.io.handle("GetStdHandle", [0xFFFFFFF5])
+        self.write_text("one ", BUFFER)
+        self.assertEqual(self.io.handle("WriteConsoleW", [console, BUFFER, 4, BUFFER + 64, 0]), 1)
+        self.assertEqual(struct.unpack("<I", self.read(4, BUFFER + 64))[0], 4)
+        self.write_text("two", BUFFER, wide=False)
+        self.assertEqual(self.io.handle("WriteFile", [console, BUFFER, 3, BUFFER + 64, 0]), 1)
+        self.assertEqual(self.io.printed, "one two")
+
+        files = DroppedFiles()
+        files.win32, files._handle = self.io, lambda: 0x700
+        self.assertEqual(files._open_path("conout$", 0x40000000, 3), console)
+        nothing = files._open_path("\\\\.\\NUL", 0x40000000, 3)
+        self.assertEqual(self.io.handle("WriteFile", [nothing, BUFFER, 3, BUFFER + 64, 0]), 1)
+        self.assertEqual(self.io.files[nothing]["data"], b"")
+
+    def test_a_program_named_apart_from_the_command_line_is_the_one_that_runs(self):
+        for folder in ("one", "two"):
+            self.io.disk[f"c:\\{folder}\\a.exe"] = {"path": f"C:\\{folder}\\a.exe", "data": folder.encode()}
+        one, two = self.io.disk.values()
+        self.io.note_started('"C:\\two\\a.exe" x', application="C:\\one\\a.exe")
+        self.assertEqual([(item.path, item.command) for item in one["launches"]], [(one["path"], '"C:\\two\\a.exe" x')])
+        self.assertNotIn("launches", two)
+        self.io.note_started("cmd /c C:\\two\\a.exe y", application="C:\\Windows\\System32\\cmd.exe")
+        self.assertEqual([(item.path, item.command) for item in two["launches"]], [(two["path"], '"C:\\two\\a.exe" y')])
+
+    def test_launch_order_and_working_directories(self):
+        host = ChildProcesses()
+        host.win32 = self.io
+        self.io.cwd = r"C:\Work"
+        for name in ("a.exe", "b.exe"):
+            path = self.io.full_path(name)
+            self.io.disk[path.casefold()] = {"path": path, "data": name.encode()}
+        self.io.note_started("cmd /c b.exe one & a.exe & b.exe two", cwd="child")
+        self.io.note_started("a.exe")
+        launches = [Launch(**item) for item in host.started_files()]
+        self.assertEqual([item.order for item in launches], [0, 1, 2, 3])
+        self.assertEqual([item.command for item in launches],
+                         [r'"C:\Work\b.exe" one', r'"C:\Work\a.exe"', r'"C:\Work\b.exe" two', r'"C:\Work\a.exe"'])
+        self.assertEqual([item.cwd for item in launches], [r"C:\Work\child"] * 3 + [r"C:\Work"])
+
+    def test_batch_commands_are_seen_before_the_next_cmd_command(self):
+        host = ChildProcesses()
+        host.win32 = self.io
+        for name, contents in (("a.exe", b"a"), ("b.exe", b"b"), ("first.bat", b"@echo off\na.exe")):
+            path = self.io.full_path(name)
+            self.io.disk[path.casefold()] = {"path": path, "data": contents}
+        self.io.note_started("cmd /c first.bat & b.exe")
+        self.assertEqual([entry["path"].rsplit("\\", 1)[-1] for entry in host.started_files()],
+                         ["first.bat", "a.exe", "b.exe"])
+
+    def test_task_actions_keep_the_command_and_run_kind(self):
+        target = r"C:\Test Files\a.exe"
+        xml = r"C:\definition.xml"
+        self.io.disk[target.casefold()] = {"path": target, "data": b"a"}
+        definition = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><Exec>' \
+                     f'<Command>{target}</Command><Arguments>one</Arguments></Exec></Actions></Task>'
+        self.io.disk[xml.casefold()] = {"path": xml, "data": definition.encode("utf-16")}
+        self.io.note_started(r'schtasks /create /tn test /xml C:\definition.xml')
+        self.io.note_started(r'schtasks /create /tn other /tr "\"C:\Test Files\a.exe\" two"')
+        self.io.note_started(r'schtasks /run /tn \Other')
+        self.assertNotIn("launches", self.io.disk[xml.casefold()])
+        self.assertEqual([(launch.command, launch.run) for launch in self.io.disk[target.casefold()]["launches"]],
+                         [(f'"{target}" one', "scheduled"), (f'"{target}" two', "scheduled"),
+                          (f'"{target}" two', "started")])
+
+    def test_registry_and_service_launches_are_scheduled(self):
+        host = Desktop()
+        host.win32, host.registry_written = self.io, []
+        path = self.io.full_path("a.exe")
+        self.io.disk.update({name.casefold(): {"path": name, "data": b"x"} for name in (path, r"C:\Windows\a.sys")})
+        host._note_registry(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "app", "a.exe Later")
+        host._note_registry(r"HKLM\System\CurrentControlSet\Services\app", "ImagePath", "a.exe")
+        host._note_registry(r"HKLM\System\CurrentControlSet\Services\driver", "ImagePath", r"\??\C:\Windows\a.sys")
+        self.assertNotIn("launches", self.io.disk[r"c:\windows\a.sys"])
+        self.io.note_started("a.exe", service=True)
+        self.assertEqual([(item.run, item.service) for item in self.io.created(path)["launches"]],
+                         [("scheduled", False), ("scheduled", True), ("started", True)])
+
+    def test_command_line_run_key_and_service_actions(self):
+        path = self.io.full_path("a.exe")
+        self.io.disk[path.casefold()] = {"path": path, "data": b"a"}
+        self.io.note_started(r'reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Test /d "a.exe later"')
+        self.io.note_started('sc create Example binPath= "a.exe service"')
+        self.io.note_started("sc start Example")
+        actual = [(item.command, item.run, item.service) for item in self.io.created(path)["launches"]]
+        self.assertEqual(actual, [(f'"{path}" later', "scheduled", False),
+                                  (f'"{path}" service', "scheduled", True), (f'"{path}" service', "started", True)])
+
+    def test_an_inherited_parent_file_does_not_use_the_write_budget(self):
+        parent = Start.first(b"parent with overlay", "parent.exe")
+        child = Start.first(b"child", "child.exe", parent.disk_for_children())
+        io = unpack_win32io.Win32IO(self.mu, 8, child, 0x140000000, {})
+        with patch("unpack_win32io.MAX_DISK", 4):
+            self.assertIs(io.open_created(parent.program, 0x80000000, 3)["data"], parent.data)
+            self.assertIsNone(io.open_created(parent.program, 0x40000000, 2))
+            self.assertTrue(io.write(io.open_created("output", 0x40000000, 2), b"data"))
+
+    def test_a_child_inherits_a_zero_byte_marker_present_at_launch(self):
+        host = ChildProcesses()
+        host.win32 = self.io
+        path, marker = (self.io.full_path(name) for name in ("child.exe", "ready"))
+        self.io.disk[path.casefold()] = {"path": path, "data": b"MZ"}
+        handle = self.io.open_created(marker, 0x40000000, 2)
+        self.io.note_started("child.exe")
+        self.io.write(handle, b"written after launch")
+        child, = Start.of_payloads([(f"written to {path}", "child.exe", b"MZ"),
+                                   (f"written to {marker}", "ready", b"written after launch")], host.started_files())[:1]
+        self.assertEqual(child.disk[marker.casefold()]["data"], b"")
+
+    def test_a_launch_keeps_the_program_and_companion_versions(self):
+        host = ChildProcesses()
+        host.win32 = self.io
+        exe, marker = (self.io.full_path(name) for name in ("child.exe", "key.dat"))
+        for path, data in ((exe, b"MZ first"), (marker, b"one")):
+            self.io.write(self.io.open_created(path, 0x40000000, 2), data)
+        self.io.note_started("child.exe")
+        for path, data in ((exe, b"MZ second"), (marker, b"two")):
+            self.io.write(self.io.open_created(path, 0x40000000, 2), data)
+        payloads = [(f'written to {item["path"]}', "", bytes(item["data"])) for item in host._changed_files()]
+        first, = [start for start in Start.of_payloads(payloads, host.started_files()) if start.launch.run == "started"]
+        self.assertEqual(first.data, b"MZ first")
+        self.assertEqual(first.disk[marker.casefold()]["data"], b"one")
+
+    def test_a_launch_captures_environment_and_registry_before_parent_changes(self):
+        host = DroppedFiles()
+        host.win32, host.start = self.io, Start.first(b"", "parent.exe")
+        host.ENVIRONMENT, host.environment = {"TEMP": "original"}, {"TEMP": "original"}
+        host.registry = {key: dict(values) for key, values in REGISTRY.items()}
+        host.named_objects = {}
+        host._init_files()
+        path = self.io.full_path("child.exe")
+        self.io.disk[path.casefold()] = {"path": path, "data": b"MZ"}
+        host.environment["TOKEN"] = "first"
+        host.registry["software\\fixture"] = {"token": (3, b"first")}
+        self.io.note_started("child.exe")
+        host.environment["TOKEN"] = "second"
+        host.registry["software\\fixture"]["token"] = (3, b"second")
+        launch, = self.io.disk[path.casefold()]["launches"]
+        values, keys = Start(b"MZ", launch).windows_state(host.ENVIRONMENT, REGISTRY)
+        self.assertEqual(values["TOKEN"], "first")
+        self.assertEqual(keys["software\\fixture"]["token"], (3, b"first"))
+
+    def test_overlapped_pipe_read_completes_after_write_or_close(self):
+        class PipeHost(Pipes, Waits):
+            PTR = 8
+
+            def _handle(self):
+                return len(self.objects) + 1
+
+            def _wp(self, address, *values):
+                self.mu.mem_write(address, struct.pack(f"<{len(values)}Q", *values))
+
+            def _rp(self, address):
+                return int.from_bytes(self.mu.mem_read(address, 8), "little")
+
+            def _w32(self, address, value):
+                self.mu.mem_write(address, struct.pack("<I", value))
+
+        host = PipeHost()
+        host.mu, host.win32, host.objects, host._bytes = self.mu, self.io, {}, lambda addr, size: self.read(size, addr)
+        host._init_pipes()
+        pipe = host._new_pipe(True)
+        reader, writer = (host._pipe_end(pipe, side) for side in range(2))
+        event = host._object("event", signaled=False)
+        overlapped, data, written = BUFFER, BUFFER + 0x40, BUFFER + 0x50
+        host._wp(overlapped, 0, 0, 0, event)
+        read, result = (reader, data, 4, 0, overlapped), (reader, overlapped, written, 0)
+        self.assertEqual((host.api_ReadFile(read), self.io.last_error), (0, IO_PENDING))
+        self.assertEqual((host.api_GetOverlappedResult(result), self.io.last_error), (0, IO_INCOMPLETE))
+        self.mu.mem_write(BUFFER + 0x60, b"data")
+        self.assertTrue(host.api_WriteFile((writer, BUFFER + 0x60, 4, 0, 0)))
+        self.assertTrue(host.objects[event]["signaled"])
+        self.assertTrue(host.api_GetOverlappedResult(result))
+        self.assertEqual(self.read(4, data), b"data")
+        self.assertFalse(host.api_ReadFile(read))
+        host._close_pipe(writer)
+        self.assertEqual((host.api_GetOverlappedResult(result), self.io.last_error), (0, BROKEN_PIPE))
+
+    def test_scripts_cannot_make_the_analysis_endless(self):
+        """Text that doubles with every line, and hundreds of scripts that start each other."""
+        doubling = "set a=xxxxxxxx\n" + "set a=%a%%a%\n" * 60 + "%a%\n"
+        self.assertLessEqual(max(map(len, script_commands("C:\\d.bat", doubling.encode(), str))), 9000)
+        for number in range(600):
+            path = f"C:\\t\\{number}.bat"
+            self.io.disk[path] = {"path": path, "data": f"C:\\t\\{number + 1}.bat".encode()}
+        self.io.note_started("C:\\t\\0.bat")
+        self.assertEqual(sum("launches" in item for item in self.io.disk.values()), unpack_win32io.MAX_SCRIPT_STEPS + 1)
+
+    def test_critical_section_tracks_recursion(self):
+        self.mu.mem_write(BUFFER, b"\xcc" * 40)
+        self.io.handle("InitializeCriticalSection", [BUFFER])
+        self.assertEqual(struct.unpack("<QiIQQQ", self.read(40)), (0, -1, 0, 0, 0, 0))
+        self.io.handle("EnterCriticalSection", [BUFFER])
+        self.assertEqual(self.io.handle("TryEnterCriticalSection", [BUFFER]), 1)
+        self.assertEqual(struct.unpack("<QiIQ", self.read(24)), (0, 1, 2, unpack_win32io.THREAD_ID))
+        self.io.handle("LeaveCriticalSection", [BUFFER])
+        self.io.handle("LeaveCriticalSection", [BUFFER])
+        self.assertEqual(struct.unpack("<QiIQ", self.read(24)), (0, -1, 0, 0))
+        self.mu.mem_write(BUFFER + 12, struct.pack("<IQ", 1, 9999))
+        self.assertEqual(self.io.handle("TryEnterCriticalSection", [BUFFER]), 0)
+
+    def test_startup_info_sets_only_its_size(self):
+        self.mu.mem_write(BUFFER, b"\xcc" * 104)
+        self.io.handle("GetStartupInfoW", [BUFFER])
+        self.assertEqual(self.read(104), struct.pack("<I", 104) + bytes(100))
+
+
+class ZeroFilledSectionTests(unittest.TestCase):
+    def test_virtual_only_section_left_zero_is_not_recovered(self):
+        sections = (Section(".text", 0x1000, 0x100, 0x200, 0x200, 0x60000020),
+                    Section(".adata", 0x2000, 0x100, 0, 0, 0xE0000040))
+        pe = PE(0x14C, 0x400000, 0x3000, 0x200, 0x1000, 0x200, 2, 0, 0, 0, 0x400, sections)
+        packed = bytes(0x200) + b"\x90" * 0x200
+        image = bytearray(0x3000)
+        image[0x1000:0x1100] = b"\xc3" * 0x100
+        _, recovered, zero_filled = dump_regions(bytes(image), pe, pe, packed, True)
+        self.assertEqual([region.section for region, _, _ in recovered], [".text"])
+        self.assertEqual([region.section for region in zero_filled], [".adata"])
+
+
+if __name__ == "__main__":
+    unittest.main()

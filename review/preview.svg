@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <rect width="1200" height="630" fill="white"/>
   <g font-family="Helvetica Neue,Arial,sans-serif">
-    <text x="80" y="272" fill="#17191e" font-size="80" font-weight="600">Peelback Review</text>
+    <text x="80" y="272" fill="#17191e" font-size="80" font-weight="600">Peelback</text>
     <text x="80" y="356" fill="#505660" font-size="42">Compare files and check reports locally.</text>
   </g>
 </svg>

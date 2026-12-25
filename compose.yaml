@@ -1,0 +1,50 @@
+# Peelback runs only as these two containers. Start with: docker compose up -d --build
+name: peelback
+
+x-hardening: &hardening
+  image: peelback:local
+  read_only: true
+  user: "65532:65532"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  init: true
+  restart: unless-stopped
+  volumes:
+    - jobs:/jobs
+
+services:
+  web:
+    <<: *hardening
+    build: .
+    command: ["/usr/local/bin/python", "-I", "-B", "/opt/peelback/review/serve.py"]
+    # Published on loopback only. Never change this to 0.0.0.0.
+    ports: ["127.0.0.1:8275:8275"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    mem_limit: 512m
+    pids_limit: 64
+
+  worker:
+    <<: *hardening
+    command: ["/usr/local/bin/python", "-I", "-B", "/opt/peelback/review/worker.py"]
+    # No network interface besides loopback. Uploaded files arrive through the job volume.
+    network_mode: none
+    ipc: none
+    environment:
+      PEELBACK_WORKER: "1"
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=512m,nr_inodes=4096,mode=1777"]
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    cpus: 1
+    pids_limit: 32
+    ulimits:
+      core: 0
+      nofile: 128
+      fsize: 268435456
+    logging:
+      driver: none
+    deploy:
+      replicas: 2
+    depends_on: [web]
+
+volumes:
+  jobs: {}

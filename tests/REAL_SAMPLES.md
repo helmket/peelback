@@ -1,5 +1,86 @@
 # Real packed PE validation
 
+## Comparison with the original programs
+
+`tests/benchmark_packers.py` runs the unpacker with the worker's options and compares the program it would offer with the
+executable the packed file was made from. A result counts as exact when the entry point is the same, every original import
+and delay import is present and at least 95% of the code matches. In the exact results the code matches completely, except
+for one NeoLite file (98.6%). All results come from a single pass.
+The files come from [dataset-packed-pe](https://github.com/packing-box/dataset-packed-pe/tree/45bf915f1b5c8b8d46c6becf2a0da79a948fb75b).
+
+The first set was used while the emulator was written. The second set was downloaded later: 12 other programs, picked at
+random, with every packed version the dataset has of them. It exposed several faults, and the numbers show the state after
+those were fixed. Neither column is a forecast for other packers.
+
+| Packer | First set | Second set |
+| --- | --- | --- |
+| Alienyze | 5 of 5 | 11 of 12 |
+| Amber | 1 of 1 | 5 of 6 |
+| ASPack | 3 of 3 | 10 of 10 |
+| BeRoEXEPacker | 4 of 4 | 12 of 12 |
+| Enigma Virtual Box | 5 of 5 | 11 of 11 |
+| Eronana Packer | 2 of 2 | 5 of 5 |
+| eXPressor | 4 of 4 | 12 of 12 |
+| FSG | 4 of 4 | 12 of 12 |
+| JDPack | 3 of 3 | 9 of 9 |
+| MEW | 4 of 4 | 10 of 10 |
+| Molebox | 4 of 4 | 11 of 11 |
+| MPRESS | 4 of 4 | 12 of 12 |
+| NeoLite | 1 of 1 | 10 of 10 |
+| NSPack | 4 of 4 | 11 of 11 |
+| Packman | 4 of 4 | 11 of 11 |
+| PECompact | 4 of 4 | 12 of 12 |
+| Petite | 2 of 2 | 6 of 6 |
+| RLPack | 4 of 4 | 12 of 12 |
+| tElock | 1 of 1 | 1 of 1 |
+| Themida | 5 of 5 | 12 of 12 |
+| UPX | 4 of 4 | 12 of 12 |
+| WinUpack | 3 of 3 | 11 of 11 |
+| Yoda's Crypter | 4 of 4 | 12 of 12 |
+| Yoda's Protector | 4 of 4 | 11 of 11 |
+| Total | 83 of 83 | 241 of 243 |
+
+The two files that are not exact are damaged. `alienyze_shmnview.exe` lost its import table when it was packed, so only its
+code and entry point come back. The decoder of `amber_PsService.exe` uses one register as both address and key, and
+produces garbage on a real processor too.
+
+Resources come back unchanged except where the packer itself throws them away. MEW drops the version information and the
+manifest, and a few packers keep fewer icon sizes. The directories for relocations, thread-local storage and delay imports
+are put back when their tables are still in the file. Themida's own virtual machine code stays in the file.
+
+Download the packed files and their originals into one folder as `<packer>_<name>.exe` and `<name>-original.exe`, then run:
+
+```sh
+python3 -B tests/benchmark_packers.py SAMPLES_DIR --timeout 25 --jobs 8
+```
+
+## Ordinary programs
+
+Programs that are not packed go through the emulator too, for at most 15 seconds each. Two sets were checked:
+
+- 210 programs from Wine, 64-bit and 32-bit
+- 57 programs from other places: Visual C++ (dynamic and static runtime), Go, .NET hosts, Python launchers, installers
+  and the unpacked originals above
+
+The median took 0.3 seconds and the slowest 17 seconds. None of them is reported as packed or as a loader. The import
+lists of `winedbg.exe` and both builds of `inject_dll.exe` are still pointed out, because these programs do start code in
+other processes. The code-page tables in `System.Text.Encoding.CodePages.dll` look like encrypted data and are recognized
+by their index, which was checked with .NET 8.0.31 and 10.0.13.
+
+## .NET and PyInstaller builds
+
+With .NET SDK 10.0.402, a framework-dependent `win-x64` app reports a native .NET apphost and a separate managed assembly.
+Publishing with `PublishReadyToRun=true` reports ReadyToRun on the assembly. A framework-dependent single-file publish
+contained three members. A self-contained publish with `EnableCompressionInSingleFile=true` contained 175 members.
+All 178 extracted files matched their build inputs byte for byte. A separate assembly yielded identical library bytes
+from both Costura-style resources, five resources storing a PE in different forms, and a Base64 user string.
+
+The CArchive reader extracted 55 members from a PyInstaller 6.22.3 macOS one-file build and eight from its one-folder
+build. Both contained the same compiled entry script. The Python library was packaged only in the one-file CArchive.
+A PyInstaller 5.13.2 build with legacy PYZ encryption reported an encrypted PYZ.
+
+## Entry point checks on individual files
+
 Tested with Python 3 and Unicorn 2.1.4. Five packer families were sampled from
 [dataset-packed-pe](https://github.com/packing-box/dataset-packed-pe/tree/45bf915f1b5c8b8d46c6becf2a0da79a948fb75b),
 commit `45bf915f1b5c8b8d46c6becf2a0da79a948fb75b`. Original executables came
@@ -9,7 +90,7 @@ emulator. No samples are checked into this repository.
 
 | Family and packed sample | SHA-256 | Observed result |
 | --- | --- | --- |
-| ASPack `aspack_AccessEnum.exe` | `32f4d855b5005bf76a57973d3757ec88eb2443b158b0df40ecd540fc11791f34` | OEP RVA `0x7a98` and first 32 entry bytes match `AccessEnum.exe`. Report `partial` because the virtual `.adata` section remains unfilled. |
+| ASPack `aspack_AccessEnum.exe` | `32f4d855b5005bf76a57973d3757ec88eb2443b158b0df40ecd540fc11791f34` | OEP RVA `0x7a98` and first 32 entry bytes match `AccessEnum.exe`. The virtual `.adata` section belongs to the packer and stays empty. |
 | MPRESS `mpress_AccessEnum.exe` | `cfbc9e21c22a2a7dd1c32b878c27ab6717d80f18194ff8fa6566f1365b17b2d0` | OEP RVA `0x7a98` and first 32 entry bytes match `AccessEnum.exe`. |
 | MPRESS `mpress_Autologon.exe` | `db68f669ab20ff07703a7f48a9ac15faf24f3d37991d842b14caf05a98740cce` | OEP RVA `0x3980` and first 32 entry bytes match `Autologon.exe`. |
 | PECompact `pecompact_AccessEnum.exe` | `0f3dcd7de819326ce46f25988fe6e74850bf527a265a3cf26d96652fff9c1de0` | Automatic emulation dispatches the packer SEH handler. OEP RVA `0x7a98` and first 32 entry bytes match `AccessEnum.exe`. |
@@ -51,7 +132,7 @@ product and is not counted as Enigma Protector validation. Its SHA-256 is
 To reproduce a run after downloading a sample:
 
 ```sh
-python3 -B unpack.py sample.exe -o /tmp/sample-unpacked --backend-timeout 20
+PEELBACK_UNSAFE_HOST_CLI=1 python3 -B unpack.py sample.exe -o /tmp/sample-unpacked --backend-timeout 20
 ```
 
 Place the packed files and their paired originals under the filenames in

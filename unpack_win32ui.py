@@ -308,7 +308,7 @@ class Win32UI:
         yield from self.send(hwnd, WM_SIZE, 0, ((win.h & 0xFFFF) << 16) | (win.w & 0xFFFF))
         yield from self.send(hwnd, WM_MOVE, 0, ((win.y & 0xFFFF) << 16) | (win.x & 0xFFFF))
         if win.style & WS_VISIBLE:
-            win.shown_at = self.env.tick_ms
+            win.shown_at = self.env.tick
             yield from self.send(hwnd, WM_SHOWWINDOW, 1, 0)
         self.env.log.append(f"CreateWindowEx {hwnd:#x} class={cls_name!r} text={text!r} "
                             f"rect=({x},{y},{w},{h}) style={style & 0xFFFFFFFF:#x}")
@@ -351,7 +351,7 @@ class Win32UI:
             win.w, win.h = max(0, w), max(0, h)
         if flags & SWP_SHOWWINDOW and not win.style & WS_VISIBLE:
             win.style |= WS_VISIBLE
-            win.shown_at = self.env.tick_ms
+            win.shown_at = self.env.tick
         if flags & SWP_HIDEWINDOW:
             win.style &= ~WS_VISIBLE
         win.dirty = True
@@ -382,7 +382,7 @@ class Win32UI:
 
     def click_target(self):
         """Pick a visible, enabled top-level window that has been on screen for a while."""
-        now = self.env.tick_ms
+        now = self.env.tick
         if self.clicks >= MAX_SIMULATED_CLICKS:
             return None
         if self.last_click_ms is not None and now - self.last_click_ms < CLICK_INTERVAL_MS:
@@ -418,7 +418,7 @@ class Win32UI:
         self.post(target.hwnd, WM_LBUTTONDOWN, 1, lparam)
         self.post(target.hwnd, WM_LBUTTONUP, 0, lparam)
         self.clicks += 1
-        self.last_click_ms = self.env.tick_ms
+        self.last_click_ms = self.env.tick
         self.env.log.append(f"Simulated click #{self.clicks} on window {target.hwnd:#x} "
                             f"({target.text!r}) at screen ({sx},{sy})")
         return True
@@ -431,7 +431,7 @@ class Win32UI:
         if self.queue:
             return True
         due = self.next_timer_due()
-        return due is not None and due <= self.env.tick_ms
+        return due is not None and due <= self.env.tick
 
     def take_message(self, hwnd_filter, low, high, remove):
         def matches(hwnd, msg):
@@ -458,7 +458,7 @@ class Win32UI:
                 if remove:
                     win.dirty = False
                 return (win.hwnd, WM_PAINT, 0, 0)
-        now = self.env.tick_ms
+        now = self.env.tick
         for key, timer in sorted(self.timers.items(), key=lambda item: item[1]["due"]):
             if timer["due"] <= now and matches(key[0], WM_TIMER):
                 if remove:
@@ -469,11 +469,10 @@ class Win32UI:
     def write_msg(self, address, item):
         hwnd, msg, wparam, lparam = item
         self.write(address, struct.pack("<QIIQQIii", hwnd, msg, 0, wparam, lparam,
-                                        self.env.tick_ms & 0xFFFFFFFF, *self.cursor))
+                                        self.env.tick & 0xFFFFFFFF, *self.cursor))
 
     def advance(self, ms):
-        self.env.tick_ms += ms
-        self.env._sync_kuser_time()
+        self.env._advance(self.env.tick + ms)
 
     # ----- API entry point -----
 
@@ -754,7 +753,7 @@ class Win32UI:
             if item is None:
                 if base == "GetMessage":
                     due = self.next_timer_due()
-                    self.advance(max(1, min(1000, (due - self.env.tick_ms) if due else 100)))
+                    self.advance(max(1, min(1000, (due - self.env.tick) if due else 100)))
                     item = (0, 0, 0, 0)
                 else:
                     self.advance(1)
@@ -767,21 +766,25 @@ class Win32UI:
         if fn == "WaitMessage":
             if not self.has_input():
                 due = self.next_timer_due()
-                self.advance(max(1, min(1000, (due - self.env.tick_ms) if due else 100)))
+                self.advance(max(1, min(1000, (due - self.env.tick) if due else 100)))
             return 1
         if fn in ("MsgWaitForMultipleObjects", "MsgWaitForMultipleObjectsEx"):
             count = a(0) & 0xFFFFFFFF
             timeout = (a(3) if fn == "MsgWaitForMultipleObjects" else a(2)) & 0xFFFFFFFF
-            if self.has_input():
+            count = min(count, 63)
+            handles = struct.unpack(f"<{count}Q", self.mu.mem_read(a(1), 8 * count))
+            if self.has_input() and not any(map(self.env._signaled, handles)):
                 return count
             due = self.next_timer_due()
             wait = timeout if timeout != 0xFFFFFFFF else 1000
             if due is not None:
-                wait = min(wait, max(0, due - self.env.tick_ms))
-            self.advance(max(1, wait))
-            if self.has_input() or (not self.queue and self.click_target()):
-                return count
-            return 0x102
+                wait = min(wait, max(0, due - self.env.tick))
+
+            def ended(result):
+                if result < count:
+                    return result
+                return count if self.has_input() or (not self.queue and self.click_target()) else 0x102
+            return self.env._wait(handles, False, max(1, wait), ended)
         if fn == "GetQueueStatus" or fn == "GetInputState":
             return 0x00040004 if self.has_input() else 0
         if base == "DispatchMessage":
@@ -790,7 +793,7 @@ class Win32UI:
             raw = bytes(self.mu.mem_read(a(0), 0x30))
             hwnd, msg, _pad, wparam, lparam = struct.unpack_from("<QIIQQ", raw)
             if msg == WM_TIMER and lparam:
-                return self.call_proc(lparam, hwnd, msg, wparam, self.env.tick_ms & 0xFFFFFFFF)
+                return self.call_proc(lparam, hwnd, msg, wparam, self.env.tick & 0xFFFFFFFF)
             return self.send(hwnd, msg, wparam, lparam)
         if fn == "TranslateMessage":
             return 0
@@ -807,7 +810,7 @@ class Win32UI:
                     self.next_timer_id -= 1
             interval = max(10, a(2) & 0xFFFFFFFF)
             self.timers[(hwnd, timer_id)] = {"interval": interval, "proc": a(3),
-                                             "due": self.env.tick_ms + interval}
+                                             "due": self.env.tick + interval}
             return timer_id
         if fn == "KillTimer":
             return 1 if self.timers.pop((a(0) & 0xFFFFFFFF, a(1)), None) is not None else 0
@@ -828,10 +831,6 @@ class Win32UI:
             self.capture = 0
             if old:
                 return self._notify_capture(old)
-            return 1
-        if fn == "GetCursorPos":
-            if a(0) >= 0x10000:
-                self.write(a(0), struct.pack("<ii", *self.cursor))
             return 1
         if fn in ("InvalidateRect", "InvalidateRgn", "RedrawWindow", "UpdateWindow", "ValidateRect"):
             win = self.window(a(0))

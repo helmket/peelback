@@ -4,7 +4,12 @@ The script intentionally fails until every listed pair has a verified entry.
 Sample binaries are not distributed with this repository.
 """
 
+import os
 import argparse
+import http.client
+import io
+from urllib.parse import quote, urlsplit
+import zipfile
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -16,6 +21,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from unpack import PE  # noqa: E402
+# Developer validation of known benign sample pairs runs the internal CLI on the host.
+os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
 
 # family, packed filename, packed SHA-256, original filename
@@ -51,7 +58,27 @@ def entry_bytes(data):
     return pe.entry_rva, data[offset:offset + 32]
 
 
-def validate_one(family, name, digest, original_name, samples_dir, output_dir, timeout):
+def run_endpoint(endpoint, packed_path, destination):
+    """Send the sample to a running Peelback deployment and unpack its ZIP for checking."""
+    url = urlsplit(endpoint)
+    client = http.client.HTTPConnection(url.netloc, timeout=200)
+    origin = f"{url.scheme}://{url.netloc}"
+    try:
+        client.request("POST", "/api/unpack", body=packed_path.read_bytes(), headers={
+            "Origin": origin, "Content-Type": "application/octet-stream",
+            "X-Peelback-File": quote(packed_path.name)})
+        response = client.getresponse()
+        body = response.read()
+    finally:
+        client.close()
+    if response.status != 200:
+        return f"endpoint returned {response.status}: {body[:120]!r}"
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        archive.extractall(destination)
+    return None
+
+
+def validate_one(family, name, digest, original_name, samples_dir, output_dir, timeout, endpoint=None):
     packed_path = samples_dir / name
     original_path = samples_dir / original_name
     if not packed_path.is_file() or not original_path.is_file():
@@ -65,15 +92,20 @@ def validate_one(family, name, digest, original_name, samples_dir, output_dir, t
     expected_rva, expected_code = entry_bytes(original)
     run_dir = Path(tempfile.mkdtemp(prefix=packed_path.stem + "-", dir=output_dir))
     destination = run_dir / "unpacked"
-    try:
-        subprocess.run(
-            [sys.executable, "-B", str(ROOT / "unpack.py"), str(packed_path),
-             "-o", str(destination), "--backend-timeout", str(timeout)],
-            cwd=ROOT, capture_output=True, text=True, timeout=timeout + 30,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return f"FAIL {family:17s} {name}: unpack command timed out"
+    if endpoint:
+        error = run_endpoint(endpoint, packed_path, destination)
+        if error:
+            return f"FAIL {family:17s} {name}: {error}"
+    else:
+        try:
+            subprocess.run(
+                [sys.executable, "-B", str(ROOT / "unpack.py"), str(packed_path),
+                 "-o", str(destination), "--backend-timeout", str(timeout)],
+                cwd=ROOT, capture_output=True, text=True, timeout=timeout + 30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return f"FAIL {family:17s} {name}: unpack command timed out"
     report_path = destination / "report.json"
     if not report_path.is_file():
         return f"FAIL {family:17s} {name}: no report.json"
@@ -101,9 +133,10 @@ def main():
     parser.add_argument("samples_dir", type=Path, help="directory containing manifest filenames")
     parser.add_argument("output_dir", type=Path, help="directory for unpacker evidence")
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument("--endpoint", help="validate through a running deployment, e.g. http://localhost:8275")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    results = [validate_one(*sample, args.samples_dir, args.output_dir, args.timeout)
+    results = [validate_one(*sample, args.samples_dir, args.output_dir, args.timeout, args.endpoint)
                for sample in SAMPLES]
     print("\n".join(results))
     print(f"{sum(item.startswith('PASS') for item in results)}/{len(results)} real pairs validated")

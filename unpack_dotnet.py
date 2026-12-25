@@ -1,6 +1,5 @@
 """Bounded ECMA-335 .NET metadata parser, Costura.Fody resource extractor, and optional ilspycmd adapter."""
 
-import gzip
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -9,7 +8,9 @@ import struct
 import subprocess
 import zlib
 
-from unpack_formats import FormatError
+from unpack_carve import pe_at
+from unpack_formats import FormatError, auto_base64
+from unpack_triage import encoded_managed_resource, is_codepage_table
 
 
 MAX_RESOURCE_OUT = 64 * 1024 * 1024
@@ -37,7 +38,7 @@ def _sanitize_name(name):
     return cleaned[:100] or "resource.bin"
 
 
-def inspect_dotnet(image, pe, stage=None, warnings=None):
+def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT):
     """Parse CLI header, ECMA-335 metadata streams, P/Invokes, and extract Costura.Fody assemblies."""
     if not pe.cli_rva:
         return None
@@ -90,7 +91,13 @@ def inspect_dotnet(image, pe, stage=None, warnings=None):
         "manifest_resources": [],
         "user_strings_sample": [],
         "costura_extracted": [],
+        "inflated": [],
+        "embedded_images": [],
     }
+    native_rva, native_size = struct.unpack_from("<II", image, cli_off + 64)
+    native_off = pe.file_offset(native_rva, 4) if native_rva and native_size >= 4 else None
+    if native_off is not None and image[native_off:native_off + 4] == b"RTR\0":
+        result["ready_to_run"] = True
 
     # Parse #US (User Strings) sample
     if "#US" in streams:
@@ -248,14 +255,21 @@ def inspect_dotnet(image, pe, stage=None, warnings=None):
                 item_pos = res_base_off + r_offset
                 if item_pos + 4 <= len(image):
                     item_len = struct.unpack_from("<I", image, item_pos)[0]
-                    if 0 < item_len <= MAX_RESOURCE_OUT and item_pos + 4 + item_len <= len(image):
+                    if 0 < item_len <= min(MAX_RESOURCE_OUT, res_size - r_offset - 4, len(image) - item_pos - 4):
                         entry["size"] = item_len
                         low = rname.lower()
-                        if stage is not None and low.startswith("costura.") and low.endswith(".compressed"):
-                            raw_res = image[item_pos + 4:item_pos + 4 + item_len]
-                            plain = _decompress_costura(raw_res)
-                            if plain is not None and extracted_bytes + len(plain) <= MAX_RESOURCE_OUT:
-                                out_name = rname[len("costura."):-len(".compressed")]
+                        raw_res = image[item_pos + 4:item_pos + 4 + item_len]
+                        if is_codepage_table(raw_res):
+                            entry["format"] = "dotnet-codepage-table"
+                            continue
+                        if low.startswith("costura.") and (low.endswith(".compressed") or raw_res.startswith(b"MZ")):
+                            entry["format"] = "costura"
+                            if stage is None:
+                                continue
+                            packed = low.endswith(".compressed")
+                            plain = _inflate(raw_res) if packed else raw_res
+                            if plain is not None and extracted_bytes + len(plain) <= limit:
+                                out_name = rname[len("costura."):-len(".compressed") if packed else None]
                                 safe = _sanitize_name(out_name)
                                 cdir = stage / "dotnet" / "costura"
                                 cdir.mkdir(parents=True, exist_ok=True)
@@ -268,26 +282,59 @@ def inspect_dotnet(image, pe, stage=None, warnings=None):
                                     "sha256": sha256(plain).hexdigest(),
                                 })
                             elif warnings is not None:
-                                warnings.append(f"Could not decompress Costura resource {rname}")
+                                warnings.append(f"Could not save Costura resource {rname}: " +
+                                                ("Deflate stream could not be decoded" if plain is None else "output limit reached"))
+                            continue
+                        if low.startswith("costura."):
+                            continue
+
+                        if raw_res.startswith(b"MZ"):
+                            plain, method = raw_res, "plain"
+                        elif raw_res.endswith(b"ZM"):
+                            plain, method = raw_res[::-1], "reversed bytes"
+                        elif raw_res.lstrip(b" \r\n\t").startswith(b"TV"):
+                            plain, method = auto_base64(raw_res, MAX_RESOURCE_OUT), "Base64"
+                        else:
+                            plain = _inflate(raw_res, prefix=b"MZ")
+                            method = "gzip" if raw_res.startswith(b"\x1f\x8b") else "deflate"
+                        if plain is None:
+                            if encoded_managed_resource(raw_res) and _inflate(raw_res) is None:
+                                entry["encoded"] = True
+                            continue
+                        if not plain.startswith(b"MZ") or pe_at(plain) is None:
+                            continue
+                        entry.update(format="pe", method=method)
+                        if stage is None:
+                            continue
+                        if extracted_bytes + len(plain) > limit:
+                            if warnings is not None:
+                                warnings.append(f".NET resource {rname} exceeds the remaining output limit.")
+                            continue
+                        bucket = "inflated" if method == "deflate" else "embedded_images"
+                        rel = f"dotnet/{bucket}/{i:03d}-{_sanitize_name(rname)}"
+                        (stage / rel).parent.mkdir(parents=True, exist_ok=True)
+                        (stage / rel).write_bytes(plain)
+                        extracted_bytes += len(plain)
+                        result[bucket].append({"resource": rname, "path": rel, "size": len(plain),
+                                               "method": method, "sha256": sha256(plain).hexdigest()})
 
     return result
 
 
-def _decompress_costura(blob):
-    # Costura.Fody uses raw DeflateStream (wbits=-15) or occasionally GZipStream.
-    for mode in ("deflate", "gzip"):
+def _inflate(blob, prefix=b""):
+    """Decompress a resource like DeflateStream or GZipStream, or return None when it is something else."""
+    for bits in (-zlib.MAX_WBITS, zlib.MAX_WBITS | 16):
         try:
-            if mode == "deflate":
-                dec = zlib.decompressobj(-zlib.MAX_WBITS)
-                out = dec.decompress(blob, MAX_RESOURCE_OUT + 1)
-                if len(out) <= MAX_RESOURCE_OUT:
-                    return out
-            else:
-                out = gzip.decompress(blob)
-                if len(out) <= MAX_RESOURCE_OUT:
-                    return out
-        except (zlib.error, OSError, EOFError):
+            stream = zlib.decompressobj(bits)
+            head = stream.decompress(blob, len(prefix)) if prefix else b""
+            if head != prefix:
+                continue
+            rest = stream.unconsumed_tail if prefix else blob
+            out = head + stream.decompress(rest, MAX_RESOURCE_OUT + 1 - len(head))
+        except zlib.error:
             continue
+        if stream.eof and not stream.unused_data and len(out) <= MAX_RESOURCE_OUT:
+            return out
     return None
 
 

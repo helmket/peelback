@@ -16,9 +16,10 @@ VERSION = "1.0.0"
 SCHEMA = "peelback-session/1"
 # Only non-path options may come from a saved run. Reparse them with the CLI
 # parser so choices, numeric bounds and conflict checks apply on every replay.
-FLAGS = ("recursive", "no_backends")
+FLAGS = ("recursive", "no_backends", "unpack_only")
 VALUES = ("format", "max_depth", "backend_timeout", "backend_memory", "dump_layout",
-          "decode_xor", "lift_va", "novmp_base", "vmpunpack_oep")
+          "decode_xor", "lift_va", "novmp_base", "vmpunpack_oep", "time_limit", "max_output")
+ADDED = {"time_limit", "max_output"}  # Absent from sessions saved by earlier versions.
 REPEATED = ("xor_key", "backend", "novmp_rva", "novmp_section")
 EXTERNAL = ("dump", "yara", "password_file", "upx", "libarchive", "mergen", "novmp",
             "vmpunpack", "vmpunpack_output", "sys32", "ilspy")
@@ -47,11 +48,12 @@ def options(opts):
 
 
 def arguments(settings):
-    if not isinstance(settings, dict) or set(settings) != set(FLAGS + VALUES + REPEATED):
+    known = set(FLAGS + VALUES + REPEATED)
+    if not isinstance(settings, dict) or not known - ADDED <= set(settings) <= known:
         raise FormatError("Invalid session options")
     args = []
     for key in FLAGS + VALUES + REPEATED:
-        value = settings[key]
+        value = settings.get(key)
         flag = "--" + key.replace("_", "-")
         if key in FLAGS:
             if type(value) is not bool:
@@ -89,12 +91,14 @@ def external_inputs(opts):
 def sources():
     # Archive only project sources, never a sample, local configuration or an
     # arbitrary script found next to the user's input.
-    names = ("peelback.py", "unpack.py", "requirements.txt", "unpack_backends.py",
-             "unpack_diff.py", "unpack_dotnet.py", "unpack_formats.py", "unpack_integrity.py",
-             "unpack_network.py", "unpack_session.py", "unpack_triage.py", "unpack_unicorn.py",
-             "unpack_unicorn_ext.py", "unpack_win32ui.py", "unpack_wrappers.py",
-             "unpack_x64seh.py", "unpack_yara.py", "rules/anti_debug_crypto.yar",
-             "rules/byovd.yar", "rules/packers.yar")
+    names = ("unpack.py", "requirements.txt", "unpack_backends.py", "unpack_callbacks.py", "unpack_carve.py", "unpack_child.py",
+             "unpack_decode.py", "unpack_diff.py", "unpack_dotnet.py", "unpack_formats.py", "unpack_guest.py",
+             "unpack_iat.py", "unpack_integrity.py", "unpack_loader.py", "unpack_loader64.py", "unpack_memory.py",
+             "unpack_native.py", "unpack_network.py", "unpack_oep.py", "unpack_pipes.py",
+             "unpack_resources.py", "unpack_session.py", "unpack_start.py", "unpack_system.py", "unpack_triage.py",
+             "unpack_unicorn.py", "unpack_unicorn_ext.py", "unpack_waits.py", "unpack_win32io.py", "unpack_win32ui.py", "unpack_wincrypt.py",
+             "unpack_wrappers.py", "unpack_x64seh.py", "unpack_x86.py", "unpack_yara.py",
+             "data/winapi-x86.json.gz", "rules/anti_debug_crypto.yar", "rules/byovd.yar", "rules/packers.yar")
     return {name: (ROOT / name).read_bytes() for name in names}
 
 
@@ -135,7 +139,7 @@ def check_inputs(session, mode, inputs):
 
 
 def command_template(mode, settings, external):
-    args = ["python", "peelback.py"]
+    args = ["python", "unpack.py"]
     if mode in ("diff", "diff-bytes"):
         args.extend(["--" + mode, "<old>", "<new>"])
     else:

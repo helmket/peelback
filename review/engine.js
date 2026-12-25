@@ -59,7 +59,9 @@ function reviewEngine() {
     // Standard output folders contain the results only. A name alone is not a file reference.
     if (report.input?.path && report.input.sha256) add('Input', report.input);
     if (report.rebuilt_pe) add('Rebuilt file', report.rebuilt_pe);
+    if (report.final_result) add('Innermost program', report.final_result);
     if (report.analysis_image?.path) add('Analysis image', report.analysis_image);
+    if (report.section_map?.path) add('Section map', report.section_map);
     for (const section of list(report.recovered_sections)) {
       add('Section ' + (section?.section ?? '?'), section || {});
     }
@@ -68,6 +70,7 @@ function reviewEngine() {
     }
     for (const item of list(report.resources?.rcdata)) if (item?.path) add('Resource', item);
     for (const child of list(report.layers)) {
+      if (child?.result) add('Unpacked layer', child.result);
       if (child?.pe_report) refs.push({kind: 'Child report', path: child.pe_report, child: true, obj: child});
     }
     for (const item of list(report.items)) {
@@ -111,6 +114,10 @@ function reviewEngine() {
     return result(actual === obj.sha256.toLowerCase() ? 'Match' : 'Hash mismatch');
   }
 
+  // An internal error ended the emulator, so the run shows only what happened before it.
+  const stoppedEarly = doc => list(doc?.backends).some(b => b?.backend === 'unicorn' &&
+    (b.emulator_error || (b.status === 'failed' && b.error)));
+
   async function assess(row, rows, cache = new Map(), tick = () => {}) {
     const report = row.doc;
     const parent = row.path.slice(0, row.path.lastIndexOf('/') + 1);
@@ -147,7 +154,296 @@ function reviewEngine() {
       score !== null && (score < criteria.length || limitations.length) ? 'Partial' :
       report.status === 'partial' || missing ? 'Partial' :
       scored.length ? 'Hashes match' : 'Inspected';
-    return {path: row.path, checks, matched, total: scored.length, score, criteria, limitations, status};
+    // Programs further inside have their own reports, with warnings and errors the main report does not repeat.
+    const stopped = [], nested = [];
+    for (const layer of list(report.layers)) {
+      const name = localPath(layer?.pe_report);
+      const inner = name && rows.get(parent + name)?.doc;
+      if (!inner) continue;
+      if (stoppedEarly(inner)) stopped.push(layer.id);
+      for (const warning of list(inner.warnings)) nested.push((layer.name ?? 'Unnamed') + ': ' + warning);
+    }
+    return {path: row.path, checks, matched, total: scored.length, score, criteria, limitations, status,
+      stopped, warnings:[...list(report.warnings).map(String),...nested]};
+  }
+
+  // Layers that came out of the input itself or out of an archive in it, but not out of another program.
+  function directLayers(doc) {
+    const layers = list(doc.layers);
+    const direct = layer => {
+      for (let up = layers[layer?.parent], steps = 0; up && steps < layers.length; up = layers[up.parent], steps++) {
+        if (up.id === 0) return true;
+        if (up.executable) return false;
+      }
+      return false;
+    };
+    return layers.filter(direct);
+  }
+
+  // How the program ended in the emulator, unless it simply finished.
+  function endOfRun(doc, emulation) {
+    const said = [];
+    const code = emulation?.exit_code;
+    if (emulation?.ended === 'time') said.push('The program was still running at the time limit, so its later steps are unknown.');
+    if (emulation?.ended === 'crash') said.push('The program crashed there, so its later steps are unknown.');
+    if (emulation?.ended === 'waiting') said.push('The program ended up waiting for input or for another program.');
+    if (emulation?.ended === 'exit' && code) {
+      said.push('The program ended itself with exit code ' + (code > 0xffff ? '0x' + code.toString(16).toUpperCase() : code) +
+        ', which often means an error.');
+    }
+    if (emulation?.exports_run) {
+      const offered = Math.max(emulation.exports_run,list(doc.exports?.exports).length);
+      said.push('Peelback called ' + emulation.exports_run + ' of the ' + offered + ' functions this library exports.');
+    }
+    return said;
+  }
+
+  function describeResult(doc, item) {
+    const gaps = list(doc.sections_without_file_data);
+    const missing = gaps.length;
+    const partial = missing > 0 || doc.status === 'partial' || doc.extraction?.status === 'partial';
+    const final = doc.final_result;
+    const candidates = [
+      ['Innermost program', final, final?.status === 'partial' && !final.not_emulated ? 'Save partial executable' :
+        final?.not_emulated || final?.depth_limit || final?.still_packed || final?.status === 'extracted' ? 'Save inner program' :
+        final?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked program'],
+      ['Rebuilt file', doc.rebuilt_pe, partial ? 'Save partial executable' : 'Save rebuilt file'],
+      ['layers', doc.extraction, 'Save unpacked file'],
+      ['Analysis image', doc.analysis_image, 'Save memory image'],
+      ['Section map', doc.section_map, 'Save section map']
+    ].filter(([,ref]) => ref?.path);
+    const output = candidates.find(([kind,ref]) => item.checks?.some(c =>
+      c.kind === kind && c.path === ref.path && c.state === 'Match' && !c.range));
+    const gapNames = gaps.map(g => g?.section).filter(Boolean).join(', ');
+    const reason = doc.error || doc.extraction?.reason || doc.layers?.[0]?.reason;
+    const problems = list(item.checks).filter(c => !['Match','Count only'].includes(c.state));
+    const messages = [];
+    const packedStart = 'Peelback did not find where the original program starts, so the file still begins in the code of the packer.';
+    const failed = doc.status === 'failed' || doc.error || doc.status === 'blocked' || doc.extraction?.status === 'blocked';
+    let heading;
+    if (!item.checks) {
+      heading = 'Saved report';
+      messages.push('This snapshot contains the earlier results. Add the original output folder to check the files again.');
+    } else if (doc.status === 'invalid') {
+      heading = 'Damaged executable';
+      messages.push('This file starts like a Windows program, but Peelback can’t read it: ' + (reason || 'unknown reason') + '.',
+        'If you downloaded it, the download may be incomplete.');
+    } else if (failed) {
+      heading = 'Unpacking stopped';
+      messages.push(reason || 'Peelback could not finish this file. See the technical details below.');
+    } else if (candidates.length && !output) {
+      heading = 'Could not verify the output file';
+      messages.push('The file is missing or differs from the report. Add the original output folder to check it again.');
+    } else if (doc.format === 'integrity-v1') {
+      heading = problems.length ? 'Some files need attention' : item.total ? 'All recorded files match' : 'No files to check';
+      messages.push('This index checks the files saved during the run. Select the main report for unpacking results.');
+    } else if (output?.[0] === 'Innermost program') {
+      const count = list(doc.layers)[final.layer]?.depth ?? 1;
+      if (final.not_emulated) {
+        heading = 'Time limit reached';
+        messages.push('Peelback reached a program inside this file, then ran out of time before it could run it in the emulator. ' +
+          'It may still be packed. Save it and unpack it on its own.');
+      } else if (final.status === 'partial') {
+        heading = 'Incomplete program';
+        messages.push('Peelback reached the program inside this file but could not recover all of it.');
+      } else if (final.status === 'extracted') {
+        heading = 'Inner program not analyzed';
+        messages.push('Peelback reached a program inside this file, then ran out of time or space. Save it and unpack it on its own.');
+      } else if (final.depth_limit) {
+        heading = 'Nesting limit reached';
+        messages.push('Peelback reached its limit for programs inside programs, and there is more inside this one. ' +
+          'Save it and unpack it on its own.');
+      } else if (final.still_packed) {
+        heading = 'Program possibly still packed';
+        messages.push('Peelback reached the program inside this file. It shows signs of packing that Peelback could not remove.');
+      } else if (final.entry_unknown) {
+        heading = 'Sections recovered';
+        messages.push('Peelback reached the program inside this file and recovered its sections.');
+      } else {
+        heading = 'Program unpacked';
+        const run = list(doc.layers)[final.layer]?.run;
+        messages.push(count > 1 ? 'The program sat inside ' + count + ' layers. Peelback removed each of them.' :
+          doc.status !== 'payload-extracted' ? 'Peelback unpacked the program inside this file.' :
+          final.uncertain ? 'This file is a loader.' :
+          run === 'started' ? 'This file is a loader. Peelback saved the program it starts.' :
+          run === 'scheduled' ? 'This file is a loader. Peelback saved the program inside it.' :
+          'This file is a loader. Peelback saved the program inside it, but did not see the loader start it.');
+      }
+      const run = list(doc.layers)[final.layer]?.run;
+      if (final.uncertain) {
+        messages.push(run === 'started' ? 'The loader starts more than one program. Peelback followed the one it started first. ' +
+          'The layers below list every program it saved.' :
+          run === 'scheduled' ? 'The loader sets more than one program to run later, and nothing shows which one runs first. ' +
+          'Check the layers below.' :
+          'The loader released more than one program, and nothing shows which one it runs. Check the layers below.');
+      } else if (run === 'scheduled') {
+        messages.push('This program is set to run later. Peelback did not see it run.');
+      }
+      if (final.entry_unknown) messages.push(packedStart);
+      messages.push('Whether it runs on Windows is still unknown.');
+    } else if (doc.status === 'payload-extracted') {
+      heading = 'Payload extracted';
+      messages.push('This file is a loader. Peelback saved the data it released while it ran in the emulator.');
+    } else if (output?.[0] === 'Rebuilt file') {
+      heading = partial ? 'Incomplete rebuild' : doc.rebuilt_pe.entry_unknown ? 'Sections recovered' : 'Executable rebuilt';
+      messages.push(missing ? 'Peelback could not recover ' + missing + (missing === 1 ? ' section.' : ' sections.') :
+        partial ? 'Peelback saved a rebuilt file but could not recover all the data.' : 'The file passed the integrity check.');
+      if (doc.rebuilt_pe.entry_unknown) messages.push(packedStart);
+      const quality = doc.reconstruction_quality;
+      if (quality?.imports?.complete === false) messages.push('Some links to Windows libraries are missing.');
+      if (doc.rebuilt_pe.appended_size) {
+        messages.push('The data appended to the packed file (' + doc.rebuilt_pe.appended_size + ' bytes) was kept at the end.');
+      }
+      if (quality?.normal_windows_loading_verified !== true) messages.push('Whether it runs on Windows is still unknown.');
+    } else if (doc.format === 'pe') {
+      const recovered = list(doc.recovered_sections).length;
+      const inside = directLayers(doc);
+      const programs = inside.filter(layer => layer.executable).length;
+      const written = inside.filter(layer => ['released','scheduled'].includes(layer.run)).length;
+      const later = inside.filter(layer => layer.run === 'scheduled').length;
+      const setLater = later ? ' It sets ' + (later === 1 ? 'one' : later) + ' to run later.' : '';
+      const bundled = Object.values(doc.wrappers ?? {}).reduce((count,wrapper) => count + list(wrapper?.items).length,0) +
+        inside.filter(layer => layer.parent !== 0 && layer.path).length;
+      const emulation = list(doc.backends).find(backend => backend?.backend === 'unicorn');
+      const managed = Boolean(doc.image?.cli_rva);
+      const ending = endOfRun(doc,emulation);
+      const copied = 'In the emulator, the program only released copies of itself.';
+      heading = doc.still_packed ? 'Possibly still packed' : 'No rebuilt executable';
+      if (programs && !partial) {
+        heading = programs === 1 ? 'Program found inside' : 'Programs found inside';
+        messages.push((programs === 1 ? 'This file stores another program.' : 'This file stores ' + programs + ' other programs.') +
+          ' Peelback saved ' + (programs === 1 ? 'it' : 'them') + ' but did not see this file start ' + (programs === 1 ? 'it.' : 'one.') + setLater);
+      } else if (doc.still_packed) {
+        const sign = [...list(doc.loader_signs),...list(doc.packing_signs?.reasons)].find(s => typeof s === 'string');
+        messages.push('Peelback saw signs of packing but could not unpack this file' + (sign ? ': ' + sign + '.' : '.'));
+      }
+      if (gapNames) messages.push('Peelback couldn’t recover the ' + gapNames + (missing === 1 ? ' section.' : ' sections.'));
+      if (output?.[0] === 'Section map') {
+        const count = list(doc.section_map.ranges).length;
+        messages.push('The section map contains ' + count + (count === 1 ? ' section' : ' sections') +
+          (recovered ? '.' : ' from the original file.') +
+          ' Missing bytes are filled with zeros. This file can’t run.');
+      } else if (output?.[0] === 'Analysis image') {
+        messages.push('You can save the memory image for inspection. It can’t run as a Windows program.');
+      } else if (recovered) {
+        messages.push('Peelback recovered individual sections. Open Files to inspect them.');
+      } else if (partial) {
+        messages.push('This run saved no recovered sections or memory image.');
+      } else if (programs) {
+        if (managed) messages.push('It is a .NET program, and Peelback does not run .NET code.');
+        if (!doc.still_packed) messages.push('The file itself shows no signs of packing.');
+      } else if (doc.still_packed) {
+        messages.push(managed ? 'This is a .NET program, and Peelback does not run .NET code.' : emulation?.copies_itself ? copied :
+          [...(ending.length ? ending : ['The hidden part may need something the emulator does not offer.']),
+            'The technical details list what the emulator ran into.'].join(' '));
+      } else if (bundled) {
+        heading = 'Files found inside';
+        messages.push('This file bundles ' + (bundled === 1 ? 'one file' : bundled + ' files') + '. Open Files to preview or save ' +
+          (bundled === 1 ? 'it.' : 'them.'));
+      } else if (!list(doc.packer_candidates).length && !list(doc.packer_section_indicators).length) {
+        heading = stoppedEarly(doc) ? 'Check not finished' : 'No packing found';
+        messages.push('Every section has its file data, no packer signature matched and nothing looks encrypted.');
+        messages.push(emulation?.copies_itself ? copied :
+          written ? ['In the emulator, the program wrote ' + (written === 1 ? 'one file' : written + ' files') +
+            ' and started nothing.' + setLater + ' Open Files to preview or save ' + (written === 1 ? 'it.' : 'them.'),
+            ...ending].join(' ') :
+          emulation?.status === 'no-results' && emulation.arch ?
+            ['Peelback also ran the program in its emulator and saw it unpack nothing.',...ending,
+              'The emulator covers only part of Windows, so something well hidden could be missed.'].join(' ') :
+          stoppedEarly(doc) ? 'This result rests mostly on the file itself.' :
+          emulation?.status === 'completed' ? ['Peelback also ran the program in its emulator and found no further program in it.',
+            ...ending].join(' ') :
+          emulation?.status === 'no-results' ? 'Peelback could not run this file in its emulator: ' +
+            (emulation.reason ?? 'unknown reason') + '. Something small or well hidden could be missed.' :
+          managed ? 'This is a .NET program. Peelback does not run .NET code, so anything that code decrypts could be missed.' :
+          'Peelback did not emulate this file, so something small or well hidden could be missed.');
+      } else {
+        messages.push('Peelback inspected the executable but could not produce a separate unpacked copy.');
+      }
+    } else if (doc.format === 'batch') {
+      heading = 'Batch results';
+      messages.push('Select a report below to see what happened to each file.');
+    } else {
+      const paths = new Set(list(doc.layers).filter(layer => layer?.retained !== false).map(layer => layer?.path).filter(Boolean));
+      const count = paths.size || (output ? 1 : 0);
+      heading = !count ? 'No files extracted' : count === 1 ? 'Peelback extracted one file' :
+        'Peelback extracted ' + count + ' files';
+      messages.push(!count ? reason || 'Peelback found no supported content to extract.' :
+        partial ? 'Some contents could not be recovered. Open Files to see what was saved.' :
+        'Open Files to preview or save individual files.');
+    }
+    // Layers that were not opened elsewhere on the way to the program on offer.
+    if (!final?.depth_limit && list(doc.layers).some(layer => layer?.depth_limit)) {
+      messages.push('Some programs have more inside that was not opened because of the nesting limit. ' +
+        'Save them and unpack them on their own.');
+    }
+    if (item.checks && !failed && (stoppedEarly(doc) || list(item.stopped).length)) {
+      const released = list(doc.layers).length > 1 || output;
+      messages.push(released ? 'The emulator stopped early with an error, so more may be hidden.' :
+        'The emulator stopped early with an error, so the check could not be finished. Something may be hidden in this file.');
+      if (behaviorFacts(doc).length) messages.push('View report lists what the program did before that.');
+    }
+    if (problems.length) messages.push('Some file checks failed. See the file checks below for details.');
+    return {heading, messages, partial:output?.[0] === 'Innermost program' ? final.status === 'partial' : partial,
+      verifiedPath:output && !failed ? localPath(output[1].path) : null,
+      outputKind:output?.[0], saveLabel:output?.[2]};
+  }
+
+  // One line per layer below the input, in the order Peelback opened them.
+  function layerRows(doc, checks, stopped) {
+    const layers = list(doc.layers);
+    // Offer no download for a file that is missing or differs from what the report describes.
+    const changed = new Set(list(checks).filter(c => c.state !== 'Match').map(c => c.path));
+    const file = path => changed.has(path) ? null : localPath(path);
+    const parents = new Set(layers.map(layer => layer?.parent));
+    const states = {duplicate:'Same as an earlier layer',extracted:'Saved, not analyzed',decoded:'Unpacked',
+      'sections-recovered':'Unpacked','payload-extracted':'Loader, payload saved',partial:'Partly unpacked',
+      blocked:'Could not unpack',invalid:'Damaged',unsupported:'Format not recognized'};
+    return layers.filter(layer => layer && layer.parent !== null && layer.parent !== undefined).map(layer => ({
+      name:String(layer.name ?? 'Unnamed'), depth:Math.min(validSize(layer.depth) ? layer.depth : 1,8),
+      inside:String(layers[layer.parent]?.name ?? ''),
+      origin:[layer.origin,layer.run === 'started' && 'started by the loader',layer.run === 'scheduled' && 'set to run later']
+        .filter(Boolean).map(String).join(', '),
+      state:changed.has(layer.path) || changed.has(layer.result?.path) ? 'Could not verify the file' :
+        layer.depth_limit ? 'More inside, nesting limit reached' :
+        layer.not_emulated ? 'Not run, time limit reached' :
+        layer.result?.entry_unknown && layer.status !== 'partial' ? 'Sections recovered' :
+        states[layer.status] ?? (layer.still_packed ? 'Possibly still packed' :
+          parents.has(layer.id) ? 'Contains other files' :
+          list(stopped).includes(layer.id) ? 'Check not finished' : 'No packing found'),
+      size:layer.size, path:file(layer.path), result:file(layer.result?.path),
+      resultLabel:layer.result?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked', report:localPath(layer.pe_report)}));
+  }
+
+  // What the emulated code did, as [label, text] pairs.
+  function behaviorFacts(doc) {
+    const facts = [];
+    for (const backend of list(doc.backends)) {
+      const seen = backend?.behavior ?? {};
+      for (const command of list(seen.commands)) facts.push(['Started',String(command)]);
+      for (const command of list(backend?.restarts)) facts.push(['Ran again as',String(command)]);
+      for (const process of list(seen.processes)) {
+        if (process?.memory_written) facts.push(['Wrote into another process',String(process.name)]);
+      }
+      for (const file of list(seen.files_written)) facts.push(['Wrote a file',String(file?.path)]);
+      for (const value of list(seen.registry_written)) {
+        facts.push(['Set a registry value',[value?.key,value?.name].filter(Boolean).join('\\') + ' = ' + value?.value]);
+      }
+      const checks = list(backend?.anti_checks);
+      if (checks.length) facts.push(['Looked for an analysis environment',checks.join(', ')]);
+    }
+    return facts;
+  }
+
+  function hexLines(bytes, offset = 0, columns = 8) {
+    const lines = [];
+    for (let i = 0; i < bytes.length; i += columns) {
+      const chunk = bytes.subarray(i,i+columns);
+      const hex = Array.from(chunk, b => b.toString(16).padStart(2,'0')).join(' ');
+      const chars = Array.from(chunk, b => b >= 32 && b < 127 ? String.fromCharCode(b) : '.').join('');
+      lines.push((offset+i).toString(16).padStart(8,'0') + '  ' + hex.padEnd(columns * 3 - 1) + '  ' + chars);
+    }
+    return lines.join('\n');
   }
 
   async function compare(a, b, tick = () => {}) {
@@ -333,9 +629,9 @@ function reviewEngine() {
     const count = end.getUint16(at+10,true);
     const length = end.getUint32(at+12,true);
     const start = end.getUint32(at+16,true);
-    if (count > 256 || length > 8*1024*1024 || start + length !== endStart + at ||
+    if (count > 1000 || length > 8*1024*1024 || start + length !== endStart + at ||
         end.getUint32(at+4,true) || end.getUint16(at+8,true) !== count) {
-      throw Error('Choose a single ZIP with up to 256 entries and no ZIP64 extensions');
+      throw Error('Choose a single ZIP with up to 1000 entries and no ZIP64 extensions');
     }
     const directory = new DataView(await file.slice(start,start+length).arrayBuffer());
     const entries = [], paths = new Set();
@@ -380,6 +676,6 @@ function reviewEngine() {
   }
 
   return {version, sha256, isReport, isLog, isSession, isRun, inspect, group, assess, extract,
-    compare, session, restore, logSummary, localPath, list, references};
+    compare, session, restore, describeResult, layerRows, behaviorFacts, hexLines, logSummary, localPath, list, references};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();

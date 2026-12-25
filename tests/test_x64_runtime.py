@@ -91,6 +91,34 @@ class X64UnwindTests(unittest.TestCase):
         self.assertEqual((ctx["rip"], ctx["rsp"]), (BASE + 0x1700, sp + 8))
 
     @_skip_without_unicorn
+    def test_lookup_reads_updated_entries_in_the_image_table(self):
+        seh = unpack_unicorn.unpack_x64seh
+        mu = _machine()
+        _image_with_function(mu)
+        second = BASE + 0x2000 + 12
+        mu.mem_write(BASE + 0x80 + 24 + 112 + 28, struct.pack("<I", 24))
+        mu.mem_write(second, struct.pack("<III", 0x1200, 0x1300, 0x3000))
+        tables = seh.FunctionTables(mu, BASE, 0x10000)
+        self.assertEqual(tables.lookup(BASE + 0x1200), (BASE, second))
+        mu.mem_write(second, struct.pack("<III", 0x1400, 0x1500, 0x3000))
+        self.assertEqual(tables.lookup(BASE + 0x1400), (BASE, second))
+        self.assertIsNone(tables.lookup(BASE + 0x1200))
+
+    @_skip_without_unicorn
+    def test_restored_context_single_steps_when_the_handler_sets_trap_flag(self):
+        from unicorn import UC_HOOK_INTR
+        seh = unpack_unicorn.unpack_x64seh
+        mu = _machine()
+        mu.mem_write(BASE, b"\x90\x90")
+        interrupts = []
+        mu.hook_add(UC_HOOK_INTR, lambda _, number, _data: interrupts.append(number))
+        ctx = _context(BASE, STACK + 0x8000)
+        ctx["eflags"] |= 0x100
+        seh.write_context(mu, ctx)
+        mu.emu_start(BASE, BASE + 2, count=1)
+        self.assertEqual(interrupts, [1])
+
+    @_skip_without_unicorn
     def test_store_context_leaves_vector_tail_alone(self):
         seh = unpack_unicorn.unpack_x64seh
         mu = _machine()
@@ -105,7 +133,7 @@ class X64UnwindTests(unittest.TestCase):
 class _FakeEnv:
     def __init__(self, mu):
         self.mu = mu
-        self.tick_ms = 1000
+        self.tick = 1000
         self.log = []
         self.cursor = STACK + 0x1000
         self.defproc = 0x7FF900000100
@@ -121,8 +149,8 @@ class _FakeEnv:
     def api_name(self, va):
         return "DefWindowProcW" if va == self.defproc else None
 
-    def _sync_kuser_time(self):
-        pass
+    def _advance(self, tick):
+        self.tick = tick
 
 
 def _drive(result, guest):

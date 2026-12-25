@@ -1,0 +1,291 @@
+"""Exercise the web interface and the job queue between the web and worker containers."""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from review import serve, worker
+from test_cli import pe_fixture
+from test_executables import bundle
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPOSE = ["docker", "compose", "--project-directory", str(ROOT)]
+
+
+def make_queue(root):
+    for folder in ("inbox", "claimed", "done", "cancel"):
+        (root / folder).mkdir(parents=True)
+    return root
+
+
+class Server:
+    def __init__(self, jobs):
+        self.patch = patch.object(serve, "JOBS", jobs)
+        self.patch.start()
+        self.server = serve.ReviewServer(("127.0.0.1", 0), serve.PeelbackHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.patch.stop()
+
+    def request(self, data=None, path="/api/unpack", timeout=60, **headers):
+        host = f"127.0.0.1:{self.server.server_port}"
+        client = http.client.HTTPConnection(host, timeout=timeout)
+        request = {"Origin": "http://" + host, "Content-Type": "application/octet-stream",
+                   "X-Peelback-File": "app.exe", **headers}
+        try:
+            client.request("GET" if data is None else "POST", path, body=data, headers=request)
+            response = client.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            client.close()
+
+
+class QueueTests(unittest.TestCase):
+    """The web side and the worker side of the queue, run on the host with a temporary folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.jobs = make_queue(Path(self.tmp.name) / "jobs")
+        self.scratch = Path(self.tmp.name) / "scratch"
+        self.scratch.mkdir()
+        self.server = Server(self.jobs)
+
+    def tearDown(self):
+        self.server.close()
+        self.tmp.cleanup()
+
+    def start_worker(self):
+        # Run the real worker loop, minus the container self-check, against the temp queue.
+        result = {}
+
+        def run():
+            with patch.dict(os.environ, {"PEELBACK_SCRATCH": str(self.scratch)}):
+                result["code"] = worker.run_once(self.jobs, poll=0.05)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, result
+
+    def test_local_interface(self):
+        status, headers, page = self.server.request(path="/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-unpack="/api/unpack"', page)
+        self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
+        self.assertEqual(headers["X-Frame-Options"], "DENY")
+        self.assertEqual(self.server.request(path="/serve.py")[0], 404)
+        client = http.client.HTTPConnection("127.0.0.1", self.server.server.server_port)
+        client.request("PUT", "/")
+        response = client.getresponse()
+        self.assertEqual((response.status, response.headers["X-Content-Type-Options"]), (501, "nosniff"))
+        client.close()
+
+    def test_rejected_requests_never_reach_the_queue(self):
+        for headers, code in [
+            ({"Origin": "https://example.invalid"}, 403),
+            ({"Host": "other.example"}, 403),
+            ({"Content-Type": "text/plain"}, 415),
+            ({"X-Peelback-File": "..%2Ftest.exe"}, 400),
+            ({"X-Peelback-File": "C%3A%5Ctest.exe"}, 400),
+            ({"Content-Length": str(serve.LIMIT + 1)}, 413),
+        ]:
+            with self.subTest(headers=headers):
+                self.assertEqual(self.server.request(b"data", **headers)[0], code)
+        self.assertEqual(list(self.jobs.rglob("*.*")), [])
+
+    def test_jobs_that_nobody_finishes_are_withdrawn(self):
+        for limit, code, message in (("CLAIM_TIMEOUT", 503, b"docker compose up"), ("TIMEOUT", 504, b"timed out")):
+            with self.subTest(limit), patch.object(serve, limit, 0.3):
+                status, _, body = self.server.request(b"file")
+                self.assertEqual(status, code)
+                self.assertIn(message, body)
+                self.assertEqual(list(self.jobs.rglob("*.*")), [])
+
+    def test_bytes_after_the_upload_do_not_busy_the_server(self):
+        host = f"127.0.0.1:{self.server.server.server_port}"
+        with patch.object(serve, "CLAIM_TIMEOUT", 1), \
+                socket.create_connection(("127.0.0.1", self.server.server.server_port), timeout=30) as client:
+            client.sendall((f"POST /api/unpack HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                            "Content-Type: application/octet-stream\r\nX-Peelback-File: a.exe\r\n"
+                            "Content-Length: 1\r\n\r\nx").encode())
+            used = time.process_time()
+            client.sendall(b"extra")
+            self.assertIn(b"503", client.recv(100))
+            self.assertLess(time.process_time() - used, 0.5)
+
+    def test_pe_round_trip_through_worker(self):
+        thread, result = self.start_worker()
+        status, headers, data = self.server.request(bytes(pe_fixture()))
+        thread.join(30)
+        self.assertEqual(status, 200, data[:200])
+        self.assertEqual(result["code"], 0)
+        self.assertEqual(headers["Content-Type"], "application/zip")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            report = json.loads(archive.read("report.json"))
+            self.assertEqual(report["format"], "pe")
+            self.assertEqual(report["backend_mode"], "unpack-only")
+            self.assertIn("integrity.json", archive.namelist())
+        self.assertEqual(list(self.jobs.rglob("*.*")), [])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_missing_code_exports_a_verified_map_without_claiming_recovery(self):
+        thread, _ = self.start_worker()
+        source = pe_fixture()
+        struct.pack_into("<H", source, 0x86, 2)
+        struct.pack_into("<I", source, 0xD0, 0x3000)
+        struct.pack_into("<8sIIIIIIHHI", source, 0x1B0, b".empty", 0x1000, 0x2000, 0,
+                         0, 0, 0, 0, 0, 0x40000020)
+        status, _, data = self.server.request(source)
+        thread.join(30)
+        self.assertEqual(status, 200, data[:200])
+        with zipfile.ZipFile(io.BytesIO(data)) as result:
+            report = json.loads(result.read("report.json"))
+            self.assertEqual(report["status"], "partial")
+            self.assertNotIn("rebuilt_pe", report)
+            record = report["section_map"]
+            image = result.read(record["path"])
+            self.assertEqual(len(image), 0x3000)
+            self.assertEqual(image[0x1000:0x1200], source[0x200:0x400])
+            self.assertEqual(record["sha256"], sha256(image).hexdigest())
+
+    def test_bundle_and_damaged_input(self):
+        thread, _ = self.start_worker()
+        status, _, data = self.server.request(bundle())
+        thread.join(30)
+        self.assertEqual(status, 200, data[:200])
+        with zipfile.ZipFile(io.BytesIO(data)) as result:
+            report = json.loads(result.read("report.json"))
+            self.assertEqual(result.read(report["extraction"]["path"]), b"hello")
+        thread, _ = self.start_worker()
+        status, _, data = self.server.request(b"MZinvalid")
+        thread.join(30)
+        self.assertEqual(status, 200, data[:200])
+        with zipfile.ZipFile(io.BytesIO(data)) as result:
+            report = json.loads(result.read("report.json"))
+            self.assertEqual((report["status"], report["error"]), ("invalid", "Missing DOS header"))
+
+    def test_two_workers_never_claim_the_same_job(self):
+        names = [f"{index:032x}" for index in range(200)]
+        for name in (*names, "not-a-job-id"):
+            (self.jobs / "inbox" / f"{name}.job").write_bytes(b"x.bin\nabc")
+        together = threading.Barrier(2)
+
+        def work(_):
+            together.wait()
+            return [job[0] for job in iter(lambda: worker.claim(self.jobs), None)]
+        with ThreadPoolExecutor(2) as pool:
+            first, second = pool.map(work, range(2))
+        self.assertEqual(sorted(first + second), names)
+
+    def test_cancelled_job_stops_the_worker(self):
+        job_id = "b" * 32
+        claimed = self.jobs / "claimed" / f"{job_id}.job"
+        claimed.write_bytes(b"x.exe\n" + bytes(pe_fixture()))
+        (self.jobs / "cancel" / job_id).touch()
+        with patch.object(worker, "JOB_TIMEOUT", 30):
+            code, archive = worker.analyze(self.jobs, job_id, claimed, self.scratch)
+        self.assertEqual(code, worker.CANCELLED)
+        self.assertIsNone(archive)
+
+    def test_cancelling_while_the_worker_finishes_leaves_nothing_behind(self):
+        for moment in ("analyze", "finish"):
+            job_id = "c" * 32
+            (self.jobs / "inbox" / f"{job_id}.job").write_bytes(b"x.txt\nhello")
+            work = getattr(worker, moment)
+
+            def then_cancel(*args):
+                result = work(*args)
+                serve.cleanup(job_id, self.jobs)
+                return result
+            with self.subTest(moment), patch.object(worker, moment, then_cancel), \
+                    patch.dict(os.environ, {"PEELBACK_SCRATCH": str(self.scratch)}):
+                self.assertEqual(worker.run_once(self.jobs), 0)
+                self.assertEqual([path for path in self.jobs.rglob("*") if path.is_file()], [])
+
+
+def compose_running():
+    if not shutil.which("docker"):
+        return False
+    try:
+        out = subprocess.run([*COMPOSE, "ps", "--status", "running", "--services"],
+                             capture_output=True, text=True, timeout=20, check=True).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return {"web", "worker"} <= set(out)
+
+
+class ContainerTests(unittest.TestCase):
+    """Run against a live `docker compose up` deployment."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not compose_running():
+            if os.getenv("PEELBACK_REQUIRE_WORKER") == "1":
+                raise AssertionError("Start Peelback with docker compose up -d --build")
+            raise unittest.SkipTest("Start Peelback with docker compose up -d --build to run container tests")
+
+    def request(self, data, **headers):
+        client = http.client.HTTPConnection("localhost:8275", timeout=180)
+        request = {"Origin": "http://localhost:8275", "Content-Type": "application/octet-stream",
+                   "X-Peelback-File": "app.exe", **headers}
+        try:
+            client.request("POST", "/api/unpack", body=data, headers=request)
+            response = client.getresponse()
+            return response.status, response.read()
+        finally:
+            client.close()
+
+    def test_unpack_through_containers(self):
+        for _ in range(3):
+            status, data = self.request(bytes(pe_fixture()))
+            if status != 429:
+                break
+            time.sleep(2)
+        self.assertEqual(status, 200, data[:200])
+        with zipfile.ZipFile(io.BytesIO(data)) as result:
+            self.assertEqual(json.loads(result.read("report.json"))["format"], "pe")
+
+    def test_effective_worker_restrictions(self):
+        probe = """
+import os, pathlib, socket, sys
+sys.path.insert(0, '/opt/peelback/review')
+import worker
+assert worker.isolated()
+assert not pathlib.Path('/var/run/docker.sock').exists()
+assert not pathlib.Path('/Users').exists()
+assert os.statvfs('/tmp').f_files <= 4096
+assert not pathlib.Path('/proc/net/route').read_text().splitlines()[1:]
+with socket.socket() as sock:
+    sock.settimeout(0.5)
+    assert sock.connect_ex(('192.0.2.1', 80)) != 0
+if pathlib.Path('/sys/fs/cgroup/memory.max').is_file():
+    assert int(pathlib.Path('/sys/fs/cgroup/memory.max').read_text()) <= 1536 * 1024**2
+    assert int(pathlib.Path('/sys/fs/cgroup/pids.max').read_text()) <= 32
+print('ok')
+"""
+        result = subprocess.run([*COMPOSE, "run", "--rm", "--no-deps", "-T", "--entrypoint",
+                                 "/usr/local/bin/python", "worker", "-B", "-c", probe],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

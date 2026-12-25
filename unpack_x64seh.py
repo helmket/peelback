@@ -31,6 +31,8 @@ EXCEPTION_TARGET_UNWIND = 0x20
 EXCEPTION_COLLIDED_UNWIND = 0x40
 
 STATUS_UNWIND = 0xC0000027
+EXCEPTION_EXECUTE_HANDLER = 1
+MAX_SCOPES = 4096
 
 _UC_GP = None
 
@@ -49,6 +51,11 @@ def _uc_regs():
     return _UC_GP
 
 
+# Flag in ContextFlags, and the bytes that it stands for: control, integer, segments, floating point, debug registers.
+CONTEXT_PARTS = ((1, 0x38, 0x3A), (1, 0x42, 0x48), (1, 0x98, 0xA0), (1, 0xF8, 0x100), (2, 0x78, 0x98), (2, 0xA0, 0xF8),
+                 (4, 0x3A, 0x42), (8, 0x34, 0x38), (8, 0x100, 0x300), (0x10, 0x48, 0x78))
+
+
 def read_context(mu):
     """Capture the live Unicorn register state as a context dictionary."""
     regs = _uc_regs()
@@ -65,7 +72,7 @@ def write_context(mu, ctx):
     regs = _uc_regs()
     for name, reg in zip(GP_NAMES, regs["gp"]):
         mu.reg_write(reg, ctx[name] & 0xFFFFFFFFFFFFFFFF)
-    mu.reg_write(regs["eflags"], ctx.get("eflags", 0x202) & ~0x100)
+    mu.reg_write(regs["eflags"], ctx.get("eflags", 0x202))
     for reg, value in zip(regs["xmm"], ctx.get("xmm", ())):
         mu.reg_write(reg, value)
     mu.reg_write(regs["rip"], ctx["rip"])
@@ -140,8 +147,6 @@ class FunctionTables:
         self.image_base = image_base
         self.image_size = image_size
         self.dynamic = []
-        self._cache_key = None
-        self._cache = None
 
     def _image_table(self):
         mu = self.mu
@@ -149,26 +154,20 @@ class FunctionTables:
         rva, size = struct.unpack("<II", bytes(mu.mem_read(self.image_base + nt_off + 24 + 112 + 24, 8)))
         if not rva or size < 12 or rva + size > self.image_size:
             return None
-        count = size // 12
-        first = bytes(mu.mem_read(self.image_base + rva, 12))
-        key = (rva, count, first)
-        if key != self._cache_key:
-            self._cache = bytes(mu.mem_read(self.image_base + rva, count * 12))
-            self._cache_key = key
-        return self.image_base + rva, count, self._cache
+        return self.image_base + rva, size // 12
 
-    @staticmethod
-    def _search(table, count, rel_pc):
+    def _search(self, table_va, count, rel_pc):
         low, high = 0, count - 1
         while low <= high:
             mid = (low + high) // 2
-            begin, end = struct.unpack_from("<II", table, mid * 12)
+            entry = table_va + mid * 12
+            begin, end = struct.unpack("<II", self.mu.mem_read(entry, 8))
             if rel_pc < begin:
                 high = mid - 1
             elif rel_pc >= end:
                 low = mid + 1
             else:
-                return mid
+                return entry
         return None
 
     def add(self, table_va, count, base):
@@ -184,20 +183,18 @@ class FunctionTables:
         if self.image_base <= pc < self.image_base + self.image_size:
             found = self._image_table()
             if found:
-                table_va, count, table = found
-                index = self._search(table, count, pc - self.image_base)
-                if index is not None:
-                    return self.image_base, table_va + index * 12
+                entry = self._search(*found, pc - self.image_base)
+                if entry is not None:
+                    return self.image_base, entry
         for table_va, count, base in self.dynamic:
             if pc < base or count <= 0 or count > 0x100000:
                 continue
             try:
-                table = bytes(self.mu.mem_read(table_va, count * 12))
+                entry = self._search(table_va, count, pc - base)
             except Exception:
                 continue
-            index = self._search(table, count, pc - base)
-            if index is not None:
-                return base, table_va + index * 12
+            if entry is not None:
+                return base, entry
         return None
 
 
@@ -323,6 +320,38 @@ def unwind_frame(mu, tables, handler_type, ctx):
     image_base, function_va = found
     handler, data, frame = virtual_unwind(mu, handler_type, image_base, pc, function_va, ctx)
     return handler, data, frame, image_base, function_va
+
+
+def scope_handler(mu, record_va, frame, dispatcher_va):
+    """__C_specific_handler: ask the filters of the __try blocks around a fault, or run their __finally blocks.
+
+    Yields the calls to make, as (function, arguments). The result is a disposition or, for a block that takes the
+    exception, an unwind event for the emulator.
+    """
+    code, flags = struct.unpack("<II", mu.mem_read(record_va, 8))
+    pc, image, _, _, target_ip, context_va, _, table, history, index = struct.unpack("<9QI", mu.mem_read(dispatcher_va, 76))
+    count = min(struct.unpack("<I", mu.mem_read(table, 4))[0], MAX_SCOPES)
+    scopes = list(struct.iter_unpack("<4I", mu.mem_read(table + 4, 16 * count)))
+    for index, (begin, end, handler, target) in list(enumerate(scopes))[index:]:
+        if not begin <= pc - image < end:
+            continue
+        if flags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND):
+            if not target:
+                mu.mem_write(dispatcher_va + 0x48, struct.pack("<I", index + 1))  # It runs once, even if it faults.
+                yield image + handler, [1, frame]
+            elif flags & EXCEPTION_TARGET_UNWIND and target_ip == image + target:
+                break
+        elif target:
+            answer = EXCEPTION_EXECUTE_HANDLER
+            if handler != EXCEPTION_EXECUTE_HANDLER:
+                pointers = dispatcher_va - 16
+                mu.mem_write(pointers, struct.pack("<QQ", record_va, context_va))
+                answer = (yield image + handler, [pointers, frame]) & 0xFFFFFFFF
+            if answer >> 31:
+                return 0
+            if answer:
+                return "unwind", frame, image + target, record_va, code, context_va, history
+    return 1
 
 
 def pack_dispatcher_context(control_pc, image_base, function_va, frame, target_ip,

@@ -1,204 +1,209 @@
 """Bounded extractors for PyInstaller MEI archives, Electron ASAR bundles, and PE overlays."""
 
 from hashlib import sha256
-import json
 from pathlib import Path
 import re
 import struct
 import zlib
 
-from unpack_formats import FormatError, detect_format
+from unpack_formats import (ARCHIVE_FORMATS, CONTAINER_GUIDANCE, MEI_MAGIC, FormatError, asar_files, detect_format,
+                            find_archive, is_asar, pyinstaller_cookie)
 
 
-MEI_MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
 MAX_WRAPPER_FILES = 512
 MAX_WRAPPER_BYTES = 128 * 1024 * 1024
+MAX_MEMBER_PATH = 200
+DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{number}" for port in ("COM", "LPT") for number in range(1, 10))}
 
 
 def _safe_relpath(raw_name):
     parts = [p for p in re.split(r"[\\/]+", raw_name) if p and p not in (".", "..")]
-    safe = [re.sub(r"[^A-Za-z0-9._-]", "_", p)[:80] or "item" for p in parts]
+    safe = [re.sub(r"[^A-Za-z0-9._-]", "_", p)[:80].rstrip(".") or "item" for p in parts]
+    safe = [f"_{p}" if p.split(".")[0].upper() in DEVICE_NAMES else p for p in safe]
     return Path(*safe) if safe else Path("item.bin")
 
 
-def is_asar(data):
-    """Detect Electron ASAR Pickle header (size=4, header_size, header_str_size, '{')."""
-    if len(data) < 20:
-        return False
-    p_size, h_size, str_size, json_len = struct.unpack_from("<IIII", data, 0)
-    if p_size != 4 or h_size < 12 or h_size > 16 * 1024 * 1024:
-        return False
-    if str_size != h_size - 4 or json_len == 0 or 16 + json_len > len(data):
-        return False
-    return data[16:17] == b"{"
+class Members:
+    """Saves what a wrapper contains. A member that cannot be saved costs a warning and never the report."""
+
+    def __init__(self, label, folder, warnings, limit, files):
+        self.label, self.folder, self.warnings, self.limit, self.files = label, folder, warnings, limit, files
+        self.items, self.total, self.used = [], 0, set()
+
+    def warn(self, text):
+        if self.warnings is not None and text not in self.warnings:
+            self.warnings.append(text)
+
+    def _place(self, name, suffix):
+        """A path that no other member uses. Different names can become the same one, or name a folder of another."""
+        path = _safe_relpath(name)
+        path = path.with_name(path.name + suffix)
+        folders = {str(parent).lower() + "/" for parent in path.parents if parent.name}
+        key = str(path).lower()
+        number = len(self.items)
+        while len(key) > MAX_MEMBER_PATH or {key, key + "/", *(folder[:-1] for folder in folders)} & self.used:
+            path, number = Path(f"{number:04d}-{_safe_relpath(name).name}{suffix}"), number + 1
+            key, folders = str(path).lower(), set()
+        self.used |= {key, *folders}
+        return path
+
+    def add(self, name, blob, declared=None, ended=True, **details):
+        """Save one member. False when nothing more fits.
+
+        A member that is not as long as declared, or whose stream ended early, is kept and marked as incomplete.
+        """
+        if len(self.items) >= self.files:
+            self.warn(f"{self.label} file limit reached. The remaining members were not extracted.")
+            return False
+        if self.total + len(blob) > self.limit:
+            self.warn(f"{self.label} output byte limit reached. The remaining members were not extracted.")
+            return False
+        incomplete = not ended or declared is not None and len(blob) != declared
+        path = self._place(name, ".incomplete" if incomplete else "")
+        try:
+            (self.folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.folder / path).write_bytes(blob)
+        except OSError as exc:
+            self.warn(f"{self.label} member could not be saved: {exc.strerror}")
+            return True
+        self.total += len(blob)
+        if incomplete:
+            self.warn(f"{self.label} member is incomplete, {len(blob)} bytes were read and {declared} are declared: {name}")
+            details["incomplete"] = True
+        self.items.append({"name": name, **details, "path": path.as_posix(), "size": len(blob),
+                           "sha256": sha256(blob).hexdigest()})
+        return True
+
+    def outside(self, count):
+        if count:
+            self.warn(f"{self.label} members that lie outside the archive were not extracted: {count}")
+
+    def report(self, kind, **details):
+        return {"format": kind, **details, "extracted_count": len(self.items), "total_bytes": self.total, "items": self.items}
 
 
-def extract_asar(data, out_dir, warnings=None):
+def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
     """Extract an Electron ASAR archive into out_dir with strict bounds."""
     if not is_asar(data):
         raise FormatError("Not a valid ASAR archive")
-    _, h_size, _, json_len = struct.unpack_from("<IIII", data, 0)
-    base_off = 8 + h_size
-    if base_off > len(data):
-        raise FormatError("ASAR header exceeds file length")
-    try:
-        tree = json.loads(data[16:16 + json_len].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise FormatError(f"Invalid ASAR JSON header: {exc}") from exc
-    if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
-        raise FormatError("ASAR header is missing root 'files' object")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    extracted = []
-    total_bytes = 0
-
-    def walk(node, prefix):
-        nonlocal total_bytes
-        for name, meta in node.items():
-            if len(extracted) >= MAX_WRAPPER_FILES:
-                if warnings is not None:
-                    warnings.append("ASAR file extraction limit reached")
-                return
-            if not isinstance(meta, dict):
-                continue
-            rel = _safe_relpath(f"{prefix}/{name}" if prefix else name)
-            if "files" in meta and isinstance(meta["files"], dict):
-                walk(meta["files"], str(rel))
-            elif "offset" in meta and "size" in meta and not meta.get("unpacked"):
-                try:
-                    off = int(meta["offset"])
-                    size = int(meta["size"])
-                except (TypeError, ValueError):
-                    continue
-                if off < 0 or size < 0 or base_off + off + size > len(data):
-                    continue
-                if total_bytes + size > MAX_WRAPPER_BYTES:
-                    if warnings is not None:
-                        warnings.append("ASAR output byte limit reached")
-                    return
-                blob = data[base_off + off:base_off + off + size]
-                dest = out_dir / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(blob)
-                total_bytes += size
-                extracted.append({
-                    "path": str(rel).replace("\\", "/"),
-                    "size": size,
-                    "sha256": sha256(blob).hexdigest(),
-                })
-
-    walk(tree["files"], "")
-    return {"format": "asar", "extracted_count": len(extracted), "total_bytes": total_bytes, "items": extracted}
+    members = Members("ASAR", out_dir, warnings, limit, files)
+    outside = 0
+    for name, start, size in asar_files(data, external=members.warn):
+        if start is None:
+            outside += 1
+        elif not members.add(name, data[start:start + size], size):
+            break
+    members.outside(outside)
+    return members.report("asar")
 
 
-def extract_pyinstaller(data, out_dir, warnings=None):
+def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
     """Locate and extract a PyInstaller MEI CArchive from a PE or overlay."""
-    pos = data.rfind(MEI_MAGIC)
-    if pos == -1:
+    cookie = pyinstaller_cookie(data)
+    if cookie is None:
         return None
-    tail = len(data) - pos
-    # PyInstaller 2.1+ cookie is 88 bytes (8 magic + 4 pkg_len + 4 toc + 4 toc_len + 4 pyver + 64 pylibname)
-    # PyInstaller 2.0 cookie is 24 bytes (8 magic + 4 pkg_len + 4 toc + 4 toc_len + 4 pyver)
-    cookie_len = None
-    pylib = ""
-    if tail >= 88:
-        pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", data, pos + 8)
-        if 0 < pkg_len <= len(data) and 0 <= toc_off < pkg_len and 0 < toc_len <= pkg_len - toc_off:
-            cookie_len = 88
-            pylib = data[pos + 24:pos + 88].split(b"\x00", 1)[0].decode("utf-8", "replace")
-    if cookie_len is None and tail >= 24:
-        pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">iiii", data, pos + 8)
-        if 0 < pkg_len <= len(data) and 0 <= toc_off < pkg_len and 0 < toc_len <= pkg_len - toc_off:
-            cookie_len = 24
-    if cookie_len is None:
-        return None
+    archive_start, toc_off, toc_end, cookie_len, pyver = cookie
+    pylib = data[toc_end + 24:toc_end + cookie_len].split(b"\0", 1)[0].decode("utf-8", "replace")
 
-    archive_start = pos + cookie_len - pkg_len
-    if archive_start < 0:
-        return None
-    toc_start = archive_start + toc_off
-    toc_end = toc_start + toc_len
-    if toc_end > len(data):
-        return None
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    extracted = []
-    total_bytes = 0
-    cur = toc_start
-    while cur + 18 <= toc_end and len(extracted) < MAX_WRAPPER_FILES:
-        entry_len, dpos, dlen, ulen, cflag, tcode = struct.unpack_from(">iIIIbb", data, cur)
-        if entry_len < 18 or cur + entry_len > toc_end:
+    members = Members("PyInstaller", out_dir, warnings, limit, files)
+    cur, outside = archive_start + toc_off, 0
+    legacy_key = has_pyz = has_pylib = False
+    saving = True
+    while cur < toc_end:
+        if cur + 18 > toc_end:
+            members.warn("PyInstaller table of contents ends before the last entry header.")
+            break
+        entry_len, dpos, dlen, ulen, cflag, tcode = struct.unpack_from(">IIIIBB", data, cur)
+        if entry_len < 18 or cur + entry_len > toc_end or cflag not in (0, 1):
+            members.warn("PyInstaller table of contents contains an invalid entry.")
             break
         raw_name = data[cur + 18:cur + entry_len].split(b"\x00", 1)[0].decode("utf-8", "replace")
         cur += entry_len
-        if dpos + dlen > pkg_len or archive_start + dpos + dlen > len(data):
+        if dpos + dlen > toc_off:
+            outside += 1
             continue
-        raw_blob = data[archive_start + dpos:archive_start + dpos + dlen]
+        legacy_key |= tcode in (ord("m"), ord("M")) and raw_name in ("pyimod00_crypto_key", "pyimod00_crypto_key.pyc")
+        has_pyz |= tcode == ord("z")
+        if pylib and tcode in (ord("b"), ord("n")):
+            has_pylib |= raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == pylib.casefold()
+        if not saving:
+            continue
+        remaining = limit - members.total
+        if tcode == ord("o"):
+            continue
+        if tcode == ord("d"):
+            members.warn(f"PyInstaller dependency {raw_name} is stored outside this CArchive.")
+            continue
+        if ulen > remaining or not cflag and dlen > remaining:
+            members.warn(f"Skipped PyInstaller member over output limit: {raw_name}")
+            continue
+        raw_blob = memoryview(data)[archive_start + dpos:archive_start + dpos + dlen]
+        ended = True
         if cflag:
             try:
                 dec = zlib.decompressobj()
-                blob = dec.decompress(raw_blob, min(max(ulen, dlen) + 64, MAX_WRAPPER_BYTES) + 1)
+                blob = dec.decompress(raw_blob, remaining + 1)
             except zlib.error:
-                if warnings is not None:
-                    warnings.append(f"Skipped corrupt PyInstaller entry {raw_name}")
+                members.warn(f"Skipped corrupt PyInstaller entry {raw_name}")
                 continue
+            ended = dec.eof and not dec.unused_data
         else:
             blob = raw_blob
-        if total_bytes + len(blob) > MAX_WRAPPER_BYTES:
-            if warnings is not None:
-                warnings.append("PyInstaller output byte limit reached")
-            break
-        rel = _safe_relpath(raw_name)
-        dest = out_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(blob)
-        total_bytes += len(blob)
-        extracted.append({
-            "name": raw_name,
-            "type": chr(tcode) if 32 <= tcode < 127 else f"{tcode:#x}",
-            "compressed": bool(cflag),
-            "path": str(rel).replace("\\", "/"),
-            "size": len(blob),
-            "sha256": sha256(blob).hexdigest(),
-        })
-
-    return {
-        "format": "pyinstaller",
-        "python_version": pyver,
-        "pylib": pylib,
-        "archive_offset": archive_start,
-        "archive_size": pkg_len,
-        "extracted_count": len(extracted),
-        "total_bytes": total_bytes,
-        "items": extracted,
-    }
+        saving = members.add(raw_name, blob, ulen, ended, type=chr(tcode) if 32 <= tcode < 127 else f"{tcode:#x}",
+                             compressed=bool(cflag))
+    members.outside(outside)
+    if legacy_key and has_pyz:
+        members.warn("PyInstaller PYZ is encrypted. Use a compatible PyInstaller PYZ extractor with the key.")
+    return members.report("pyinstaller", python_version=pyver, pylib=pylib, archive_offset=archive_start,
+                          archive_size=toc_end + cookie_len - archive_start,
+                          **({"python_library_in_archive": has_pylib} if pylib else {}),
+                          **({"legacy_pyz_key": True} if legacy_key else {}),
+                          **({"pyz_status": "encrypted" if legacy_key else "nested archive"} if has_pyz else {}))
 
 
-def inspect_pe_overlay(data, pe, stage, warnings=None):
-    """Carve PE overlay bytes and run PyInstaller / ASAR extractors when matched."""
+def inspect_pe_overlay(data, pe, stage, warnings, room=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
+    """Run the PyInstaller and ASAR extractors when matched, then save the PE overlay itself.
+
+    room and files are how much may be written. The extracted files come first, since the overlay is part of the input.
+    """
     wrappers = {}
-    if pe.extent < len(data):
-        overlay = data[pe.extent:]
-        ov_dir = stage / "overlay"
-        ov_dir.mkdir(parents=True, exist_ok=True)
-        (ov_dir / "overlay.bin").write_bytes(overlay)
-        ov_fmt = "asar" if is_asar(overlay) else detect_format(overlay)
+    offset, overlay = pe.appended(data)
+    for kind, label, extract, source in (("asar", "ASAR", extract_asar, overlay if is_asar(overlay) else b""),
+                                         ("pyinstaller", "PyInstaller", extract_pyinstaller, data)):
+        used = sum(item["total_bytes"] for item in wrappers.values())
+        count = sum(item["extracted_count"] for item in wrappers.values())
+        try:
+            found = extract(source, stage / "wrappers" / kind, warnings, min(room, MAX_WRAPPER_BYTES) - used,
+                            min(files, MAX_WRAPPER_FILES) - count) if source else None
+        except FormatError as exc:
+            warnings.append(f"{label} extraction failed: {exc}")
+        else:
+            if found:
+                wrappers[kind] = found
+    if overlay:
+        # A PyInstaller archive starts with a compressed member and would pass for a zlib stream.
+        kind, begin = next(iter(wrappers), None), 0
+        if kind is None:
+            begin = find_archive(overlay)
+            kind = detect_format(overlay[begin:])
+        reason = CONTAINER_GUIDANCE.get(kind)
+        if reason:
+            warnings.append(reason)
         wrappers["overlay"] = {
-            "offset": pe.extent,
+            "offset": offset,
+            **({"archive_offset": begin} if begin else {}),
             "size": len(overlay),
             "sha256": sha256(overlay).hexdigest(),
-            "detected_format": ov_fmt,
-            "path": "overlay/overlay.bin",
-            "extracted_count": 1,
+            "detected_format": kind,
+            **({"reason": reason} if reason else {}),
         }
-        if is_asar(overlay):
-            try:
-                wrappers["asar"] = extract_asar(overlay, stage / "wrappers" / "asar", warnings)
-            except FormatError as exc:
-                if warnings is not None:
-                    warnings.append(f"ASAR extraction failed: {exc}")
-
-    pyi = extract_pyinstaller(data, stage / "wrappers" / "pyinstaller", warnings)
-    if pyi is not None:
-        wrappers["pyinstaller"] = pyi
+        used = sum(item["total_bytes"] for item in wrappers.values() if "total_bytes" in item)
+        # The contents of an archive are worth more than another copy of it, and they are usually larger.
+        needed = len(overlay) * (4 if kind in ARCHIVE_FORMATS and not reason else 1)
+        if files > sum(item.get("extracted_count", 0) for item in wrappers.values()) and used + needed <= room:
+            (stage / "overlay").mkdir(parents=True, exist_ok=True)
+            (stage / "overlay" / "overlay.bin").write_bytes(overlay)
+            wrappers["overlay"].update(path="overlay/overlay.bin", extracted_count=1)
+        else:
+            warnings.append("The data appended to the file was not saved separately because of the output limit.")
     return wrappers

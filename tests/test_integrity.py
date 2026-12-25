@@ -1,3 +1,4 @@
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -7,6 +8,8 @@ import tempfile
 import unittest
 
 from unpack_integrity import verify, write_index
+# These tests run the internal CLI on the host with synthetic fixtures only.
+os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
 
 class IntegrityTests(unittest.TestCase):

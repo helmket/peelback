@@ -1,0 +1,391 @@
+"""Find PE images inside buffers and turn loaded images back into files."""
+
+import re
+import struct
+
+PAGE = 0x1000
+MAX_IMAGE = 64 * 1024 * 1024
+MAX_IMPORT_SLOTS = 0x10000
+MAX_DRIFT = 0.05  # Share of a section that a program may change in its own data while it starts.
+# Payloads that a loader has already changed in memory, unlike a file it wrote or carried.
+LOADED_ORIGINS = ("loaded image", "process image", "memory of", "program started", "program without", "damaged")
+MACHINES = {0x14C: 0x10B, 0x8664: 0x20B, 0x1C0: 0x10B, 0x1C4: 0x10B, 0xAA64: 0x20B}
+STAND_IN_STAMP = 0x65123456  # The time stamp of the system DLLs that the emulators build.
+# Their 16-byte slots: the start of a 32-bit function (or a jump or a breakpoint over it), a 64-bit system call, a
+# return or a breakpoint, data such as the command line of msvcrt, and the NOPs where 32-bit programs return to system code.
+STUB_SLOT = re.compile(rb"(?s)(?:\x8b\xff\x55\x8b\xec|\xe9....|\xcc\xc3\x55\x8b\xec)\x5d\xff\x25\0{4}\xcc{4}"
+                       rb"|\x4c\x8b\xd1\xb8....\x0f\x05\xc3\x90{5}|\xc3\x90{15}|\xcc\xc3\x90{14}|.{4}\0{12}|\x90{16}")
+TEXT_BYTES = bytes((0, *range(32, 127)))
+
+
+def _headers(data, start):
+    """Parse the PE headers at start. Returns None unless they are consistent."""
+    if data[start:start + 2] != b"MZ" or len(data) - start < 0x100:
+        return None
+    nt = struct.unpack_from("<I", data, start + 0x3C)[0]
+    if not 4 <= nt <= 0x1000 or start + nt + 0x108 > len(data) or data[start + nt:start + nt + 4] != b"PE\0\0":
+        return None
+    machine, count = struct.unpack_from("<HH", data, start + nt + 4)
+    optional_size = struct.unpack_from("<H", data, start + nt + 20)[0]
+    optional = start + nt + 24
+    if MACHINES.get(machine) != struct.unpack_from("<H", data, optional)[0] or not 1 <= count <= 96:
+        return None
+    section_alignment, file_alignment = struct.unpack_from("<II", data, optional + 32)
+    image_size, headers_size = struct.unpack_from("<II", data, optional + 56)
+    table = optional + optional_size
+    if table - start + 40 * count > image_size or image_size > MAX_IMAGE or table + 40 * count > len(data):
+        return None
+    sections = [struct.unpack_from("<IIII", data, table + 40 * i + 8) for i in range(count)]
+    if any(rva >= image_size for _, rva, _, _ in sections):
+        return None
+    return {"nt": nt, "optional": optional - start, "table": table - start, "count": count, "image_size": image_size,
+            "headers_size": headers_size, "section_alignment": section_alignment, "file_alignment": file_alignment,
+            "sections": sections}
+
+
+def _tables_moved(data, start, info):
+    """Whether an import, resource or relocation table sits at its virtual address where that differs from the file."""
+    optional = start + info["optional"]
+    directories = optional + (112 if struct.unpack_from("<H", data, optional)[0] == 0x20B else 96)
+    moved = [(rva, rva + size) for _, rva, size, raw in info["sections"] if size and raw != rva]
+    for index in (1, 2, 5):
+        rva, size = struct.unpack_from("<II", data, directories + 8 * index)
+        position = start + rva
+        if size < 8 or position + 20 > len(data) or not any(low <= rva < high for low, high in moved):
+            continue
+        if index == 1:
+            name = start + struct.unpack_from("<I", data, position + 12)[0]
+            return re.match(rb"[\w.+-]{1,64}\.(?:dll|drv|exe|sys|ocx)\0", data[name:name + 72], re.I) is not None
+        if index == 2:
+            flags, _, _, named, numbered = struct.unpack_from("<IIIHH", data, position)
+            return flags == 0 and 0 < named + numbered < 256
+        page, length = struct.unpack_from("<II", data, position)
+        return not page % PAGE and page < info["image_size"] and 8 <= length <= size and not length % 4
+    return False
+
+
+def _loaded(data, start, info):
+    """Whether the sections sit at their virtual addresses instead of their file offsets."""
+    if all(raw == rva or not size for _, rva, size, raw in info["sections"]):
+        return False
+    first = min(rva for _, rva, _, _ in info["sections"])
+    raw = [offset for _, _, size, offset in info["sections"] if size and offset]
+    if not raw or first > len(data) - start:
+        return not raw
+    if min(raw) >= first:
+        return _tables_moved(data, start, info)
+    # A loader leaves zeros between the headers and the first section. A file has its first section there.
+    gap = data[start + max(min(raw), info["table"] + 40 * info["count"]):start + first]
+    if any(gap):
+        return False
+    # A zero-filled prefix is also possible in the file. Check where its entry actually has bytes.
+    entry = struct.unpack_from("<I", data, start + info["optional"] + 16)[0]
+    if entry and not any(data[start + entry:start + entry + 16]):
+        for _, rva, size, offset in info["sections"]:
+            if offset and rva <= entry < rva + size:
+                at = start + offset + entry - rva
+                if any(data[at:min(at + 16, start + offset + size)]):
+                    return False
+    return True
+
+
+def _directory(image, optional, index):
+    """The RVA and size of one data directory, or zeros when the image leaves it out."""
+    first = optional + (112 if struct.unpack_from("<H", image, optional)[0] == 0x20B else 96)
+    if index >= struct.unpack_from("<I", image, first - 4)[0]:
+        return 0, 0
+    return struct.unpack_from("<II", image, first + 8 * index)
+
+
+def relocations(image, optional):
+    """Yield (RVA, size) for each pointer that Windows adjusts when it moves this image. Offsets are RVAs."""
+    position, size = _directory(image, optional, 5)
+    end = min(position + size, len(image))
+    while 0 < position <= end - 8:
+        page, length = struct.unpack_from("<II", image, position)
+        if length < 8 or length & 1 or position + length > end:
+            return
+        for entry, in struct.iter_unpack("<H", image[position + 8:position + length]):
+            width = {3: 4, 10: 8}.get(entry >> 12)
+            if width and page + (entry & 0xFFF) + width <= len(image):
+                yield page + (entry & 0xFFF), width
+        position += length
+
+
+def load_image(data, base=None):
+    """The memory that Windows gives a mapped image section: a PE file with its sections in place, adjusted to run at base.
+
+    Returns None when data is no PE file.
+    """
+    info = _headers(data, 0)
+    if info is None:
+        return None
+    image = bytearray(info["image_size"])
+    headers = data[:min(info["headers_size"], len(image))]
+    image[:len(headers)] = headers
+    for virtual, rva, size, raw in info["sections"]:
+        if not size or (not raw and info["section_alignment"] >= PAGE):
+            continue
+        if info["section_alignment"] >= PAGE:
+            size += raw & 0x1FF
+            raw &= ~0x1FF
+        size = min(size, (virtual + PAGE - 1) & -PAGE or size, len(image) - rva)
+        piece = data[raw:raw + size]
+        image[rva:rva + len(piece)] = piece
+    if base is not None:
+        _relocate(image, info["optional"], base)
+    return bytes(image)
+
+
+def preferred_base(image):
+    optional = struct.unpack_from("<I", image, 0x3C)[0] + 24
+    wide = struct.unpack_from("<H", image, optional)[0] == 0x20B
+    return struct.unpack_from("<Q" if wide else "<I", image, optional + (24 if wide else 28))[0]
+
+
+def _relocate(image, optional, base):
+    """Adjust the pointers in an image, whose offsets are RVAs, and the address in its header to base."""
+    delta = base - preferred_base(image)
+    for rva, width in relocations(image, optional) if delta else ():
+        value = int.from_bytes(image[rva:rva + width], "little") + delta
+        image[rva:rva + width] = (value & (1 << 8 * width) - 1).to_bytes(width, "little")
+    wide = struct.unpack_from("<H", image, optional)[0] == 0x20B
+    struct.pack_into("<Q" if wide else "<I", image, optional + (24 if wide else 28), base)
+
+
+def _undo_relocations(image, optional, base):
+    """Give an image that was adjusted to run at base the pointers of its own file back.
+
+    Returns False when the image does not say which pointers those are.
+    """
+    preferred = preferred_base(image)
+    pointers = [(rva, width, int.from_bytes(image[rva:rva + width], "little")) for rva, width in relocations(image, optional)]
+    adjusted = sum(base <= value <= base + len(image) for _, _, value in pointers)
+    if adjusted > sum(preferred <= value <= preferred + len(image) for _, _, value in pointers):
+        for rva, width, value in pointers:
+            image[rva:rva + width] = (value - base + preferred & (1 << 8 * width) - 1).to_bytes(width, "little")
+    return bool(pointers)
+
+
+def image_to_file(image, info=None, entry_rva=None, image_base=None, runs=False):
+    """Rewrite a loaded PE image so its file offsets equal its virtual addresses.
+
+    `image_base` is the address the image was found at. `runs` says that its code was started there.
+    """
+    info = info or _headers(image, 0)
+    out = bytearray(info["image_size"])
+    optional, table = info["optional"], info["table"]
+    head = min(len(image), len(out), max(info["headers_size"], table + 40 * info["count"]))
+    out[:head] = image[:head]
+    alignment = info["file_alignment"]
+    if not 0 < alignment <= 0x10000 or alignment & (alignment - 1):
+        alignment = 512
+        struct.pack_into("<I", out, optional + 36, alignment)
+    ordered = sorted(rva for _, rva, _, _ in info["sections"])
+    for index, (virtual, rva, size, _) in enumerate(info["sections"]):
+        following = next((other for other in ordered if other > rva), info["image_size"])
+        length = min((max(virtual, size) + alignment - 1) & -alignment, following - rva)
+        chunk = image[rva:min(rva + length, len(image))]
+        out[rva:rva + len(chunk)] = chunk
+        struct.pack_into("<II", out, table + 40 * index + 16, length, rva if length else 0)
+    if entry_rva is not None:
+        struct.pack_into("<I", out, optional + 16, entry_rva)
+    if image_base is not None and not _undo_relocations(out, optional, image_base) and runs:
+        wide = struct.unpack_from("<H", out, optional)[0] == 0x20B
+        struct.pack_into("<Q" if wide else "<I", out, optional + (24 if wide else 28), image_base)
+    # The certificate directory holds a file offset, which no longer points at anything.
+    security = optional + (112 if struct.unpack_from("<H", out, optional)[0] == 0x20B else 96) + 4 * 8
+    if security + 8 <= table:
+        struct.pack_into("<II", out, security, 0, 0)
+    return bytes(out)
+
+
+def pe_at(data, start=0, entry_rva=None, image_base=None, mapped=False):
+    """Return (file bytes, bytes consumed, layout) for the PE at start, or None.
+
+    `mapped` says that the image is known to run where it is, so its sections sit at their virtual addresses.
+    """
+    info = _headers(data, start)
+    if info is None:
+        return None
+    if mapped or _loaded(data, start, info):
+        size = min(info["image_size"], len(data) - start)
+        runs = mapped or entry_rva is not None
+        return image_to_file(data[start:start + size], info, entry_rva, image_base, runs), size, "loaded image"
+    size = max([info["headers_size"]] + [raw + length for _, _, length, raw in info["sections"] if raw and length])
+    if not info["headers_size"] or size > len(data) - start:
+        # Truncated copies are still worth keeping when most of the file is present.
+        if size > MAX_IMAGE or len(data) - start < max(0x200, size // 2):
+            return None
+        size = len(data) - start
+    # A signature follows the sections and is part of the file.
+    security = start + info["optional"] + (112 if struct.unpack_from("<H", data, start + info["optional"])[0] == 0x20B else 96) + 32
+    offset, length = struct.unpack_from("<II", data, security)
+    if length and size <= offset <= size + PAGE and offset + length <= len(data) - start:
+        size = offset + length
+    return bytes(data[start:start + size]), size, "file"
+
+
+def find_pes(data, limit=16, start=0, address=None):
+    """Yield (offset, file bytes, layout) for every PE in a buffer, skipping those nested in an earlier one.
+
+    `address` is where the buffer was in memory, so that images adjusted to run there can be put back.
+    """
+    found = 0
+    position = data.find(b"MZ", start)
+    while position >= 0 and found < limit:
+        result = pe_at(data, position, None, None if address is None else address + position)
+        if result is None:
+            position = data.find(b"MZ", position + 1)
+            continue
+        found += 1
+        yield position, result[0], result[2]
+        position = data.find(b"MZ", position + max(result[1], 2))
+
+
+def restore_signatures(image):
+    """Put back the MZ and PE signatures that a loader wiped, when the rest of the headers survived."""
+    if len(image) < 0x400:
+        return image
+    nt = struct.unpack_from("<I", image, 0x3C)[0]
+    if not 0x40 <= nt <= 0x1000 or nt + 0x108 > len(image):
+        return image
+    magic = struct.unpack_from("<H", image, nt + 24)[0]
+    machine = {0x10B: 0x14C, 0x20B: 0x8664}.get(magic)
+    if machine is None:
+        return image
+    fixed = bytearray(image)
+    fixed[:2], fixed[nt:nt + 4] = b"MZ", b"PE\0\0"
+    if struct.unpack_from("<H", fixed, nt + 4)[0] not in MACHINES:
+        struct.pack_into("<H", fixed, nt + 4, machine)
+    return bytes(fixed) if _headers(fixed, 0) else image
+
+
+def wrap_image(memory, base, entry, wide):
+    """Build a PE around memory that has no headers, so that every address in it stays the same.
+
+    Returns None when the image base such a file needs would not be valid.
+    """
+    # A loaded program leaves its first page to the headers. Other code starts right at the beginning.
+    offset = 0 if entry - base >= PAGE else 0x10000
+    image_base = base - offset
+    if image_base <= 0 or image_base & 0xFFFF:
+        return None
+    start = PAGE if not offset else offset
+    body = bytes(memory[PAGE:] if not offset else memory)
+    body += bytes(-len(body) % PAGE)
+    size = start + len(body)
+    optional = struct.pack("<HBBIIIIII", 0x20B if wide else 0x10B, 14, 0, len(body), 0, 0, entry - image_base, start, 0)
+    optional = optional[:24] + struct.pack("<Q", image_base) if wide else optional + struct.pack("<I", image_base)
+    optional += struct.pack("<IIHHHHHHIIIIHH", PAGE, PAGE, 6, 0, 0, 0, 6, 0, 0, size, PAGE, 0, 2, 0x100)
+    optional += struct.pack("<QQQQII" if wide else "<IIIIII", 0x100000, 0x1000, 0x100000, 0x1000, 0, 16) + bytes(128)
+    headers = bytearray(0x80)
+    headers[:2] = b"MZ"
+    struct.pack_into("<I", headers, 0x3C, 0x80)
+    headers += b"PE\0\0" + struct.pack("<HHIIIHH", 0x8664 if wide else 0x14C, 1, 0, 0, 0, len(optional),
+                                       0x22 if wide else 0x102) + optional
+    headers += struct.pack("<8sIIIIIIHHI", b".text", len(body), start, len(body), start, 0, 0, 0, 0, 0xE0000020)
+    return bytes(headers).ljust(start, b"\0") + body
+
+
+def is_dll(data):
+    info = _headers(data, 0)
+    return info is not None and bool(struct.unpack_from("<H", data, info["nt"] + 22)[0] & 0x2000)
+
+
+def image_identity(data):
+    """What stays the same when one program is found as a file and again as a loaded image, or None."""
+    info = _headers(data, 0)
+    if info is None:
+        return None
+    timestamp = data[info["nt"] + 8:info["nt"] + 12]
+    names = tuple(bytes(data[info["table"] + 40 * i:info["table"] + 40 * i + 16]) for i in range(info["count"]))
+    return bytes(timestamp), info["image_size"], names
+
+
+def is_itself(blob, origin, data):
+    """Whether something that a program released is only the program again."""
+    if blob == data:
+        return True
+    identity = image_identity(data) if origin.startswith(LOADED_ORIGINS) else None
+    return identity is not None and identity == image_identity(blob) and same_program(data, blob)
+
+
+def is_stand_in(blob):
+    """Whether a file is a system DLL that Peelback built itself, or a copy of one.
+
+    Loaders take second copies of system DLLs to get rid of hooks. All that such a copy has in its code are the
+    stubs of the DLL, so a copy with anything else written into it does not count.
+    """
+    info = _headers(blob, 0)
+    if info is None or struct.unpack_from("<I", blob, info["nt"] + 8)[0] != STAND_IN_STAMP:
+        return False
+    virtual, start, size, _ = info["sections"][0]
+    code = blob[start:start + min(virtual, size)]
+    if not all(STUB_SLOT.fullmatch(code, at, at + 16) for at in range(0, len(code) - 15, 16)):
+        return False
+    exports = _directory(blob, info["optional"], 0)[0]
+    if exports + 40 > len(blob):
+        return True  # The copy ends before its names.
+    names, ordinals = struct.unpack_from("<I", blob, exports + 24)[0], struct.unpack_from("<I", blob, exports + 36)[0]
+    end = max(rva + max(virtual, size) for virtual, rva, size, _ in info["sections"])
+    # Behind the tables of the exports, only text and zeros.
+    return not (blob[info["table"] + 40 * info["count"]:start].strip(b"\0") or blob[end:].strip(b"\0")
+                or blob[ordinals + 2 * names:end].translate(None, TEXT_BYTES))
+
+
+def _view(data, info):
+    """The image as it looks in memory, with the slots of its imports left empty."""
+    view = bytearray(info["image_size"])
+    for virtual, rva, size, raw in info["sections"]:
+        part = data[raw:raw + min(size, info["image_size"] - rva)] if raw else b""
+        view[rva:rva + len(part)] = part
+    head = data[:min(info["table"] + 40 * info["count"], len(view))]
+    view[:len(head)] = head
+    step = 8 if struct.unpack_from("<H", view, info["optional"])[0] == 0x20B else 4
+    tables = [_directory(view, info["optional"], 12)]
+    position, _ = _directory(view, info["optional"], 1)
+    left = MAX_IMPORT_SLOTS
+    while 0 < position <= len(view) - 20 and len(tables) < 512:
+        lookup, _, _, name, thunk = struct.unpack_from("<5I", view, position)
+        if not name or not thunk:
+            break
+        end = lookup = lookup or thunk
+        while left and end <= len(view) - step and any(view[end:end + step]):
+            end += step
+            left -= 1
+        tables.append((thunk, end - lookup))
+        position += 20
+    for rva, size in tables:
+        view[rva:rva + size] = bytes(len(view[rva:rva + size]))
+    return view
+
+
+def _differences(one, other, ignore_bss=False):
+    """Compare two files with equal identities. Yields (writable, size, changed bytes) for each section."""
+    files = [(data, _headers(data, 0)) for data in (one, other)]
+    views = [_view(data, info) for data, info in files]
+    if preferred_base(one) != preferred_base(other):  # Windows moves a mapped image and says so in its header.
+        _relocate(views[0], files[0][1]["optional"], preferred_base(other))
+    table = files[0][1]["table"]
+    for index, ((_, rva, size, _), (_, _, second, _)) in enumerate(zip(*(info["sections"] for _, info in files))):
+        size = min(size, second, len(views[0]) - rva)
+        flags = struct.unpack_from("<I", one, table + 40 * index + 36)[0]
+        if size > 0 and not (ignore_bss and flags & 0xE0 == 0x80):
+            left, right = (int.from_bytes(view[rva:rva + size], "little") for view in views)
+            yield bool(flags & 0x80000000), size, size - (left ^ right).to_bytes(size, "little").count(0)
+
+
+def same_program(one, other):
+    """Whether two files with equal identities are nearly the same in every section."""
+    return all(changed <= size * MAX_DRIFT for _, size, changed in _differences(one, other))
+
+
+def changes_since_loading(file, image, *, ignore_bss=False):
+    """How many bytes a program changed in its own data, or None when the image cannot come from this file."""
+    total = 0
+    for writable, size, changed in _differences(file, image, ignore_bss):
+        if changed > (size * MAX_DRIFT if writable else 0):
+            return None
+        total += changed
+    return total

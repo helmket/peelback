@@ -1,16 +1,39 @@
+import base64
 import bz2
+import gzip
 import io
+import json
 import lzma
 import os
+import struct
+import tempfile
 import unittest
 import zipfile
+import zlib
+from pathlib import Path
 from types import SimpleNamespace
 
-from unpack_formats import FormatError, archive_members, decode_stream, detect_format, find_libarchive
+from unpack_formats import FormatError, archive_members, decode_stream, detect_format, find_archive, find_libarchive
 from unpack_triage import packer_evidence
+from unpack_wrappers import MEI_MAGIC, extract_asar, extract_pyinstaller
 
 
 class ContainerTests(unittest.TestCase):
+    def test_managed_resource_images_preserve_original_bytes(self):
+        from tests.test_recovery import DotNetTests, PROGRAM
+        from unpack import PE
+        from unpack_dotnet import inspect_dotnet
+
+        resources = {"plain": PROGRAM, "gzip": gzip.compress(PROGRAM), "deflate": zlib.compress(PROGRAM)[2:-4],
+                     "base64": base64.b64encode(PROGRAM), "reverse": PROGRAM[::-1]}
+        image = DotNetTests.assembly(self, resources)
+        with tempfile.TemporaryDirectory() as folder:
+            stage = Path(folder)
+            report = inspect_dotnet(image, PE.parse(image), stage=stage)
+            recovered = report["embedded_images"] + report["inflated"]
+            self.assertEqual({item["resource"]: (stage / item["path"]).read_bytes() for item in recovered},
+                             dict.fromkeys(resources, PROGRAM))
+
     def test_concatenated_limits_and_padding(self):
         payload = os.urandom(80000) + bytes(1100000)
         for kind, pack in (("xz", lzma.compress), ("bzip2", bz2.compress)):
@@ -31,10 +54,16 @@ class ContainerTests(unittest.TestCase):
         data[33] |= 6  # Reserved DEFLATE block type in first member.
         blob = b"MZ" + bytes(512) + data
         self.assertEqual(detect_format(blob), "zip")
+        settings = b"Ignore this decoy PK\x03\x04 in SFX settings."
+        self.assertEqual(find_archive(settings + data + bytes(7)), len(settings))
         warnings = []
         self.assertEqual(list(archive_members(blob, "zip", 1024, None, warnings)), [("ok", b"two")])
         self.assertIn("bad", warnings[0])
         self.assertEqual(detect_format(b"MZ" + b"PK\x05\x06" + bytes(40)), "pe")
+        # A directory so large that it would start before the file.
+        damaged = stream.getvalue()[:-10] + b"\xff\xff\xff\x7f" + stream.getvalue()[-6:]
+        with self.assertRaises(FormatError):
+            list(archive_members(damaged, "zip", 1024, None, []))
 
     def test_multiple_candidates_and_weak_label(self):
         self.assertEqual(detect_format(b"MZhelp for UPX!"), "pe")
@@ -52,3 +81,87 @@ class ContainerTests(unittest.TestCase):
         header = f"{'hello/':16}{0:<12}{0:<6}{0:<6}{'100644':8}{4:<10}\x60\n".encode()
         data = b"!<arch>\n" + header + b"test"
         self.assertEqual(list(archive_members(data, "ar", 100, None, [])), [("hello", b"test")])
+
+    @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
+    def test_concatenated_cabinets(self):
+        def cabinet(name, data):
+            file = struct.pack("<IIHHHH", len(data), 0, 0, 0, 0, 0) + name + b"\0"
+            block_at = 36 + 8 + len(file)
+            block = struct.pack("<IHH", 0, len(data), len(data)) + data
+            header = struct.pack("<4s5IBB5H", b"MSCF", 0, block_at + len(block), 0, 44, 0, 3, 1, 1, 1, 0, 0, 0)
+            return header + struct.pack("<IHH", block_at, 1, 0) + file + block
+
+        data = cabinet(b"one.txt", b"one") + cabinet(b"two.txt", b"two")
+        self.assertEqual(list(archive_members(data, "cab", 1024, None, [])),
+                         [("one.txt", b"one"), ("two.txt", b"two")])
+
+    def test_incomplete_and_outside_members_are_named(self):
+        data = bytes(range(256)) * 64
+        stream = zlib.compress(data)[:100]
+        toc = b""
+        for name, offset in ((b"cut", 0), (b"gone", 10 ** 6)):
+            toc += struct.pack(">iIIIbb", 19 + len(name), offset, len(stream), len(data), 1, ord("x")) + name + b"\0"
+        cookie = struct.pack(">iiii", len(stream + toc) + 88, len(stream), len(toc), 311) + bytes(64)
+        header = json.dumps({"files": {"cut": {"offset": "0", "size": 9}, "gone": {"offset": "99", "size": 1}}}).encode()
+        asar = struct.pack("<4I", 4, len(header) + 8, len(header) + 4, len(header)) + header + b"four"
+        for extract, blob in ((extract_pyinstaller, stream + toc + MEI_MAGIC + cookie), (extract_asar, asar)):
+            with self.subTest(extract=extract.__name__), tempfile.TemporaryDirectory() as folder:
+                warnings = []
+                item, = extract(blob, Path(folder), warnings)["items"]
+                self.assertEqual((item["name"], item["path"], item["incomplete"]), ("cut", "cut.incomplete", True))
+                self.assertRegex(warnings[0], "incomplete.*: cut$")
+                self.assertRegex(warnings[1], "outside the archive.*: 1$")
+
+    def test_pyinstaller_cookie_uses_archive_layout(self):
+        script = b"print('hello')\n"
+        name = b"main.py\0"
+        toc = struct.pack(">4IBB", 18 + len(name), 0, len(script), len(script), 0, ord("s")) + name
+        for cookie_len in (24, 88):
+            fields = struct.pack(">4I", len(script + toc) + cookie_len, len(script), len(toc), 27)
+            library = b"python27.dll".ljust(64, b"\0") if cookie_len == 88 else b""
+            archive = script + toc + MEI_MAGIC + fields + library
+            signed_tail = bytes(80) + MEI_MAGIC  # The tail can contain another copy of the magic.
+            with self.subTest(cookie_len=cookie_len), tempfile.TemporaryDirectory() as folder:
+                report = extract_pyinstaller(b"MZ" + archive + signed_tail, Path(folder))
+                self.assertEqual(report["archive_offset"], 2)
+                self.assertEqual(report["archive_size"], len(archive))
+                self.assertEqual((Path(folder) / "main.py").read_bytes(), script)
+
+    def test_legacy_encrypted_pyz_is_reported_even_at_output_limit(self):
+        contents = b""
+        toc = b""
+        for name, kind, member in ((b"pyimod00_crypto_key\0", b"m", b"compiled bootstrap"),
+                                   (b"PYZ-00.pyz\0", b"z", b"PYZ\0legacy archive")):
+            toc += struct.pack(">4IBc", len(name) + 18, len(contents), len(member), len(member), 0, kind) + name
+            contents += member
+        cookie = MEI_MAGIC + struct.pack(">4I", len(contents + toc) + 88, len(contents), len(toc), 39) + bytes(64)
+        with tempfile.TemporaryDirectory() as folder:
+            warnings = []
+            report = extract_pyinstaller(contents + toc + cookie, Path(folder), warnings, files=0)
+            self.assertEqual(report["pyz_status"], "encrypted")
+            self.assertTrue(any("PYZ is encrypted" in warning for warning in warnings))
+
+    def test_identified_installers_report_extraction_tools(self):
+        msi = bytearray(1024)
+        msi[:8] = bytes.fromhex("d0cf11e0a1b11ae1")
+        struct.pack_into("<HHH", msi, 26, 3, 0xFFFE, 9)
+        msi[512 + 66] = 5
+        msi[512 + 80:512 + 96] = bytes.fromhex("84100c0000000000c000000000000046")
+        nsis = b"\0" * 4 + b"\xef\xbe\xad\xdeNullsoftInst" + struct.pack("<II", 60, 45)
+        for blob, kind, tool in (
+                (nsis, "nsis", "7-Zip"),
+                (b"zlb\x1a\0Inno Setup Setup Data (6.3.0)", "inno-setup", "innoextract"),
+                (bytes(msi), "msi", "msiextract")):
+            with self.subTest(kind=kind):
+                self.assertEqual(detect_format(blob), kind)
+                with self.assertRaisesRegex(FormatError, tool):
+                    list(archive_members(blob, kind, 1024, None, []))
+        msi[512 + 80] = 0  # A generic compound file is not necessarily an installer.
+        self.assertEqual(detect_format(bytes(msi)), "unknown")
+
+    def test_asar_reports_members_in_adjacent_directory(self):
+        header = b'{"files":{"a":{"unpacked":true,"files":{"native.node":{"size":9}}}}}'
+        asar = struct.pack("<4I", 4, len(header) + 8, len(header) + 4, len(header)) + header
+        warnings = []
+        self.assertEqual(list(archive_members(asar, "asar", 1024, None, warnings)), [])
+        self.assertRegex(warnings[0], r"\.asar\.unpacked")

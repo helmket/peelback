@@ -1,0 +1,15 @@
+# Allowlist: never send samples, outputs, node_modules or local tools to the build.
+*
+!Dockerfile
+!requirements.txt
+!unpack.py
+!unpack_*.py
+!rules/*.yar
+!data/winapi-x86.json.gz
+!review/serve.py
+!review/worker.py
+!review/index.html
+!review/style.css
+!review/app.js
+!review/engine.js
+!review/preview.svg

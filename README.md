@@ -1,149 +1,83 @@
 # Peelback
 
-Command-line tools for extracting archive layers and analyzing Windows executables on Windows and macOS. The core uses Python 3.9 or newer and its standard library.
+Peelback unpacks archives and packed Windows executables in a local web app. Every upload runs inside an isolated Docker container with no network access. You need Docker. Python and other tools stay inside the containers.
 
-Open [Peelback Review](review/index.html) in a browser to check an output folder, compare files, or read saved network logs locally. The [review guide](review/README.md) describes folder selection, scoring and saved sessions.
+## Start
 
-For a mapped PE captured from a live process, `tools/normalize_mapped_pe.py` compacts raw section offsets, aligns headers to 512 bytes, derives the IAT directory from the current import descriptors, and recomputes the PE checksum. It preserves section bytes, RVAs, the image base, entry point, and exports. Run `python3 tools/normalize_mapped_pe.py capture.dll analysis.dll --report layout.json`. The result is for static analysis. This step does not resolve missing imports, undo virtualized code, or verify loading under Windows.
+Start Docker Desktop (or another local Docker engine with Linux containers). Then, in this folder:
 
-## Run
+```sh
+docker compose up -d --build
+```
 
-Use `peelback.py` or the original `unpack.py` entry point. Both accept the same arguments. Run `python3 peelback.py --version` to check the release. For the optional Unicorn and YARA integrations, install the pinned packages in your Python environment.
+Open [http://localhost:8275/](http://localhost:8275/). The first build downloads Python packages and UPX, checking each against a pinned version or hash. Run the same command again after you update the source.
+
+```sh
+docker compose down        # stop Peelback
+docker compose logs web    # check the web container
+```
+
+The [web guide](review/README.md) explains the results screen, previews, comparisons and saved sessions.
+
+## How isolation works
+
+Peelback runs as two services:
+
+- **web** serves the page and accepts uploads. It is published on `127.0.0.1:8275` only, runs as an unprivileged user with every Linux capability dropped and a read-only filesystem, and has no Docker socket.
+- **worker** (two replicas) does the unpacking. It has no network interface besides loopback, a read-only filesystem, 512 MiB of temporary space, one CPU, 1.5 GiB of memory and 32 processes. Before it reads any upload, it checks its user, privileges, system call filter, filesystem flags and network interfaces. If any check fails, it refuses work.
+
+The two services share only a job folder. The web container writes an upload there, and a worker claims it, unpacks it and writes back a ZIP of the results. The web container passes that ZIP to your browser without opening it. After each job the worker exits, and Docker starts a fresh one, so no process or temporary file carries over to the next upload.
+
+Uploads can be up to 128 MiB. Results can be up to 128 MiB across 1000 files. When they would grow larger, Peelback leaves out second copies of the same data first, and the report's warnings say what is missing. A job can run for up to two minutes. Peelback starts no new analysis after 85 seconds. It emulates an executable that looks packed for up to 45 seconds and any other for up to 15. The emulator runs in a process of its own. If a sample crashes it or uses up the memory, you still get a report with everything found without it.
+
+The internal unpacker (`unpack.py`) refuses to run outside the worker. Containers are strong isolation, but they are not a virtual machine. On macOS and Windows, Docker Desktop adds a Linux VM around the containers. Treat every recovered file as untrusted, and use a disposable VM for samples you believe are dangerous.
+
+## What Peelback unpacks
+
+| Input | What happens |
+| --- | --- |
+| Stock UPX | Decompressed with the bundled UPX 5.3.1 |
+| Known packers | Emulated with Unicorn, without a network, up to the original entry point. The [test results](tests/REAL_SAMPLES.md) list 24 packer families that were measured against the original files. |
+| Unknown and custom packers | Handled the same way. Peelback runs every native program in the emulator, because a small loader can look like any other program. The section layout, entropy and import count only decide how long. |
+| Loaders | Peelback saves the program that a loader decodes, whether it runs in the same process, in a new thread, over a system DLL, in another process or from a dropped file. This also works when the loader wipes the headers. For a DLL, Peelback runs its entry point and then up to six of the functions it exports. |
+| Loaders in several steps | Some loaders start their own file again with an argument, or a copy of it, and unpack only then. Peelback follows up to three such starts, including those from a service, a scheduled task or a batch, PowerShell, VBScript or JScript file that the loader wrote. A dropped program runs with the command line, environment and registry values it was given and finds the files that were dropped with it. A DLL runs through the export that `rundll32` or `regsvr32` names, or inside the program that loads it. A program that is only set to run later is marked as such. |
+| Hidden executables | Found in sections, resources and appended data behind repeating or counting XOR and ADD keys, LZNT1, zlib, gzip, XZ, LZMA, Base64 and hex. Peelback saves them even when it did not see the file start them. |
+| .NET programs | Read without running them: metadata, Costura libraries, and compressed or hidden executables in resources. A resource that looks encrypted is reported, since only the program's own code can decrypt it. |
+| gzexe | Decompressed without running the shell wrapper |
+| .NET single-file bundle | Members extracted from manifest versions 1.0, 2.0 and 6.0 |
+| Archives | ZIP, ZIP self-extractors, TAR, gzip, bzip2, XZ, zlib, LZMA, Electron `.asar`, PyInstaller. Programs inside them are analyzed like any other layer. RAR, 7z, CAB, ar, CPIO and XAR use the bundled libarchive. |
+| Encodings | Base64, hex, PE overlays and single-byte XOR |
+
+Every PE also gets static triage: section entropy, packer fingerprints, imports and exports, TLS callbacks, Imphash, Rich header, crypto constants, resources, Authenticode signer, IOCs, stack strings, embedded drivers with BYOVD flags, .NET metadata and Costura resources, and the built-in YARA rules in `rules/`.
+
+The emulator models a Windows 10 22H2 (build 19045) process for x64 and x86 binaries: TEB, PEB, loader lists, heap, API sets, `KUSER_SHARED_DATA`, CPUID, registry and file system views, memory protection with guard pages, vectored and `.pdata` exception handling, threads, and basic windows and messages. Around it is an ordinary PC with common processes, files and registry values, 16 GB of memory, a large disk, a mouse that moves and clocks that agree with each other, since many loaders stop when they find a sandbox. It records network API calls (WinHTTP, WinINet, URLMon, Winsock) without making real connections. Recovered images get a rebuilt import table where possible.
+
+Peelback analyzes everything it finds inside a file again, up to six levels deep. The results list each layer, where it was found and what came out of it. The innermost program is offered first. A loader can release several programs. Peelback then follows the one the loader started, and says so when it saw none of them start.
+
+Results that reach an original entry point include a rebuilt executable or DLL, with any data that was appended to the packed file. Incomplete runs can still offer a partial executable, a memory image or a section map. The report explains which one you got and why. It also says so when the sections are back but the original entry point was not found.
+
+## Verification
+
+Each result includes `report.json`, `summary.md` and `integrity.json`, which lists the size and SHA-256 hash of every file. The web app checks downloads against that index. A five-point evidence score shows how much of a rebuild is backed by evidence: a matching rebuilt file, matching sections with none missing, complete imports, a relocation test and a Windows load test. Missing evidence earns zero. The score does not prove that a file runs.
+
+`packer_candidates` lists each family match with its markers and confidence. These labels are heuristics. `status` and the recovered records describe what was actually extracted.
+
+## Not included in the container release
+
+The Mergen, NoVmp and vmpunpack backends and ILSpy decompilation are native host tools. They are not available in this release. Code that VMProtect or Themida turned into virtual machine instructions stays that way, even when the rest of the program is recovered.
+
+## Development
+
+Run the Python tests on the host. They use synthetic fixtures and set `PEELBACK_UNSAFE_HOST_CLI=1` to run the internal unpacker outside the worker. The packer benchmark in `tests/REAL_SAMPLES.md` does the same with a published set of packed system tools. Do not use that variable on malware.
 
 ```sh
 python3 -m pip install -r requirements.txt
-python3 peelback.py --check-deps
+python3 -B -m unittest discover -s tests -v
+docker compose up -d --build && python3 -B -m unittest discover -s tests -p test_review_server.py -v
 ```
 
-On Windows, use `py -3` in place of `python3`. The check prints the expected and installed versions and exits with code 1 if a package is missing, fails to import or has a different version. External executables have separate installation instructions below.
+`tests/test_packers.py` compiles small custom packers and loaders with MinGW, unpacks them and compares the result with the original program. It skips when `i686-w64-mingw32-g++` or `x86_64-w64-mingw32-g++` is missing (`brew install mingw-w64` or `apt install g++-mingw-w64`).
 
-Windows PowerShell
+`tests/test_system.py` checks the emulated Windows functions the same way. It compiles `tests/packers/system.c`, a program that asks 297 questions about memory, exceptions, threads, files, pipes, text, bitmaps and other parts of Windows, and expects every answer to be right in both emulators. To check the questions themselves, run the same program on Windows or with Wine.
 
-```powershell
-py -3 .\peelback.py .\sample.zip -o .\recovery\archive
-py -3 .\peelback.py --verify .\recovery\archive
-py -3 .\peelback.py .\sample.exe -o .\recovery\pe
-```
-
-macOS Terminal
-
-```sh
-python3 peelback.py sample.zip -o recovery/archive
-python3 peelback.py --verify recovery/archive
-python3 peelback.py sample.exe -o recovery/pe
-python3 peelback.py sample.exe --yara rules/ -o recovery/yara
-python3 peelback.py sample.exe --recursive -o recovery/deep
-python3 peelback.py --diff recovery/old recovery/new -o recovery/diff
-```
-
-Each analysis writes `report.json` and `summary.md` into a new directory. Pass a directory for batch mode or add `--recursive` to inspect carved child PEs.
-
-## Compare files and replay runs
-
-```sh
-python3 peelback.py --diff-bytes old.bin new.bin -o recovery/bytes
-python3 peelback.py --replay recovery/archive sample.zip -o recovery/repeat
-python3 peelback.py --replay recovery/bytes --diff-bytes old.bin new.bin -o recovery/bytes-repeat
-```
-
-Both comparison modes produce `diff.json` and `diff.md`. Use `--diff` for analysis reports. Use `--diff-bytes` for raw files. It compares matching offsets in 1 MiB blocks, counts extra trailing bytes separately and reports the first and last differing offsets, including any trailing bytes.
-
-Every run includes a `session.json` manifest with input identities, a command template, effective options, software versions and source hashes. The accompanying `scripts.zip` contains the Python CLI, built-in rules and pinned requirements. Generated annotation scripts stay alongside each PE report. The integrity index covers all of them.
-
-Pass the previous folder or its manifest to `--replay` along with the same input names and contents and a fresh destination. Repeat any explicit tool, rule, dump and password file paths. The manifest omits the password, its hash and its path. Replay checks the input hashes, the local source files and explicit file dependencies. It warns on runtime version differences. Replay uses the installed program and never runs archived scripts. External tool directories, system libraries and tools found automatically can differ between machines. For consistent results, use the same environment and explicit file paths.
-
-## Integrity and format support
-
-### Executable compression and application bundles
-
-| Input | CLI | Local browser |
-| --- | --- | --- |
-| Stock UPX | Decompresses with the installed UPX program. Use `--upx` if it is outside PATH. | Review the saved output |
-| MPRESS, ASPack, PECompact, Petite, UPack, Enigma | Detects named stubs and attempts offline Unicorn recovery. Real samples confirm entry recovery for all six families: MPRESS, ASPack, PECompact, Petite, three WinUpack variants and one Enigma Protector demo build; see [real sample results](tests/REAL_SAMPLES.md). Requires `pip install unicorn`. | Check the reported OEP against a known original |
-| gzexe | Decompresses the embedded gzip stream without running the shell wrapper | Unpack |
-| .NET single-file bundle | Extracts stored and Deflate members from manifest versions 1.0, 2.0 and 6.0 | Unpack |
-
-For these formats, the CLI saves data in `layers/` and records the original names, output paths, sizes and hashes in `report.json`. The `extraction` field tracks the outer layer separately from any subsequent analysis. A blocked or partial outer extraction returns exit code 1 in single-file mode. The CLI enforces its existing 256-layer limit including the input, so large .NET distributions may be partial. Bundle members are saved as data without running each one through PE analysis.
-
-The .NET reader follows the runtime's [manifest layout](https://github.com/dotnet/runtime/blob/main/src/installer/managed/Microsoft.NET.HostModel/Bundle/Manifest.cs) and [entry format](https://github.com/dotnet/runtime/blob/main/src/installer/managed/Microsoft.NET.HostModel/Bundle/FileEntry.cs). Bundle versions refer to the file format, not the SDK version.
-
-Successful decompression alone cannot establish byte equality with a pre-packing build. Compare with the known original when available. The PE packer labels below are independent of these extraction results.
-
-### Verification
-
-Peelback checks the artifacts referenced by each report and verifies the full index before publishing the output directory. A mismatch stops publication. The report records direct checks under `integrity`. Single, batch and comparison output directories include an `integrity.json` index with relative file paths, sizes, SHA-256 hashes, selected settings, installed library versions and Python script fingerprints. The CLI shows batch progress and an estimated time remaining on stderr.
-
-`--verify` checks the listed files and returns 0 for a match, 1 for mismatches or missing files, and 2 for invalid or empty reports. Pass a specific legacy report to check direct artifact references, including recorded section ranges. Directory mode prefers the index, which also covers nested outputs. Files added after indexing are outside the check. The index is unsigned and measures consistency with the snapshot.
-
-The CLI and browser use the same five-point reconstruction evidence score. Each of the following earns one point when supported by evidence.
-
-- The rebuilt file matches its hash.
-- All recorded sections match and no sections are listed as missing.
-- The report confirms complete imports.
-- The report confirms a relocation round trip.
-- The report confirms a successful Windows load test.
-
-See `reconstruction_quality` in the PE report or the checklist in the summary. Missing evidence scores zero. The CLI does not launch the rebuilt executable. The browser recomputes the two hash checks from the files you attach.
-
-PE reports include `packer_candidates` with the matching section names, markers and confidence for each candidate. Multiple families can appear. These labels are heuristic. The `status` and recovered records describe what was actually extracted.
-
-[Real packed PE validation](tests/REAL_SAMPLES.md) records results against public packer-produced binaries and a known original. The check covers 11 pairs across six families. It verifies the entry point and first 32 bytes. Other versions and options can behave differently.
-
-- **Archives and bundlers** include ZIP, ZIP self-extractors with a trailing archive, TAR, gzip, bzip2, XZ, zlib, LZMA, Electron `.asar` and PyInstaller overlays. RAR, 7z, CAB, ar, CPIO and XAR require a libarchive build with the relevant reader. Use `--libarchive` to specify the library. XZ and bzip2 accept up to 256 concatenated streams under one output limit. Damaged ZIP members are skipped with a warning where the directory is still usable.
-- **Encodings & packers:** Base64, hex, UPX (auto-detected via `PATH` or `--upx`), PE overlays, and single-byte XOR (`--decode-xor` / `--xor-key`).
-- **PE triage, resources & .NET:** Section entropies, compiler/packer fingerprints, PE imports/delay-imports + behavioral capability tagging, **PE exports**, **TLS callbacks**, **Imphash**, **MSVC Rich Header** decoding, **FindCrypt** crypto/compression constant scanning, `.rsrc` UAC manifest + `RT_RCDATA` blob carving, Authenticode leaf signer extraction (top-level PEs and carved drivers), IOCs (URLs, IPv4s, Windows devices/pipes, registry keys, PDBs), static inline `xorstr` (`movabs`+XOR) & stack-string recovery, embedded kernel driver (`.sys`) carving with BYOVD/LOLDrivers flagging, ECMA-335 `.NET` metadata & `Costura.Fody` compressed assembly extraction, built-in starter YARA rule pack under `rules/` (auto-loaded when `yara-python` or `yara` CLI is installed, or override via `--yara`), IDA/Ghidra annotation scripts (`annotations/apply_ida.py`, `annotations/apply_ghidra.py`), and aligned `images/rebuilt.exe` exports from mapped dumps.
-- **Hardened offline Unicorn x64 & x86 sandbox:** Emulates bare-metal Windows 10 22H2 (19045) for both x64 (`PE32+`) and x86 (`PE32`) binaries with clean TEB/PEB/LDR/HEAP/`ApiSetMap`/`KUSER_SHARED_DATA`/Environment block, complete Intel Core i7-9700K `CPUID` leaves, clean SMBIOS & Registry VFS, real memory-region tracking (`VirtualQuery` / `NtQueryVirtualMemory`), real `PAGE_NOACCESS`/`PAGE_GUARD` enforcement + live **VEH / `.pdata` SEH exception dispatch**, authentic Win10 19045 `ntdll.dll` SSNs (or real DLLs via `--sys32 <dir>`), self-file/System32 VFS, Toolhelp32/`EnumWindows`/`SystemModuleInformation`, cooperative multi-threading, **Scylla-style automatic `.iatfix` IAT reconstruction** on `rebuilt.exe`, and **dynamic stage-2 PE / shellcode payload carving** under `backends/unicorn/dumped/`.
-
-## Optional PE backends
-
-The default run detects the format and selects compatible analysis automatically. For an x64 PE with a file-backed native entry point, it tries Mergen when installed. It imports matching vmpunpack output from a sibling `<input-stem>_unpacked` directory when present. On Windows it can also use a configured vmpunpack engine when VMProtect section names, SDK markers, or a zero-raw-size executable section layout suggest the file is still packed. On both macOS and Windows, the built-in offline Unicorn backend runs automatically for packed native x64 and x86 PEs with missing executable section data. It also attempts the six named packers when their entry layout or marker identifies a likely stub. Unicorn requires `pip install unicorn`; runs that reach an OEP candidate or payload save a mapped image and rebuilt PE. The OEP candidate requires independent validation. Packer variants using a different layout or unsupported Windows behavior may need `--backend unicorn` or a supplied `--dump`. For non-packed `.NET` assemblies, `ilspycmd` is used automatically when present on `PATH` (or via `--ilspy`). The report records the evidence behind each selection and explains skipped backends.
-
-NoVmp evaluates VM-handler code in its own process. When automatic analysis finds VMProtect indicators, it reports NoVmp as an option for an unpacked image. Request a NoVmp run with `--backend novmp`. Use `--backend` to override automatic selection and `--no-backends` to skip optional PE tools. You can pass an existing analysis image with `--dump` and use `--dump-layout mapped` for an RVA-indexed dump.
-
-| Backend | Windows x64 | macOS | Output |
-| --- | --- | --- | --- |
-| [Mergen](https://github.com/NaC-L/Mergen) | `tools/mergen/lifter.exe` | `tools/mergen/lifter` | LLVM IR for a native function. Use `--lift-va` for an absolute address. |
-| [NoVmp](https://github.com/can1357/NoVmp#usage) | `tools/novmp/NoVmp.exe` | `tools/novmp/NoVmp` | VTIL for supported VMProtect x64 3.0–3.5 routines in an unpacked image. Use `--novmp-rva` to select a VM entry. |
-| [vmpunpack](https://github.com/milk-analyzer/vmpunpack) | Native engine after setup | Import Windows output | Rebuilt PE and memory dump at the original entry point. |
-| Unicorn (`--backend unicorn`) | `pip install unicorn` | `pip install unicorn` | Cross-platform offline x64 section recovery, OEP detection, and `images/rebuilt.exe`. |
-| ILSpy (`--backend ilspy`) | `ilspycmd` on `PATH` / `--ilspy` | `ilspycmd` on `PATH` / `--ilspy` | Decompiled C# project under `backends/ilspy/project/`. |
-
-Set `--mergen` or `--novmp` to select an executable explicitly. The CLI then checks the local tool paths in the table, followed by `PATH`. Mergen and NoVmp expect x64 PE inputs, even when the analysis host uses Apple Silicon.
-
-### Windows x64 setup
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\install-windows.ps1
-py -3 .\peelback.py .\unpacked.exe -o .\recovery\lift
-```
-
-The installer downloads and checks hashes for Mergen v0.7 and NoVmp v1.0.6. To run vmpunpack, set up the engine in the vendored v0.2.0 checkout and verify it before the first run. [vmpunpack installation](tools/vmpunpack/README.md#install)
-
-```powershell
-.\tools\vmpunpack\setup.cmd
-.\tools\vmpunpack\setup.cmd --check
-py -3 .\peelback.py .\packed.exe -o .\recovery\vmprotect
-```
-
-To use another configured checkout, pass `--vmpunpack C:\path\to\vmpunpack`.
-
-### macOS setup
-
-Run `python3 peelback.py` for the portable core. To lift functions, put native builds at the tool paths in the table or pass their paths explicitly. The local Apple Silicon Mergen build uses LLVM 23 from Homebrew. The local macOS x86-64 NoVmp build uses Rosetta on Apple Silicon. These native executables are local dependencies, so a fresh Git checkout needs copies of the tools you want to use.
-
-```sh
-python3 peelback.py unpacked.exe -o recovery/lift
-python3 peelback.py packed.exe -o recovery/vmprotect
-```
-
-For automatic import in the second command, copy the Windows run's `backends/vmpunpack` directory next to `packed.exe` and name it `packed_unpacked`. Use `--vmpunpack-output` for an output directory elsewhere. The importer checks that the report SHA-256 matches the original input and that the rebuilt image and dump match its PE layout. When selected together, vmpunpack runs first and passes the rebuilt PE to the other backends. Backend artifacts and logs are under `backends/`. A failed backend on a top-level PE exits with code 1 and still writes the report.
-
-## Repository contents and checks
-
-When Unicorn runs, it records the WinHTTP, WinINet, URLMon and Winsock calls reached during emulation in `backends/unicorn/network.json`. The report and summary link to this log even when emulation stops without recovering an image. Events include the API, caller address, request handle, destination, HTTP method and headers where available. Send and write events include exact payload bytes as Base64, a UTF-8 preview, length and SHA-256. Streamed writes and scatter/gather sends are recorded as individual events associated with their handles.
-
-The capture describes attempts observed during offline emulation. API return values are simulated, and receive operations provide empty responses. Execution stops at the unpacker's OEP boundary, so later requests and APIs outside the supported set require additional runtime analysis. Capture limits are 2,048 events, 1 MiB per buffer and 16 MiB of payload bytes per run. Truncation, unreadable buffers and dropped events are recorded in the log.
-
-The portable project uses explicit analysis dumps with `--dump`. The original workspace contains the sample-specific emulator scripts and cached evidence. The new repository contains the CLI, tests, and vendored vmpunpack Python source, pinned at `c24b1ca8b9f60f7370e308070a864c0eae3ae7cb`. [Upstream source](https://github.com/milk-analyzer/vmpunpack/tree/c24b1ca8b9f60f7370e308070a864c0eae3ae7cb)
-
-Run the tests with `py -3 -B -m unittest discover -s tests -v` on Windows or `python3 -B -m unittest discover -s tests -v` on macOS. The GitHub Actions workflow defines core and pinned integration jobs on both platforms, plus browser tests. These jobs use generated fixtures. The [real sample gate](tests/REAL_SAMPLES.md) uses a separate local corpus.
+Browser tests live in `review/` (`npm ci --ignore-scripts && npm test && npm run test:browser`). To check the real sample gate through a running deployment, run `python3 tests/validate_real_samples.py SAMPLES_DIR OUTPUT_DIR --endpoint http://localhost:8275`. GitHub Actions runs the Python tests on Windows and macOS, the packer and container tests on Linux and the browser tests on both desktop platforms.

@@ -1,3 +1,4 @@
+import os
 import base64
 import json
 from pathlib import Path
@@ -8,6 +9,8 @@ import tempfile
 import unittest
 
 from unpack_network import NetworkCapture
+# These tests run the internal CLI on the host with synthetic fixtures only.
+os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
 
 class Memory:

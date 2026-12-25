@@ -1,0 +1,5 @@
+// Resources for system.c to ask about. PIC is a bitmap of 2 by 2 pixels with 24 bits each.
+7 10 { "payload" }
+NAMED 10 { 0x1234, 0x5678 }
+PIC 2 { 40L, 2L, 2L, 0x00180001L, 0L, 16L, 0L, 0L, 0L, 0L, 0x04030201L, 0x0605L, 0x0A090807L, 0x0C0BL }
+STRINGTABLE { 100, "first text"  101, "second" }

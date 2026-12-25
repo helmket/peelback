@@ -2,15 +2,17 @@
 
 import datetime
 from hashlib import md5, sha256
+import functools
 import json
 import math
-from pathlib import Path
+import operator
 import re
 import shutil
 import struct
 import subprocess
+import zlib
 
-from unpack_formats import detect_format
+from unpack_formats import BUNDLE_SIGNATURE, detect_format, find_archive, installer_format, pyinstaller_cookie
 
 
 MAX_IOC_ITEMS = 128
@@ -45,6 +47,47 @@ NOISY_URL_DOMAINS = (
     "crl.thawte.com", "ocsp.thawte.com", "ts-aia.ws.symantec.com", "ts-crl.ws.symantec.com",
     "ts-ocsp.ws.symantec.com", "www.microsoft.com/pki", "qt.io", "m3.material.io", "mozilla.org",
 )
+
+# Common top-level domains, used only to cut a host where the next string ran into it.
+COMMON_TLDS = ("com", "net", "org", "gg", "io", "dev", "app", "xyz", "me", "co", "ru", "cn", "uk", "de",
+               "fr", "jp", "br", "in", "us", "info", "biz", "cc", "tv", "to", "su", "top", "shop", "site",
+               "online", "live", "cloud", "pro", "edu", "gov", "ws", "sh", "ai", "so", "lol", "pw")
+# Dotted object identifiers (X.509, ECC curve and algorithm arcs) look like IPv4 addresses.
+OID_PREFIXES = ("2.5.4.", "2.5.29.", "1.2.840.", "1.3.6.", "1.3.14.", "1.3.36.", "1.3.101.",
+                "1.3.132.", "2.16.840.", "2.23.")
+
+
+def clean_urls(text):
+    """Split URLs that ran together and drop matches without a plausible host.
+
+    Strings in Rust and Go binaries are not NUL-terminated, so one URL often runs into the next
+    string. Compression dictionaries also hold bare fragments such as http://according.
+    """
+    out = []
+    for piece in re.split(r"(?=https?://)", text):
+        scheme, sep, rest = piece.partition("://")
+        if not sep:
+            continue
+        cut = re.search(r"[/?#:]", rest)
+        host, tail = (rest[:cut.start()], rest[cut.start():]) if cut else (rest, "")
+        labels = host.split(".")
+        if host.lower() == "localhost" or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
+            out.append(piece)
+            continue
+        if len(labels) < 2 or not all(re.fullmatch(r"[A-Za-z0-9-]+", label) for label in labels):
+            continue
+        tld = labels[-1]
+        if not re.fullmatch(r"[a-z]{2,24}", tld):
+            # A lowercase domain followed by another word: keep the domain, drop the run-on text.
+            stem = next((t for t in sorted(COMMON_TLDS, key=len, reverse=True) if tld.startswith(t)), None)
+            if not stem:
+                continue
+            labels[-1], tail = stem, ""
+        if labels[0].lower() == "www" and len(labels) == 2:
+            continue
+        out.append(f"{scheme}://{'.'.join(labels)}{tail}")
+    return out
+
 
 # Defensive triage catalog of well-known vulnerable BYOVD drivers (LOLDrivers / CVEs).
 KNOWN_BYOVD_SHA256 = {
@@ -173,17 +216,23 @@ def packer_evidence(data, pe):
         ("UPack", {".upack"}, ()),
         ("Enigma", {".enigma1", ".enigma2"}, ()),
     )
-    results = []
-    for family, sections, markers in signatures:
-        matches = sorted(names & sections)
-        strings = [s.decode("ascii") for s in markers if s in data]
-        if matches or strings:
-            results.append({"family": family, "sections": matches, "markers": strings,
-                            "confidence": "corroborated" if matches and (strings or len(matches) > 1)
-                            else "tentative"})
     has_layout = (hasattr(pe, "headers_size") and hasattr(pe, "entry_rva") and
                   all(hasattr(s, "raw_offset") and hasattr(s, "rva") and
                       hasattr(s, "virtual_size") and hasattr(s, "raw_size") for s in pe.sections))
+    entry = (next((s for s in pe.sections if 0 <= pe.entry_rva - s.rva < max(s.virtual_size, s.raw_size)), None)
+             if has_layout else None)
+    vacant_code = has_layout and any(s.virtual_size and not s.raw_size and s.flags & 0x20000000 for s in pe.sections)
+    offset = entry.raw_offset + pe.entry_rva - entry.rva if entry is not None else 0
+    results = []
+    for family, sections, markers in signatures:
+        matches = sorted(names & sections)
+        if matches or (vacant_code and family == "VMProtect") or (family == "PECompact" and entry is not None):
+            area = data if matches or family == "VMProtect" else data[offset:offset + 128]
+            strings = [s.decode("ascii") for s in markers if s in area]
+            if matches or strings:
+                results.append({"family": family, "sections": matches, "markers": strings,
+                                "confidence": "corroborated" if matches and (strings or len(matches) > 1)
+                                else "tentative"})
     if has_layout and not any(item["family"] == "UPack" for item in results) and pe.sections:
         section = pe.sections[0]
         if section.raw_offset < pe.headers_size and pe.entry_rva >= section.rva:
@@ -193,8 +242,6 @@ def packer_evidence(data, pe):
             if stub[:1] == b"\xbe" and stub[5:7] == b"\xad\x50":
                 results.append({"family": "UPack", "sections": [],
                                 "markers": ["compact header entry stub"], "confidence": "tentative"})
-    entry = (next((s for s in pe.sections if s.rva <= pe.entry_rva < s.rva + s.virtual_size), None)
-             if has_layout else None)
     if entry is not None and entry.raw_size and b"Enigma Protector" in data[
         entry.raw_offset:entry.raw_offset + min(entry.raw_size, 65536)
     ]:
@@ -203,31 +250,256 @@ def packer_evidence(data, pe):
     return results
 
 
+PACKED_ENTROPY = 7.2
+PACKED_SCORE = 4  # At or above this, a file that emulation could not restore is reported as still packed.
+TRY_SCORE = 3
+
+
+def _is_debug_section(blob):
+    """Whether it is the compressed debug information that Go and GCC store: "ZLIB", the full size, a zlib stream."""
+    if not blob.startswith(b"ZLIB\0\0"):
+        return False
+    try:
+        start = zlib.decompressobj().decompress(blob[12:12 + 65536], 65536)
+    except zlib.error:
+        return False
+    return len(start) >= 4096 and not start.startswith(b"MZ") and shannon_entropy(start) < PACKED_ENTROPY
+
+
+def packing_signs(data, pe, import_count):
+    """Score layout traits that packers leave behind, whatever their name. Returns (score, reasons)."""
+    if pe.cli_rva or not pe.sections:
+        return 0, []
+    entry = next((s for s in pe.sections if 0 <= pe.entry_rva - s.rva < max(s.virtual_size, s.raw_size)), None)
+    first = pe.sections[0]
+    executable, writable = 0x20000000, 0x80000000
+
+    def entropy(section):
+        size = min(section.raw_size, 1024 * 1024)
+        return shannon_entropy(data[section.raw_offset:section.raw_offset + size]) if size >= 2048 else 0.0
+
+    found = []
+    if entry is not None and entry is not first:
+        if entry.flags & writable:
+            found.append((2, "Entry point is outside the first section, in writable memory"))
+        if entry is pe.sections[-1]:
+            found.append((1, "Entry point is in the last section"))
+    if entry is not None:
+        if not entry.flags & executable:
+            found.append((1, "Entry section is not marked executable"))
+        if entry.flags & executable and entry.flags & writable:
+            found.append((1, "Entry section is both writable and executable"))
+        entry_entropy = entropy(entry)
+        if entry_entropy >= PACKED_ENTROPY:
+            found.append((3 if entry_entropy >= 7.7 else 2, f"Entry section has high entropy ({entry_entropy:g} bits per byte)"))
+    if entry is not first and first.virtual_size and not first.raw_size:
+        found.append((2, "First section has no data in the file"))
+    elif entry is not first and entropy(first) >= PACKED_ENTROPY:
+        found.append((2, "First section has high entropy"))
+    elif first.raw_size and first.virtual_size > 4 * first.raw_size and first.flags & executable:
+        found.append((1, "First section is much larger in memory than in the file"))
+    if import_count <= 8 and len(data) > 8192:
+        found.append((1, f"Only {import_count} imported functions"))
+    hidden = next((s for s in pe.sections if s is not entry and s is not first and s.raw_size >= 0x8000
+                   and s.name.lower() not in (".rsrc", ".reloc") and entropy(s) >= 7.6
+                   and not _is_debug_section(data[s.raw_offset:s.raw_offset + s.raw_size])), None)
+    if hidden is not None:
+        found.append((3, f"Section {hidden.name.strip() or 'without a name'} has high entropy"))
+    return sum(points for points, _ in found), [reason for _, reason in found]
+
+
+INJECTION_STARTS = frozenset(("CreateRemoteThread", "CreateRemoteThreadEx", "SetThreadContext", "Wow64SetThreadContext",
+                              "ResumeThread", "NtResumeThread", "QueueUserAPC", "NtUnmapViewOfSection",
+                              "ZwUnmapViewOfSection", "RtlCreateUserThread", "NtCreateThreadEx"))
+KNOWN_MEDIA = (b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF", b"OggS", b"ID3", b"PK\x03\x04", b"\x1f\x8b", b"OTTO", b"wOF",
+               b"\x00\x01\x00\x00\x00", b"BM", b"\x00\x00\x01\x00", b"DDS ", b"fLaC", b"\x1aE\xdf\xa3", b"\x28\xb5\x2f\xfd")
+MEDIA_SIGNATURE = re.compile(rb"\x89PNG\r|\xff\xd8\xff[\xdb\xe0-\xee]|PK\x03\x04|OggS\0|wOF[2F]|OTTO|IDAT|\x1f\x8b\x08")
+MAX_MANAGED_RESOURCES = 512
+MIN_ENCODED = 4096
+MIN_ENCODED_FILE = 1024  # For resources and appended data, which hold nothing else.
+MAX_ENCODED_SCAN = 24 * 1024 * 1024
+# x coordinates of the base point of P-256 and of 33 and 64 times that point, in the form that programs store.
+P256_POINTS = bytes.fromhex("3c14a918d430e77901b6ed5ffc95ba75")
+P256_POINT_33, P256_POINT_64 = bytes.fromhex("3445660f56141587"), bytes.fromhex("808b9605f3966ddb")
+
+
+def _encoded_blob(blob, threshold):
+    return (len(blob) >= MIN_ENCODED_FILE and not blob.startswith(KNOWN_MEDIA) and detect_format(blob) == "unknown" and
+            shannon_entropy(blob[:65536]) >= threshold)
+
+
+def _looks_encoded(sample):
+    # 1 KiB of random bytes measures about 7.8 bits per byte, and code or text stays below 6.6.
+    return len(set(sample)) >= 200 and shannon_entropy(sample) >= 7.4
+
+
+def _is_number_table(sample):
+    """Whether a sample that looks encrypted holds the tables of a program library: AES, checksums, powers of ten.
+
+    Their values follow from each other: the XOR of some bits is the same in every entry. In encrypted data it is not.
+    """
+    entries = [int.from_bytes(sample[i:i + 32], "little") for i in range(0, len(sample) - 31, 32)]
+    differing = functools.reduce(operator.or_, (entry ^ entries[0] for entry in entries))
+    fixed = sum(byte != 0xFF for byte in differing.to_bytes(32, "little"))
+    if fixed:
+        return fixed <= 16  # Text under a repeating key has a fixed bit in every byte.
+    basis, first = {}, int.from_bytes(sample[:4], "little")
+    for i in range(4, len(sample) - 3, 4):
+        value = int.from_bytes(sample[i:i + 4], "little") ^ first
+        while value and value.bit_length() in basis:
+            value ^= basis[value.bit_length()]
+        if value:
+            basis[value.bit_length()] = value
+    return len(basis) < 32
+
+
+def _without_curve_tables(blob):
+    """Blank the points of the P-256 curve, which every program with TLS code carries. They look encrypted."""
+    position = blob.find(P256_POINTS)
+    while position >= 0:
+        # OpenSSL stores 37 tables of 64 points, Go 43 tables of 32. The 33rd point tells them apart.
+        size = {P256_POINT_33: 37 * 64 * 64, P256_POINT_64: 43 * 32 * 64}.get(blob[position + 2048:position + 2056], 0)
+        blob = blob[:position] + bytes(min(size, len(blob) - position)) + blob[position + size:]
+        position = blob.find(P256_POINTS, position + 1)
+    return blob
+
+
+def has_encoded_run(blob):
+    """Whether 8 KiB in a row look encrypted. Tables of identifiers do for a while, but not that long."""
+    step, blob = 1024, _without_curve_tables(blob[:MAX_ENCODED_SCAN])
+    # Any such stretch holds two neighbouring samples of the coarse scan.
+    for coarse in range(0, len(blob) - step + 1, 4 * step):
+        if _looks_encoded(blob[coarse:coarse + step]):
+            run = 0
+            for position in range(max(0, coarse - 4 * step), min(coarse + 9 * step, len(blob)) - step + 1, step):
+                sample = blob[position:position + step]
+                run = run + 1 if _looks_encoded(sample) and not _is_number_table(sample) else 0
+                if run == 2 * MIN_ENCODED // step:
+                    return True
+    return False
+
+
+def _detached_signature(blob):
+    """Whether appended data is an Authenticode signature that the headers no longer mention."""
+    return blob[4:10] == b"\x00\x02\x02\x00\x30\x82" and 0 <= len(blob) - struct.unpack_from("<I", blob)[0] < 16
+
+
+def is_codepage_table(blob):
+    """Match a .NET code-page index against the headers of its tables."""
+    if len(blob) < 44 or blob[32:40] != b"\x03\0\x02\0\0\0\0\0":
+        return False
+    count, = struct.unpack_from("<I", blob, 40)
+    end = 44 + count * 40
+    if not 1 <= count <= 512 or end > len(blob):
+        return False
+    previous = end - 1
+    for name, codepage, width, offset in struct.iter_unpack("<32sHHI", blob[44:end]):
+        if (not codepage or width not in (1, 2) or not previous < offset <= len(blob) - 32 or
+                not re.fullmatch(rb"(?:[A-Za-z0-9_.-]\0)+\0*", name) or blob[offset:offset + 32] != name):
+            return False
+        previous = offset
+    return True
+
+
+def encoded_managed_resource(blob):
+    """Whether a .NET resource looks encrypted. A .resources container is judged by the data inside it."""
+    if blob[:4] == b"\xce\xca\xef\xbe" and len(blob) >= 32:
+        # The hashes of the names come first and look random as well: 8 bytes per name with their positions.
+        header = 12 + struct.unpack_from("<I", blob, 8)[0]
+        names = struct.unpack_from("<I", blob, header + 4)[0] if header + 8 <= len(blob) else 0
+        return not MEDIA_SIGNATURE.search(blob) and has_encoded_run(blob[header + 12 + 8 * names:])
+    return not is_codepage_table(blob) and _encoded_blob(blob, 7.2)
+
+
+def managed_resource_signs(data, pe, resources):
+    """Like loader_signs for .NET. resources are the parsed ones, or None when the metadata is damaged."""
+    if resources is not None:
+        name = next((item["name"] for item in resources if item.get("encoded")), None)
+        return [] if name is None else [f"Resource {name} has high entropy and its format was not recognized"]
+    header = pe.file_offset(pe.cli_rva, 32)
+    rva, size = struct.unpack_from("<II", data, header + 24) if header is not None else (0, 0)
+    position = pe.file_offset(rva, 4) if rva else None
+    end = min(position + size, len(data)) if position is not None else 0
+    for _ in range(MAX_MANAGED_RESOURCES):
+        if position is None or position + 4 > end:
+            break
+        length = struct.unpack_from("<I", data, position)[0]
+        if encoded_managed_resource(data[position + 4:min(position + 4 + length, end)]):
+            return ["An embedded .NET resource has high entropy and its format was not recognized"]
+        position += 4 + length + (-(4 + length) % 8)
+    return []
+
+
+def _outside_archive(overlay):
+    """The parts of appended data that no archive in it covers. Self-extractors put settings in front of theirs."""
+    begin = find_archive(overlay)
+    end = len(overlay)
+    seven_zip = overlay.startswith(b"7z\xbc\xaf\x27\x1c", begin)
+    if not begin and not seven_zip:
+        return (overlay,)
+    # Of the formats with something in front, a ZIP has to end the data and a RAR does not say where it ends.
+    if seven_zip and len(overlay) >= begin + 32:
+        end = begin + 32 + sum(struct.unpack_from("<QQ", overlay, begin + 12))
+    return overlay[:begin], overlay[end:]
+
+
+def loader_signs(data, pe, imports):
+    """Reasons to believe a PE carries an encoded payload although its own code is not packed."""
+    if pe.cli_rva:
+        return []
+    names = {name for functions in imports.values() for name in functions}
+    found = []
+    if "WriteProcessMemory" in names and names & INJECTION_STARTS:
+        found.append("Imports the calls that start code in another process")
+    for type_id, name, blob in resource_items(data, pe):
+        if custom_resource(type_id) and _encoded_blob(blob, 6.8):
+            found.append(f"Resource {name} has high entropy and its format was not recognized")
+            break
+    overlay = pe.appended(data)[1]
+    # Check the ranges around a recognized archive for unrecognized data.
+    cookie = pyinstaller_cookie(overlay)
+    outside = (overlay[:cookie[0]], overlay[cookie[2] + cookie[3]:]) if cookie else _outside_archive(overlay)
+    if any(_encoded_blob(part, 6.8) and not _detached_signature(part) for part in outside):
+        found.append("High-entropy data in an unrecognized format is appended to the file")
+    for section in pe.sections:
+        if section.flags & 0x20000000 or section.raw_size < 2 * MIN_ENCODED or section.name.lower() in (".rsrc", ".reloc"):
+            continue
+        blob = data[section.raw_offset:section.raw_offset + section.raw_size]
+        if blob.startswith(b"ZLIB\0\0\0"):
+            continue  # Compressed debug information of Go
+        if not MEDIA_SIGNATURE.search(blob) and has_encoded_run(blob):
+            found.append(f"Section {section.name.strip() or 'without a name'} contains a long high-entropy range")
+            break
+    return found
+
+
 def fingerprint_pe(data, pe, regions, section_stats):
     hints = []
     names_lower = {s.name.lower() for s in pe.sections}
     if pe.cli_rva:
         hints.append(".NET / CLR managed assembly")
-    if any(n.startswith(".vmp") for n in names_lower) or b"VMProtectBegin" in data or b"VMProtectEnd" in data:
-        hints.append("VMProtect")
-    if any(n.startswith((".themida", ".winlice")) for n in names_lower):
-        hints.append("Themida / WinLicense")
+    elif BUNDLE_SIGNATURE in data and "hostfxr.dll\0".encode("utf-16le") in data:
+        hints.append(".NET apphost")
     if any(n.startswith(".eac") for n in names_lower):
-        hints.append("Renamed protector sections (.eac*)")
+        hints.append("Section names starting with .eac")
     if any(n in (".qtmimed",) for n in names_lower) or any(b"QtQuick" in r.data for r in regions[:8]):
         hints.append("Qt / QML")
-    if any(b"rustc/" in r.data or b"core::panicking" in r.data or b"egui" in r.data for r in regions[:8]):
+    if any(b"/rustc/" in r.data or b"core::panicking" in r.data for r in regions[:8]):
         hints.append("Rust")
-    if any(b"Go buildinfo" in r.data or b"\xff Go buildinf:" in r.data for r in regions[:8]):
+    if any(b"\xff Go buildinf:" in r.data for r in regions[:8]):
         hints.append("Go")
-    if b"MEI\x0c\x0b\x0a\x0b\x0e" in data[max(0, len(data) - 4 * 1024 * 1024):]:
+    if pyinstaller_cookie(data):
         hints.append("PyInstaller MEI archive")
     if any(s["entropy"] >= 7.5 and s["raw_size"] >= 4096 for s in section_stats):
         hints.append("High-entropy section (>= 7.5)")
-    if any(s.flags & 0x20000000 and s.missing_file_data for s in pe.sections):
-        hints.append("Zero-raw-size executable section (packed)")
-    if pe.extent < len(data):
-        hints.append(f"PE overlay ({len(data) - pe.extent} bytes)")
+    if any(s.flags & 0x20000000 for s in pe.missing_sections):
+        hints.append("Executable section has no file bytes")
+    overlay = pe.appended(data)[1]
+    if overlay:
+        hints.append(f"PE overlay ({len(overlay)} bytes)")
+        installed = installer_format(overlay)
+        if installed:
+            hints.append(installed)
     return hints
 
 
@@ -425,17 +697,41 @@ def parse_pe_exports(data, pe, max_exports=1024):
     return {"dll_name": dll_name, "ordinal_base": ord_base, "total_functions": n_funcs, "exports": exports}
 
 
+# Exports that COM and the system call for their own reasons. They rarely start anything.
+QUIET_EXPORTS = {"DllCanUnloadNow", "DllGetClassObject", "DllMain", "DllUnregisterServer"}
+MAX_EXPORT_RUNS = 6
+
+
+def start_calls(data, pe, peb):
+    """What Windows calls to start a file, as (label, RVA, arguments): the TLS callbacks, and then the program itself."""
+    attach = pe.image_base, 1, 0  # DLL_PROCESS_ATTACH
+    callbacks = [("TLS callback", rva, attach) for rva in parse_tls_callbacks(data, pe)[:8]]
+    if not pe.is_dll:
+        return callbacks, [("entry point", pe.entry_rva, (peb, 0, 0))]
+    return callbacks, [("DllMain", pe.entry_rva, attach)] if pe.entry_rva else []
+
+
+def exports_to_run(data, pe):
+    """Up to MAX_EXPORT_RUNS exported functions of a DLL as (name, RVA), and how many it has."""
+    table = parse_pe_exports(data, pe) if pe.is_dll else None
+    code = [s for s in pe.sections if s.flags & 0x20000000]
+    functions = {item["rva"]: item["name"] for item in (table or {}).get("exports", ())
+                 if item["name"] not in QUIET_EXPORTS and any(0 <= item["rva"] - s.rva < s.virtual_size for s in code)}
+    return [(name, rva) for rva, name in functions.items()][:MAX_EXPORT_RUNS], len(functions)
+
+
+def tls_directory(data, pe):
+    """The addresses in the TLS directory: start and end of the template, index, callbacks, size of the zero fill."""
+    rva, size = _pe_data_directory(data, pe, 9)
+    is_64 = pe.machine == 0x8664
+    offset = pe.file_offset(rva, 40 if is_64 else 24) if rva and size >= 24 else None
+    return struct.unpack_from("<4QI" if is_64 else "<5I", data, offset) if offset is not None else (0,) * 5
+
+
 def parse_tls_callbacks(data, pe):
     """Parse IMAGE_DIRECTORY_ENTRY_TLS (index 9) callback RVAs for PE32 and PE32+."""
-    tls_rva, tls_size = _pe_data_directory(data, pe, 9)
-    if not tls_rva or tls_size < 24:
-        return []
-    nt = struct.unpack_from("<I", data, 0x3C)[0]
-    is_64 = struct.unpack_from("<H", data, nt + 24)[0] == 0x20B
-    tls_off = pe.file_offset(tls_rva, 40 if is_64 else 24)
-    if tls_off is None:
-        return []
-    cb_va = struct.unpack_from("<Q", data, tls_off + 24)[0] if is_64 else struct.unpack_from("<I", data, tls_off + 12)[0]
+    is_64 = pe.machine == 0x8664
+    cb_va = tls_directory(data, pe)[3]
     if not cb_va or cb_va < pe.image_base:
         return []
     ptr_sz = 8 if is_64 else 4
@@ -583,103 +879,87 @@ def tag_capabilities(imports):
     return found
 
 
-def parse_pe_resources(data, pe, stage=None, warnings=None):
-    """Walk the PE .rsrc directory to extract UAC manifests (RT_MANIFEST) and RT_RCDATA blobs."""
+def resource_items(data, pe):
+    """Yield (type, name, bytes) for every resource. Predefined types and names are integers."""
     res_rva, res_size = _pe_data_directory(data, pe, 2)
     if not res_rva or res_size < 16:
-        return {}
+        return
     res_base = pe.file_offset(res_rva, 16)
     if res_base is None:
-        return {}
+        return
 
     def read_dir(rel_off):
         pos = res_base + rel_off
-        if pos < 0 or pos + 16 > len(data):
-            return []
-        _, _, _, _, n_named, n_id = struct.unpack_from("<IIHHHH", data, pos)
-        total = min(n_named + n_id, 256)
-        entries = []
-        cur = pos + 16
-        for _ in range(total):
-            if cur + 8 > len(data):
-                break
-            name_or_id, off_data = struct.unpack_from("<II", data, cur)
-            cur += 8
-            is_dir = bool(off_data & 0x80000000)
-            target = off_data & 0x7FFFFFFF
-            if name_or_id & 0x80000000:
-                s_off = res_base + (name_or_id & 0x7FFFFFFF)
-                if 0 <= s_off and s_off + 2 <= len(data):
-                    slen = struct.unpack_from("<H", data, s_off)[0]
-                    raw_s = data[s_off + 2:s_off + 2 + min(slen, 64) * 2]
-                    label = raw_s.decode("utf-16le", "ignore") or f"name_{name_or_id & 0x7FFFFFFF}"
-                else:
-                    label = f"name_{name_or_id & 0x7FFFFFFF}"
-            else:
-                label = name_or_id
-            entries.append((label, is_dir, target))
-        return entries
+        if pos + 16 > len(data):
+            return
+        named, numbered = struct.unpack_from("<HH", data, pos + 12)
+        for cur in range(pos + 16, min(pos + 16 + 8 * min(named + numbered, 256), len(data) - 7), 8):
+            label, target = struct.unpack_from("<II", data, cur)
+            if label & 0x80000000:
+                at = res_base + (label & 0x7FFFFFFF)
+                size = struct.unpack_from("<H", data, at)[0] if at + 2 <= len(data) else 0
+                label = data[at + 2:at + 2 + min(size, 64) * 2].decode("utf-16le", "ignore") or f"name_{label & 0x7FFFFFFF}"
+            yield label, bool(target & 0x80000000), target & 0x7FFFFFFF
 
-    def read_data_entry(rel_off):
-        pos = res_base + rel_off
-        if pos < 0 or pos + 16 > len(data):
-            return None
-        d_rva, d_size, _, _ = struct.unpack_from("<IIII", data, pos)
-        if not d_size or d_size > 32 * 1024 * 1024:
-            return None
-        d_off = pe.file_offset(d_rva, d_size)
-        if d_off is None:
-            return None
-        return data[d_off:d_off + d_size]
+    for type_id, is_dir, types in read_dir(0):
+        for name, named_dir, languages in read_dir(types) if is_dir else ():
+            for _, deeper, entry in read_dir(languages) if named_dir else ():
+                if deeper or res_base + entry + 16 > len(data):
+                    continue
+                rva, size = struct.unpack_from("<II", data, res_base + entry)
+                offset = pe.file_offset(rva, size) if 0 < size <= 32 * 1024 * 1024 else None
+                if offset is not None:
+                    yield type_id, name, data[offset:offset + size]
 
+
+MAX_RESOURCE_BYTES = 32 * 1024 * 1024
+
+
+def custom_resource(type_id):
+    """Whether a program defines the format of this resource itself."""
+    return isinstance(type_id, str) or type_id == 10 or type_id > 24
+
+
+def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES):
+    """Read the manifest, and list the resources a program defines itself. Saves up to limit bytes into stage."""
     manifest_info = None
     rcdata_items = []
     rcdata_bytes = 0
 
-    for type_id, is_dir, type_off in read_dir(0):
-        if not is_dir or type_id not in (10, 24):
-            continue
-        for item_id, is_dir2, item_off in read_dir(type_off):
-            if not is_dir2:
-                continue
-            for lang_id, is_dir3, data_off in read_dir(item_off):
-                if is_dir3:
-                    continue
-                blob = read_data_entry(data_off)
-                if not blob:
-                    continue
-                if type_id == 24 and manifest_info is None:
-                    text = blob.decode("utf-8-sig", "ignore")
-                    if "\x00" in text[:64]:
-                        text = blob.decode("utf-16le", "ignore")
-                    lvl_m = re.search(r'level\s*=\s*["\']([^"\']+)["\']', text)
-                    ui_m = re.search(r'uiAccess\s*=\s*["\']([^"\']+)["\']', text)
-                    manifest_info = {
-                        "uac_level": lvl_m.group(1) if lvl_m else None,
-                        "ui_access": ui_m.group(1) if ui_m else None,
-                        "size": len(blob),
-                    }
-                    if stage is not None:
-                        m_path = stage / "resources" / "manifest.xml"
-                        m_path.parent.mkdir(parents=True, exist_ok=True)
-                        m_path.write_bytes(blob)
-                        manifest_info["path"] = "resources/manifest.xml"
-                elif type_id == 10 and len(blob) >= 64 and len(rcdata_items) < 32 and rcdata_bytes + len(blob) <= 32 * 1024 * 1024:
-                    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(item_id))[:48] or "blob"
-                    rec = {
-                        "id": str(item_id),
-                        "size": len(blob),
-                        "sha256": sha256(blob).hexdigest(),
-                        "format": detect_format(blob),
-                    }
-                    if stage is not None:
-                        rel = f"resources/rcdata-{len(rcdata_items):02d}-{safe_id}.bin"
-                        p = stage / rel
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        p.write_bytes(blob)
-                        rec["path"] = rel
-                    rcdata_items.append(rec)
-                    rcdata_bytes += len(blob)
+    for type_id, item_id, blob in resource_items(data, pe):
+        if type_id == 24 and manifest_info is None:
+            text = blob.decode("utf-8-sig", "ignore")
+            if "\x00" in text[:64]:
+                text = blob.decode("utf-16le", "ignore")
+            lvl_m = re.search(r'level\s*=\s*["\']([^"\']+)["\']', text)
+            ui_m = re.search(r'uiAccess\s*=\s*["\']([^"\']+)["\']', text)
+            manifest_info = {
+                "uac_level": lvl_m.group(1) if lvl_m else None,
+                "ui_access": ui_m.group(1) if ui_m else None,
+                "size": len(blob),
+            }
+            if stage is not None:
+                m_path = stage / "resources" / "manifest.xml"
+                m_path.parent.mkdir(parents=True, exist_ok=True)
+                m_path.write_bytes(blob)
+                manifest_info["path"] = "resources/manifest.xml"
+        elif (custom_resource(type_id) and len(blob) >= 64 and len(rcdata_items) < 32 and
+              rcdata_bytes + len(blob) <= min(limit, MAX_RESOURCE_BYTES)):
+            safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(item_id))[:48] or "blob"
+            rec = {
+                "id": str(item_id), "type": "RT_RCDATA" if type_id == 10 else str(type_id),
+                "size": len(blob),
+                "sha256": sha256(blob).hexdigest(),
+                "format": detect_format(blob),
+            }
+            if stage is not None:
+                rel = f"resources/rcdata-{len(rcdata_items):02d}-{safe_id}.bin"
+                p = stage / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(blob)
+                rec["path"] = rel
+            rcdata_items.append(rec)
+            rcdata_bytes += len(blob)
 
     out = {}
     if manifest_info:
@@ -968,24 +1248,22 @@ def extract_iocs(regions, xor_keys=()):
         for m in URL_RE.finditer(blob):
             if len(urls) >= MAX_IOC_ITEMS:
                 break
-            u = m.group(0).decode("ascii", "ignore").rstrip(".,;\"')]>")
-            low = u.lower()
-            if not any(noise in low for noise in NOISY_URL_DOMAINS):
-                urls.add(u)
+            for u in clean_urls(m.group(0).decode("ascii", "ignore").rstrip(".,;\"')]>")):
+                if not any(noise in u.lower() for noise in NOISY_URL_DOMAINS):
+                    urls.add(u.rstrip(".,;\"')]>"))
         for m in URL_WIDE_RE.finditer(blob):
             if len(urls) >= MAX_IOC_ITEMS:
                 break
-            u = m.group(0).decode("utf-16le", "ignore").rstrip(".,;\"')]>")
-            low = u.lower()
-            if not any(noise in low for noise in NOISY_URL_DOMAINS):
-                urls.add(u)
+            for u in clean_urls(m.group(0).decode("utf-16le", "ignore").rstrip(".,;\"')]>")):
+                if not any(noise in u.lower() for noise in NOISY_URL_DOMAINS):
+                    urls.add(u.rstrip(".,;\"')]>"))
 
         for m in IPV4_RE.finditer(blob):
             if len(ips) >= MAX_IOC_ITEMS:
                 break
             ip = m.group(0).decode("ascii")
             first = int(ip.split(".", 1)[0])
-            if first not in (0, 255) and not ip.startswith(("0.", "255.", "2.5.4.", "2.5.29.", "1.2.840.", "1.3.6.")):
+            if first not in (0, 255) and not ip.startswith(("0.", "255.") + OID_PREFIXES):
                 # Skip obvious 4-part software versions preceded by 'v' or 'version'
                 ctx = blob[max(0, m.start() - 12):m.start()].lower()
                 if b"ver" in ctx or ctx.endswith(b"v"):
@@ -1027,6 +1305,11 @@ def extract_iocs(regions, xor_keys=()):
                     if len(xor_hits) >= 64:
                         break
                     val = m.group(0).decode("ascii", "ignore")
+                    if pat is URL_RE:
+                        found = clean_urls(val)
+                        if not found:
+                            continue
+                        val = found[0]
                     xor_hits.append({
                         "xor_key": key,
                         "section": region.section,
@@ -1162,7 +1445,7 @@ def render_summary_markdown(report):
         lines.append("| File | Format | Status | Drivers / BYOVD | Report |")
         lines.append("| --- | --- | --- | --- | --- |")
         for item in report.get("items", ()):
-            byovd = ", ".join(item.get("byovd_flags", ())) or "—"
+            byovd = ", ".join(item.get("byovd_flags", ())) or "none"
             lines.append(f"| `{item['name']}` | `{item['format']}` | `{item['status']}` | {byovd} | `{item['report']}` |")
         lines.append("")
         return "\n".join(lines)
@@ -1194,16 +1477,23 @@ def render_summary_markdown(report):
 
     if "layers" in report:
         lines.append("")
-        lines.append("## Unpacked Layers")
+        lines.append("## Layers")
         lines.append("")
-        lines.append("| ID | Depth | Format | Status | Size | Name | Saved path |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        lines.append("| ID | Inside | Format | Status | Size | Name | Found in | Saved path |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
         for layer in report["layers"]:
+            inside = "" if layer["parent"] is None else layer["parent"]
             lines.append(
-                f"| {layer['id']} | {layer['depth']} | `{layer['format']}` | `{layer['status']}` "
-                f"| {layer['size']:,} | `{layer['name']}` | {layer.get('path', '')} |"
+                f"| {layer['id']} | {inside} | `{layer['format']}` | `{layer['status']}` "
+                f"| {layer['size']:,} | `{layer['name']}` | {layer.get('origin', '')} | {layer.get('path', '')} |"
             )
-    else:
+        for reason in dict.fromkeys(layer["reason"] for layer in report["layers"]
+                                    if layer["status"] == "blocked" and layer.get("reason")):
+            lines.append(f"\n- {reason}")
+    if report.get("final_result"):
+        lines.append("")
+        lines.append(f"- **Innermost program:** `{report['final_result']['path']}`")
+    if report["format"] == "pe":
         hints = report.get("fingerprints") or []
         if hints:
             lines.append(f"- **Fingerprints:** {', '.join(hints)}")
@@ -1214,7 +1504,11 @@ def render_summary_markdown(report):
                 f"entry RVA=`{ai.get('entry_rva', 0):#x}`)"
             )
         if report.get("rebuilt_pe"):
-            lines.append(f"- **Rebuilt IDA/Ghidra PE:** `{report['rebuilt_pe']['path']}`")
+            lines.append(f"- **Rebuilt IDA/Ghidra PE:** `{report['rebuilt_pe']['path']}`" + (
+                " (original entry point not found, starts in the packer's code)" if report["rebuilt_pe"].get("entry_unknown") else ""))
+        if report.get("section_map"):
+            lines.append(f'- **Section map** `{report["section_map"]["path"]}` contains available section bytes '
+                         'at their relative addresses. Missing ranges contain zeros. This file cannot run.')
         if report.get("imphash"):
             lines.append(f"- **Imphash:** `{report['imphash']}`")
         rich = report.get("rich_header")
@@ -1275,7 +1569,7 @@ def render_summary_markdown(report):
                 fname = (drv.get("version_info") or {}).get("OriginalFilename") or drv.get("path") or "embedded.sys"
                 signer = (drv.get("authenticode") or {}).get("signer_cn")
                 signer_txt = f", signer=`{signer}`" if signer else ""
-                lines.append(f"- **`{fname}`** (`{drv['size']:,} B`, signed={drv['signed']}{signer_txt}, compiled={drv.get('compiled_utc')}) — {flag_txt}")
+                lines.append(f"- **`{fname}`** (`{drv['size']:,} B`, signed={drv['signed']}{signer_txt}, compiled={drv.get('compiled_utc')}): {flag_txt}")
                 if drv.get("devices"):
                     lines.append(f"  - Devices: {', '.join(f'`{d}`' for d in drv['devices'][:6])}")
                 if drv.get("pdbs"):
@@ -1290,16 +1584,26 @@ def render_summary_markdown(report):
             )
             if dotnet.get("assembly_refs"):
                 lines.append(f"- **AssemblyRefs:** {', '.join(f'`{a}`' for a in dotnet['assembly_refs'][:15])}")
+            if dotnet.get("ready_to_run"):
+                lines.append("- **Native code** ReadyToRun")
             if dotnet.get("pinvokes"):
                 lines.append(f"- **P/Invokes:** {', '.join(f'`{p}`' for p in dotnet['pinvokes'][:15])}")
             if dotnet.get("costura_extracted"):
                 lines.append(f"- **Costura.Fody Extracted:** {len(dotnet['costura_extracted'])} assemblies")
+            extracted = dotnet.get("inflated", []) + dotnet.get("embedded_images", [])
+            if extracted:
+                lines.append(f"- **PEs extracted from .NET resources** {len(extracted)}")
 
         wrappers = report.get("wrappers") or {}
         if wrappers:
             lines.extend(["", "## Bundlers & Overlays", ""])
             for key, info in wrappers.items():
-                lines.append(f"- **{key}:** {info.get('extracted_count', 0)} items extracted")
+                if key == "overlay":
+                    lines.append(f"- **Overlay** `{info['detected_format']}`, {info['size']:,} bytes")
+                else:
+                    lines.append(f"- **{key}** {info.get('extracted_count', 0)} items extracted")
+                    if info.get("pyz_status"):
+                        lines.append(f"  - PYZ {info['pyz_status']}")
 
         iocs = report.get("iocs") or {}
         if any(iocs.get(k) for k in ("urls", "ipv4", "devices", "registry", "pdbs", "xor_iocs")):
@@ -1334,7 +1638,7 @@ def render_summary_markdown(report):
             lines.extend(["", "## PE Backends", ""])
             for b in backends:
                 detail = b.get("error") or b.get("reason") or ""
-                lines.append(f"- **`{b['backend']}`**: `{b['status']}`" + (f" — {detail}" if detail else ""))
+                lines.append(f"- **`{b['backend']}`**: `{b['status']}`" + (f": {detail}" if detail else ""))
                 if b.get("veh_handlers"):
                     disp = f" ({b['veh_dispatches']} dispatches)" if b.get("veh_dispatches") else ""
                     lines.append("  - VEH handlers" + disp + ": " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
@@ -1344,15 +1648,21 @@ def render_summary_markdown(report):
                     lines.append(f"  - Reconstructed IAT: {b['rebuilt_iat_entries']} entries across {len(b.get('rebuilt_iat_dlls', ()))} DLL(s)")
                 if b.get("dumped_payloads"):
                     lines.append(f"  - Dumped Stage-2 Payloads: {len(b['dumped_payloads'])} file(s)")
+                for command in (b.get("behavior") or {}).get("commands", ()):
+                    lines.append(f"  - Started `{command}`")
+                for command in b.get("restarts", ()):
+                    lines.append(f"  - Peelback ran the file again as `{command}`")
+                for process in (b.get("behavior") or {}).get("processes", ()):
+                    if process["memory_written"]:
+                        lines.append(f"  - Wrote into the memory of `{process['name']}`")
+                for file in (b.get("behavior") or {}).get("files_written", ()):
+                    lines.append(f"  - Wrote `{file['path']}` ({file['size']:,} bytes)")
+                for value in (b.get("behavior") or {}).get("registry_written", ()):
+                    lines.append(f"  - Set the registry value `{value['key']}\\{value['name']}` to `{value['value']}`")
+                if b.get("model_errors"):
+                    lines.append("  - Emulator faults in " + ", ".join(f"`{name}`" for name in b["model_errors"]))
                 if b.get("anti_checks"):
                     lines.append("  - Anti-env checks bypassed: " + ", ".join(f"`{c}`" for c in b["anti_checks"][:12]))
-
-        children = report.get("child_reports") or []
-        if children:
-            lines.extend(["", "## Recursive Child PE Reports", ""])
-            for ch in children:
-                caps_txt = ", ".join(ch.get("capabilities", ())[:4]) or "—"
-                lines.append(f"- **`{ch['name']}`** (`{ch['origin']}`, `{ch['size']:,} B`, status=`{ch['status']}`, caps={caps_txt}) -> `{ch['report']}`")
 
     warnings = report.get("warnings") or []
     if warnings:

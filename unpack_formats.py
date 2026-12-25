@@ -7,6 +7,7 @@ import ctypes as c
 from ctypes.util import find_library
 import gzip
 import io
+import json
 import lzma
 from pathlib import Path
 import re
@@ -28,13 +29,24 @@ MAX_MEMBER = 128 * 1024 * 1024
 XZ_MEMORY_LIMIT = 128 * 1024 * 1024
 LIBARCHIVE_FORMATS = {"7z": ("7zip",), "rar": ("rar", "rar5"), "cab": ("cab",),
                       "ar": ("ar",), "cpio": ("cpio",), "xar": ("xar",)}
-ARCHIVE_FORMATS = {"zip", "tar", "asar", "dotnet-bundle", *LIBARCHIVE_FORMATS}
+CONTAINER_GUIDANCE = {
+    "nsis": "NSIS installer. Use 7-Zip with NSIS support to extract the original installer.",
+    "inno-setup": "Inno Setup installer. Use a compatible version of innoextract on the original installer.",
+    "msi": "Windows Installer package. Use msiextract, with any external cabinets alongside the MSI.",
+    "autoit": "Compiled AutoIt script. Use an AutoIt script extractor compatible with this format version.",
+    "nuitka": "Nuitka onefile payload. Use a Nuitka onefile extractor compatible with this build.",
+}
+ARCHIVE_FORMATS = {"zip", "tar", "asar", "dotnet-bundle", *LIBARCHIVE_FORMATS, *CONTAINER_GUIDANCE}
+MAX_SETTINGS = 64 * 1024
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
 INPUT_FORMATS = ("auto", "pe", "upx", "gzexe", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
 DECODER_ERRORS = (
     FormatError, binascii.Error, EOFError, OSError, lzma.LZMAError, zlib.error,
     zipfile.BadZipFile, tarfile.TarError, subprocess.TimeoutExpired,
 )
+# What zipfile raises for damaged archives, including the seeks and names it does not check.
+ZIP_ERRORS = (zipfile.BadZipFile, RuntimeError, ValueError, IndexError, struct.error, EOFError, zlib.error,
+              lzma.LZMAError, OSError)
 MACHO_MAGICS = {
     bytes.fromhex(x) for x in (
         "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "cafebabf",
@@ -45,35 +57,108 @@ BASE64_PATTERN = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
 HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 
 
-def has_zip_directory(data):
-    """Confirm an appended ZIP by its directory and a referenced local header."""
-    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
-    if end < 0 or end + 22 + int.from_bytes(data[end+20:end+22], "little") != len(data):
-        return False
+def zip_start(data):
+    """Locate a ZIP by its directory and referenced local headers."""
+    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65564))
+    if end < 0 or end + 22 > len(data):
+        return None
+    stop = end + 22 + int.from_bytes(data[end+20:end+22], "little")
+    if not 0 <= len(data) - stop <= 7 or data[stop:].strip(b"\0"):
+        return None
     # A ZIP in a PE resource belongs to the PE report. Only accept an overlay.
-    minimum = 1
+    minimum = 0
     if data.startswith(b"MZ") and len(data) >= 64:
         nt = int.from_bytes(data[60:64], "little")
         if data.startswith(b"PE\0\0", nt):
             if nt + 24 > len(data):
-                return False
+                return None
             count, optional = struct.unpack_from("<H12xH", data, nt + 6)
             table = nt + 24 + optional
             minimum = table + count * 40
             if minimum > end:
-                return False
+                return None
             for i in range(count):
                 length, start = struct.unpack_from("<II", data, table + 40 * i + 16)
                 if length:
                     minimum = max(minimum, start + length)
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        with zipfile.ZipFile(io.BytesIO(data[:stop])) as archive:
             entries = archive.infolist()
-            return bool(entries) and all(entry.header_offset >= minimum and
-                                         data.startswith(b"PK\x03\x04", entry.header_offset)
-                                         for entry in entries)
-    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError):
+            if not entries or any(entry.header_offset < minimum or
+                                  not data.startswith(b"PK\x03\x04", entry.header_offset) for entry in entries):
+                return None
+            return min(entry.header_offset for entry in entries)
+    except ZIP_ERRORS:
+        return None
+
+
+def has_zip_directory(data):
+    return zip_start(data) is not None
+
+
+def find_archive(data):
+    """Where the archive behind a program starts. Self-extractors can put their settings in front of it."""
+    if detect_format(data) != "unknown":
+        return 0
+    place = data.find(b"7z\xbc\xaf\x27\x1c", 0, MAX_SETTINGS)
+    if place >= 0 and len(data) >= place + 32 and zlib.crc32(data[place + 12:place + 32]) == int.from_bytes(data[place + 8:place + 12], "little"):
+        return place
+    place = data.find(b"Rar!\x1a\x07", 0, MAX_SETTINGS)
+    if place >= 0:
+        return place
+    return zip_start(data) or 0
+
+
+def is_msi(data):
+    if len(data) < 512 or not data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
         return False
+    major, order, shift = struct.unpack_from("<HHH", data, 26)
+    if order != 0xFFFE or (major, shift) not in ((3, 9), (4, 12)):
+        return False
+    directory = (struct.unpack_from("<I", data, 48)[0] + 1) << shift
+    # The first directory entry is the root storage. Its class identifies the package.
+    return (directory + 128 <= len(data) and data[directory + 66] == 5 and
+            data[directory + 80:directory + 96] == bytes.fromhex("84100c0000000000c000000000000046"))
+
+
+INNO_VERSION = re.compile(rb"Inno Setup Setup Data \(\d+\.\d+\.\d+[a-z]?\)")
+AUTOIT_SIGNATURE = bytes.fromhex("a3484bbe986c4aa9994c530a86d6487d")
+
+
+def installer_format(data):
+    if len(data) >= 28 and data.startswith(b"\xef\xbe\xad\xdeNullsoftInst", 4):
+        header_size, stored_size = struct.unpack_from("<II", data, 20)
+        if header_size and stored_size >= 28:
+            return "nsis"
+    if data.startswith(b"zlb\x1a") and INNO_VERSION.search(data):
+        return "inno-setup"
+    if data.startswith(AUTOIT_SIGNATURE) and data[16:24] in (b"AU3!EA05", b"AU3!EA06"):
+        return "autoit"
+    if data.startswith((b"KAX\x28\xb5\x2f\xfd", b"KAYKAY!")):
+        return "nuitka"
+    if is_msi(data):
+        return "msi"
+    return None
+
+
+MEI_MAGIC = b"MEI\x0c\x0b\x0a\x0b\x0e"
+
+
+def pyinstaller_cookie(data):
+    """Locate a CArchive cookie after its table of contents."""
+    pos = len(data)
+    for _ in range(64):
+        pos = data.rfind(MEI_MAGIC, 0, pos)
+        if pos == -1:
+            break
+        if pos + 24 > len(data):
+            continue
+        pkg_len, toc_off, toc_len, pyver = struct.unpack_from(">4I", data, pos + 8)
+        cookie_len = pkg_len - toc_off - toc_len
+        archive_start = pos - toc_off - toc_len
+        if cookie_len in (24, 88) and archive_start >= 0 and toc_len >= 18 and pos + cookie_len <= len(data):
+            return archive_start, toc_off, pos, cookie_len, pyver
+    return None
 
 
 # Microsoft.NET.HostModel.Bundle.Bundler apphost signature.
@@ -130,6 +215,9 @@ def detect_format(data):
         if executable != "java-class" and (pair or marker):
             return "upx"
         return executable
+    installer = installer_format(data)
+    if installer:
+        return installer
     for magic, name in (
         (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"PK\x07\x08", "zip"),
         (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"),
@@ -141,13 +229,8 @@ def detect_format(data):
     ):
         if data.startswith(magic):
             return name
-    if len(data) >= 20:
-        p_size = int.from_bytes(data[0:4], "little")
-        h_size = int.from_bytes(data[4:8], "little")
-        str_size = int.from_bytes(data[8:12], "little")
-        json_len = int.from_bytes(data[12:16], "little")
-        if p_size == 4 and 12 <= h_size <= 16 * 1024 * 1024 and str_size == h_size - 4 and json_len > 0 and 16 + json_len <= len(data) and data[16:17] == b"{":
-            return "asar"
+    if is_asar(data):
+        return "asar"
     if len(data) >= 512 and data[257:262] == b"ustar":
         return "tar"
     if len(data) > 5 and data[0] == 0x78 and int.from_bytes(data[:2], "big") % 31 == 0:
@@ -323,7 +406,60 @@ def dotnet_members(data, limit):
         yield name, bytes(blob)
 
 
+def is_asar(data):
+    """Detect the header of an Electron ASAR archive (size=4, header_size, header_str_size, '{')."""
+    if len(data) < 20:
+        return False
+    first, header, text, length = struct.unpack_from("<4I", data)
+    return (first == 4 and 12 <= header <= 16 * 1024 * 1024 and text == header - 4 and
+            0 < length <= min(header - 8, len(data) - 16) and
+            data[16:17] == b"{")
+
+
+def asar_files(data, *, external=None):
+    """The files of an ASAR archive as (path, start, size).
+
+    start is None for an entry that points outside of the archive. size can reach past the end of a truncated one.
+    """
+    if not is_asar(data):
+        raise FormatError("Not a valid ASAR archive")
+    _, header, _, length = struct.unpack_from("<4I", data)
+    base = 8 + header
+    if base > len(data):
+        raise FormatError("ASAR header exceeds file length")
+    try:
+        tree = json.loads(data[16:16 + length].decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise FormatError(f"Invalid ASAR JSON header: {exc}") from exc
+    if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
+        raise FormatError("ASAR header is missing root 'files' object")
+    waiting = [("", tree["files"], False)]
+    while waiting:
+        prefix, folder, unpacked = waiting.pop()
+        for name, meta in folder.items():
+            if not isinstance(meta, dict):
+                continue
+            if isinstance(meta.get("files"), dict):
+                waiting.append((f"{prefix}{name}/", meta["files"], unpacked or bool(meta.get("unpacked"))))
+                continue
+            if "link" in meta:
+                continue
+            if unpacked or meta.get("unpacked"):
+                if external is not None:
+                    external("Some ASAR members are stored in the adjacent .asar.unpacked directory.")
+                    external = None
+                continue
+            try:
+                start, size = base + int(meta["offset"]), int(meta["size"])
+                inside = size >= 0 and base <= start and (start < len(data) or start == len(data) and not size)
+            except (KeyError, OverflowError, TypeError, ValueError):
+                inside, size = False, 0
+            yield prefix + name, start if inside else None, size
+
+
 def archive_members(data, kind, limit, password, warnings, archive_library=None):
+    if kind in CONTAINER_GUIDANCE:
+        raise FormatError(CONTAINER_GUIDANCE[kind])
     if kind == "dotnet-bundle":
         yield from dotnet_members(data, limit)
     elif kind == "tar":
@@ -336,11 +472,18 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
                     continue
                 with archive.extractfile(member) as stream:
                     yield member.name, bounded_read(stream, limit)
+            # tarfile stops without a word where a header is missing or damaged. A whole archive ends in zeros.
+            if data[archive.offset:archive.offset + 512] != bytes(512):
+                warnings.append("The TAR archive ends early or is damaged. Later members may be missing.")
     elif kind == "zip":
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+        except ZIP_ERRORS as exc:
+            raise FormatError(f"Damaged ZIP directory: {exc}") from exc
+        with archive:
             for member in archive.infolist():
                 file_type = stat.S_IFMT(member.external_attr >> 16)
-                if member.is_dir() or file_type not in (0, stat.S_IFREG):
+                if not member.filename or member.is_dir() or file_type not in (0, stat.S_IFREG):
                     continue
                 if member.file_size > limit:
                     warnings.append(f"Skipped ZIP member over output limit: {member.filename}")
@@ -348,48 +491,38 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
                 try:
                     with archive.open(member, pwd=password) as stream:
                         contents = bounded_read(stream, limit)
-                except (RuntimeError, zipfile.BadZipFile, FormatError, EOFError,
-                        zlib.error, lzma.LZMAError, OSError) as exc:
+                except ZIP_ERRORS as exc:
                     warnings.append(f"Skipped ZIP member {member.filename}: {exc}")
                     continue
                 yield member.filename, contents
     elif kind == "asar":
-        import json as _json
-        _, h_size, _, json_len = (
-            int.from_bytes(data[0:4], "little"),
-            int.from_bytes(data[4:8], "little"),
-            int.from_bytes(data[8:12], "little"),
-            int.from_bytes(data[12:16], "little"),
-        )
-        base_off = 8 + h_size
-        if base_off > len(data):
-            raise FormatError("ASAR header exceeds file length")
-        try:
-            tree = _json.loads(data[16:16 + json_len].decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise FormatError(f"Invalid ASAR header: {exc}") from exc
-        if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
-            raise FormatError("ASAR header is missing root 'files' object")
-        stack = [("", tree["files"])]
-        while stack:
-            prefix, node = stack.pop()
-            for name, meta in reversed(list(node.items())):
-                if not isinstance(meta, dict):
-                    continue
-                rel = f"{prefix}/{name}" if prefix else name
-                if "files" in meta and isinstance(meta["files"], dict):
-                    stack.append((rel, meta["files"]))
-                elif "offset" in meta and "size" in meta and not meta.get("unpacked"):
-                    try:
-                        off, size = int(meta["offset"]), int(meta["size"])
-                    except (TypeError, ValueError):
-                        continue
-                    if off < 0 or size < 0 or base_off + off + size > len(data):
-                        continue
-                    if size > limit:
-                        warnings.append(f"Skipped ASAR member over output limit: {rel}")
-                        continue
-                    yield rel, data[base_off + off:base_off + off + size]
+        outside = 0
+        for name, start, size in asar_files(data, external=warnings.append):
+            if start is None:
+                outside += 1
+                continue
+            if size > limit:
+                warnings.append(f"Skipped ASAR member over output limit: {name}")
+                continue
+            blob = data[start:start + size]
+            if len(blob) < size:
+                warnings.append(f"ASAR member is incomplete, only {len(blob)} of {size} bytes are in the archive: {name}")
+                name += ".incomplete"
+            yield name, blob
+        if outside:
+            warnings.append(f"ASAR members that lie outside the archive were not extracted: {outside}")
+    elif kind == "cab" and data.startswith(b"MSCF\0\0\0\0"):
+        start = 0
+        # WiX Burn bundles can store multiple independent cabinets consecutively.
+        while data.startswith(b"MSCF\0\0\0\0", start):
+            if start + 36 > len(data):
+                raise FormatError("Truncated CAB header")
+            size, = struct.unpack_from("<I", data, start + 8)
+            if not 36 <= size <= len(data) - start:
+                raise FormatError("Invalid CAB size")
+            end = start + size
+            yield from libarchive_members(data[start:end], kind, limit, password, warnings, archive_library)
+            start = end
     else:
         yield from libarchive_members(data, kind, limit, password, warnings, archive_library)
 

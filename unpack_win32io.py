@@ -1,0 +1,748 @@
+"""Win32 file, text and path operations on guest memory. Files live in memory; the host filesystem is never used."""
+
+import datetime
+from hashlib import sha256
+from itertools import chain, islice
+import ntpath
+import struct
+
+from unpack_carve import image_identity
+from unpack_start import Launch, MAX_WAYS, command_parts, dll_invocation, script_commands, split_command_line, started_as, task_commands
+from unpack_start import USER_HOME, with_program
+
+SPECIAL_FOLDERS = {
+    0x00: USER_HOME + "\\Desktop", 0x02: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
+    0x05: USER_HOME + "\\Documents", 0x07: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+    0x0D: USER_HOME + "\\Music", 0x0E: USER_HOME + "\\Videos", 0x10: USER_HOME + "\\Desktop",
+    0x14: "C:\\Windows\\Fonts", 0x16: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu",
+    0x17: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs", 0x19: "C:\\Users\\Public\\Desktop",
+    0x1A: USER_HOME + "\\AppData\\Roaming", 0x1C: USER_HOME + "\\AppData\\Local",
+    0x20: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\INetCache",
+    0x21: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\INetCookies",
+    0x22: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\History",
+    0x23: "C:\\ProgramData", 0x24: "C:\\Windows", 0x25: "C:\\Windows\\System32",
+    0x26: "C:\\Program Files", 0x27: USER_HOME + "\\Pictures", 0x28: USER_HOME,
+    0x29: "C:\\Windows\\SysWOW64", 0x2A: "C:\\Program Files (x86)",
+    0x2B: "C:\\Program Files\\Common Files", 0x2C: "C:\\Program Files (x86)\\Common Files",
+    0x2E: "C:\\Users\\Public\\Documents", 0x2F: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools",
+    0x35: "C:\\Users\\Public\\Music", 0x36: "C:\\Users\\Public\\Pictures", 0x37: "C:\\Users\\Public\\Videos",
+}
+SYSTEM_DIR = "C:\\Windows\\System32"
+WINDOWS_DIR = "C:\\Windows"
+TEMP_DIR = USER_HOME + "\\AppData\\Local\\Temp"
+
+FILE_ARGS = {"ReadFile": 5, "WriteFile": 5, "GetFileSize": 2, "GetFileSizeEx": 2,
+             "SetFilePointer": 4, "SetFilePointerEx": 4, "SetEndOfFile": 1}
+STANDARD_HANDLES = (0x50, 0x54, 0x58)
+MAX_PRINTED = 4096
+MAX_DISK = 64 * 1024 * 1024
+MAX_RESTARTS = 8
+MAX_LAUNCH_STATE = 4 << 20
+MAX_SCRIPT_STEPS = 500  # Lines of all scripts that one run follows.
+MAX_EMPTY_FILES = 128
+MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_BYTES = 128, 64 << 20
+NARGS = {
+    **FILE_ARGS,
+    "MultiByteToWideChar": 6, "WideCharToMultiByte": 8,
+    "GetLastError": 0, "SetLastError": 1,
+}
+for name, count in (
+    ("GetCurrentDirectory", 2), ("SetCurrentDirectory", 1), ("GetFullPathName", 4),
+    ("GetModuleFileName", 3), ("GetWindowsDirectory", 2), ("GetSystemDirectory", 2),
+    ("GetSystemWindowsDirectory", 2), ("GetTempPath", 2), ("GetTempPath2", 2),
+):
+    for suffix in ("A", "W"):
+        NARGS[name + suffix] = count
+
+# Process, clock, version and locale state shared by both emulators. The values match the
+# Windows 10 22H2 (build 19045, en-US) profile the x64 PEB and KUSER_SHARED_DATA describe.
+PROCESS_ID = 4660
+THREAD_ID = 4664
+OS_VERSION = (10, 0, 19045)
+LCID_EN_US = 0x409
+# FILETIME at tick zero. The x64 KUSER_SHARED_DATA SystemTime uses the same base.
+FILETIME_BASE = 133780000000000000
+SYSTEM_ARGS = {
+    "GetCurrentProcessId": 0, "GetCurrentThreadId": 0,
+    "GetLocalTime": 1, "GetSystemTime": 1, "GetSystemTimeAsFileTime": 1,
+    "GetACP": 0, "GetOEMCP": 0, "GetConsoleCP": 0, "GetConsoleOutputCP": 0, "GetCPInfo": 2,
+    "GetUserDefaultLCID": 0, "GetSystemDefaultLCID": 0, "GetThreadLocale": 0, "SetThreadLocale": 1,
+    "GetUserDefaultLangID": 0, "GetSystemDefaultLangID": 0,
+    "GetUserDefaultUILanguage": 0, "GetSystemDefaultUILanguage": 0,
+    "GetLocaleInfoA": 4, "GetLocaleInfoW": 4, "CompareStringA": 6, "CompareStringW": 6,
+    "GetVersion": 0, "GetVersionExA": 1, "GetVersionExW": 1,
+    "GetStartupInfoA": 1, "GetStartupInfoW": 1, "GetStdHandle": 1, "GetFileType": 1,
+    "GetConsoleMode": 2, "SetConsoleMode": 2, "WriteConsoleA": 5, "WriteConsoleW": 5,
+    "InitializeCriticalSection": 1, "InitializeCriticalSectionAndSpinCount": 2,
+    "InitializeCriticalSectionEx": 3, "DeleteCriticalSection": 1,
+    "EnterCriticalSection": 1, "LeaveCriticalSection": 1, "TryEnterCriticalSection": 1,
+}
+NARGS.update(SYSTEM_ARGS)
+
+_MONTHS = ("January February March April May June July August September October November December").split()
+_DAYS = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()
+# GetLocaleInfo values for en-US, keyed by LCTYPE. Names starting with I are numeric.
+LOCALE_EN_US = {
+    0x01: "0409", 0x02: "English (United States)", 0x03: "ENU", 0x04: "English", 0x05: "1",
+    0x06: "United States", 0x07: "USA", 0x08: "United States", 0x09: "0409", 0x0A: "1",
+    0x0B: "437", 0x0C: ",", 0x0D: "1", 0x0E: ".", 0x0F: ",", 0x10: "3;0", 0x11: "2", 0x12: "1",
+    0x13: "0123456789", 0x14: "$", 0x15: "USD", 0x16: ".", 0x17: ",", 0x18: "3;0", 0x19: "2",
+    0x1A: "2", 0x1B: "0", 0x1C: "0", 0x1D: "/", 0x1E: ":", 0x1F: "M/d/yyyy",
+    0x20: "dddd, MMMM d, yyyy", 0x21: "0", 0x22: "0", 0x23: "0", 0x24: "1", 0x25: "0",
+    0x26: "0", 0x27: "0", 0x28: "AM", 0x29: "PM", 0x50: "", 0x51: "-", 0x59: "en", 0x5A: "US",
+    0x5C: "en-US", 0x79: "h:mm tt", 0x1001: "English", 0x1002: "United States",
+    0x1003: "h:mm:ss tt", 0x1004: "1252", 0x1006: "MMMM yyyy", 0x1009: "1", 0x100B: "0",
+    0x100C: "6", 0x100D: "0", 0x1010: "1", 0x1011: "10000",
+    **{0x2A + i: day for i, day in enumerate(_DAYS)},
+    **{0x31 + i: day[:3] for i, day in enumerate(_DAYS)},
+    **{0x38 + i: month for i, month in enumerate(_MONTHS)},
+    **{0x44 + i: month[:3] for i, month in enumerate(_MONTHS)},
+}
+NUMERIC_LOCALE = {k for k, v in LOCALE_EN_US.items() if v.isdigit() and k not in (0x01, 0x09, 0x13)}
+
+DWORD = 0xFFFFFFFF
+MAX_UNITS = 1024 * 1024
+CODECS = {0: "cp1252", 1: "cp437", 3: "cp1252", 437: "cp437", 65001: "utf-8"}
+CODECS.update({n: f"cp{n}" for n in range(1250, 1259)})
+
+
+def _terminated(mu, address, unit, limit):
+    # Read up to a page boundary at a time. A valid terminator can be the
+    # last byte in a mapping, with the next page entirely inaccessible.
+    out = bytearray()
+    while len(out) < limit * unit:
+        n = min(4096 - (address & 4095), limit * unit - len(out))
+        start = len(out) - len(out) % unit
+        out.extend(mu.mem_read(address, n))
+        end = out.find(bytes(unit), start)
+        while end >= 0 and end % unit:
+            end = out.find(bytes(unit), end + 1)
+        if end >= 0:
+            return bytes(out[:end + unit])
+        address += n
+    return None
+
+
+def _encoded(text, wide):
+    return text.encode("utf-16le" if wide else "cp1252", "replace")
+
+
+class Win32IO:
+    def __init__(self, mu, pointer_size, start, image_base, modules):
+        self.mu = mu
+        self.pointer_size = pointer_size
+        self.image_base = image_base
+        self.modules = modules
+        self.local_dlls = {}
+        self.cwd = start.launch.cwd
+        self.program = start.program
+        self.own_file = {"path": start.program, "data": start.data}
+        self.script_steps = MAX_SCRIPT_STEPS
+        self.restarts = {}  # Launches of the sample's own file and their contents.
+        self.tasks = {}
+        self.services = {}
+        self.launch_count = 0
+        self.sleeps = 0
+        self.last_error = 0
+        self.clock = lambda: 0  # Emulator tick count in milliseconds.
+        self.expand = lambda text: text  # Replaces %NAME% by the value of that environment variable.
+        self.launch_state = lambda environment, registry_only=False: ("", "", "")
+        self.launch_state_bytes = 0
+        self.file_versions, self.snapshot_bytes = {}, 0
+        self.console = False
+        self.printed = ""  # What the sample wrote to its console.
+        self.thread_id = THREAD_ID
+        self.thread_locale = LCID_EN_US
+        self.files = {}
+        # Files the sample created, by case-folded path.
+        self.disk = {path: dict(item) if item.get("readonly") else {**item, "data": bytearray(item["data"])}
+                     for path, item in start.disk.items()}
+        self.directories = {}
+        for folder in set(SPECIAL_FOLDERS.values()) | {TEMP_DIR, SYSTEM_DIR, WINDOWS_DIR, self.cwd}:
+            while folder.casefold() not in self.directories:
+                self.directories[folder.casefold()] = folder
+                folder = ntpath.dirname(folder)
+
+    def fail(self, code):
+        self.last_error = code
+        return 0
+
+    def full_path(self, path):
+        path = path.replace("/", "\\")
+        drive, tail = ntpath.splitdrive(path)
+        if drive and drive.casefold() != self.cwd[:2].casefold():
+            base = drive + "\\"
+        else:
+            base = self.cwd
+        full = ntpath.normpath(ntpath.join(base, tail))
+        return full + "\\" if path.endswith("\\") and not full.endswith("\\") else full
+
+    def is_program(self, path):
+        return self.full_path(path).casefold() == self.program.casefold()
+
+    def created(self, path):
+        """The contents record of a file the sample created, or None."""
+        return self.disk.get(self.full_path(path).casefold())
+
+    def _remember_file(self, item):
+        data, path = item["data"], item["path"]
+        cached = item.get("version")
+        if cached and cached[1] == data:
+            return cached[0]
+        if len(self.file_versions) >= MAX_SNAPSHOT_FILES or self.snapshot_bytes + len(data) > MAX_SNAPSHOT_BYTES:
+            return ""
+        digest = sha256(data).hexdigest()
+        key = path.casefold(), digest
+        if key not in self.file_versions:
+            self.file_versions[key] = bytes(data)
+            self.snapshot_bytes += len(data)
+        item["version"] = digest, self.file_versions[key]
+        return digest
+
+    def _files_at_launch(self, target):
+        saved = {}
+        for item in chain((target,), reversed(self.disk.values())):
+            path, data = item["path"], item["data"]
+            if data and not item.get("readonly") and path not in saved:
+                digest = self._remember_file(item)
+                if (path.casefold(), digest) in self.file_versions:
+                    saved[path] = digest
+        return tuple(saved.items())
+
+    def scheduled_actions(self, part):
+        """Resolve local schtasks, sc and reg commands that schedule or start another program."""
+        program, *args = split_command_line(part.lstrip())
+        program = ntpath.basename(program).casefold().removesuffix(".exe")
+        if program not in ("schtasks", "sc", "reg"):
+            return None
+        if not args:
+            return ()
+        verb = args[0].casefold()
+        options = {flag.casefold(): value for flag, value in zip(args[1:], args[2:]) if flag.startswith("/")}
+        if program == "reg":
+            key = args[1].casefold() if len(args) > 1 else ""
+            local = key.startswith(("hkcu\\", "hklm\\", "hkey_current_user\\", "hkey_local_machine\\"))
+            run_key = key.endswith(("\\currentversion\\run", "\\currentversion\\runonce"))
+            return ((options["/d"], "scheduled", False),) if verb == "add" and local and run_key and options.get("/d") else ()
+        if program == "sc":
+            if len(args) < 2:
+                return ()
+            name = args[1].casefold()
+            if verb == "delete":
+                self.services.pop(name, None)
+            if verb == "start" and name in self.services:
+                return ((self.services[name], "started", True),)
+            if verb in ("create", "config"):
+                command = next((option[8:] or value for option, value in zip(args[2:], [*args[3:], ""])
+                                if option.casefold().startswith("binpath=")), "")
+                if command and (name in self.services or len(self.services) < MAX_SCRIPT_STEPS):
+                    self.services[name] = command
+                    return ((command, "scheduled", True),)
+            return ()
+        task = options.get("/tn", "").lstrip("\\").casefold()
+        if not task or "/s" in options:
+            return ()
+        if verb == "/delete":
+            self.tasks.pop(task, None)
+        if verb == "/run":
+            return tuple((command, "started", False) for command in self.tasks.get(task, ()))
+        if verb != "/create":
+            return ()
+        if "/xml" in options:
+            definition = self.created(self.expand(options["/xml"]))
+            commands = task_commands(definition["data"]) if definition else ()
+        else:
+            commands = (options["/tr"],) if options.get("/tr") else ()
+        if commands and (task in self.tasks or len(self.tasks) < MAX_SCRIPT_STEPS):
+            self.tasks[task] = commands
+        return tuple((command, "scheduled", False) for command in commands)
+
+    def note_started(self, command, service=False, application="", cwd="", run="started", mapped_dll=False, environment=None,
+                     context=None, child_pid=0):
+        """Resolve each command from the parent folder and record the folder its child will inherit."""
+        def matches(part, folder):
+            invocation = dll_invocation(part)
+            calls = ()
+            if invocation:
+                target, calls = invocation
+                part = f'"{self.expand(target)}"'
+            return [(item, *match, calls) for item in (self.own_file, *self.disk.values())
+                    if (match := started_as(part, item["path"], folder))]
+
+        def runs(command, folder):
+            for part in command_parts(command):
+                actions = self.scheduled_actions(part)
+                if actions is None:
+                    for item, args, kind, calls in matches(part, folder) or matches(part, None):
+                        yield item, args, kind, False, calls
+                    continue
+                for action, kind, as_service in actions:
+                    for line in command_parts(self.expand(action)):
+                        for item, args, _, calls in matches(line, folder) or matches(line, None):
+                            yield item, args, kind, as_service, calls
+
+        def script_runs(item, line):
+            for command in script_commands(item["path"], item["data"], self.expand, line):
+                if not self.script_steps:
+                    break
+                self.script_steps -= 1
+                yield from runs(command, cwd)
+
+        cwd = self.full_path(cwd) if cwd else self.cwd
+        exact = application and (self.own_file if self.is_program(application) else self.created(application))
+        if exact:  # The application was named separately. Its command line can say anything.
+            found = [(exact, command or f'"{exact["path"]}"', run, False, ())]
+        else:
+            found = runs(with_program(application, command), self.cwd)
+        empty = tuple(islice((item["path"] for item in reversed(self.disk.values()) if not item["data"]), MAX_EMPTY_FILES))
+        steps = [(iter(found), run, service)]
+        snapshots = {}
+        while steps:
+            found, run, service = steps[-1]
+            match = next(found, None)
+            if match is None:
+                steps.pop()
+                continue
+            item, line, kind, as_service, calls = match
+            kind = "scheduled" if run == "scheduled" else kind
+            if kind == "scheduled" and item["path"].lower().endswith(".sys"):
+                continue  # Ordinary programs install drivers too, and those are no programs of their own.
+            if kind not in snapshots:
+                snapshots[kind] = context or (("", "", "") if mapped_dll else self.launch_state(environment, kind == "scheduled"))
+            snapshot, changes, named_changes = snapshots[kind]
+            if self.launch_state_bytes + len(snapshot) > MAX_LAUNCH_STATE:
+                snapshot, changes, named_changes = "", "", ""
+            program_digest = self._remember_file(item) if item["data"] and item is not self.own_file else ""
+            files = self._files_at_launch(item) if not mapped_dll else ()
+            launch = Launch(item["path"], line, cwd, kind, service or as_service, order=self.launch_count, empty_files=empty,
+                            dll_calls=calls, mapped_dll=mapped_dll, context=snapshot, changes=changes,
+                            program_digest=program_digest, files=files, named_changes=named_changes,
+                            tick=self.clock(), sleeps=self.sleeps, child_pid=child_pid)
+            if len(self.restarts) < MAX_RESTARTS and self.is_sample(item["data"]):
+                self.restarts[launch] = bytes(item["data"])
+            if item is self.own_file:
+                continue
+            launches = item.setdefault("launches", [])
+            if launch in launches:
+                continue
+            if len(launches) >= MAX_WAYS:
+                later = next((way for way in reversed(launches) if way.run == "scheduled"), None)
+                if kind != "started" or not later:
+                    continue
+                launches.remove(later)
+            launches.append(launch)
+            self.launch_state_bytes += len(snapshot)
+            self.launch_count += 1
+            if self.script_steps:
+                steps.append((script_runs(item, line), launch.run, False))
+
+    def is_sample(self, data):
+        own = self.own_file["data"]
+        return data == own or data[:2] == b"MZ" and image_identity(own) is not None and image_identity(data) == image_identity(own)
+
+    def open_created(self, path, access, disposition):
+        """CreateFile for files that exist only because the sample made them. Returns a file record or None."""
+        path = self.full_path(path)
+        item = self.disk.get(path.casefold())
+        writes = bool(access & 0x50000006)  # GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA or FILE_APPEND_DATA.
+        if item is None:
+            if disposition not in (1, 2, 4) or path.casefold() == self.program.casefold() or path.endswith("\\"):
+                self.last_error = 32 if disposition in (1, 2, 4) else 2
+                return None
+            item = self.disk[path.casefold()] = {"path": path, "data": bytearray()}
+            self.last_error = 0
+        elif disposition == 1:
+            self.last_error = 80
+            return None
+        elif item.get("readonly") and (writes or disposition in (2, 5)):
+            self.last_error = 32
+            return None
+        else:
+            self.last_error = 183 if disposition in (2, 4) else 0
+            if disposition in (2, 5):
+                del item["data"][:]
+        return {"data": item["data"], "pos": 0, "name": path, "writes": writes or disposition in (1, 2)}
+
+    def write(self, file, data):
+        """Write at the file position. False when the file is read-only or the disk is full."""
+        if not file.get("writes"):
+            self.last_error = 5
+            return False
+        if file.get("discards"):
+            return True
+        contents, start = file["data"], file["pos"]
+        used = sum(len(item["data"]) for item in self.disk.values() if not item.get("readonly"))
+        if used + max(start + len(data) - len(contents), 0) > MAX_DISK:
+            self.last_error = 112
+            return False
+        if start > len(contents):
+            contents += bytes(start - len(contents))
+        contents[start:start + len(data)] = data
+        file["pos"] = start + len(data)
+        return True
+
+    def print(self, text):
+        self.printed = (self.printed + text)[:MAX_PRINTED]
+
+    def write_path(self, pointer, capacity, path, wide):
+        data = _encoded(path, wide)
+        width = 2 if wide else 1
+        units = len(data) // width
+        if (capacity & DWORD) <= units:
+            return units + 1
+        if not pointer:
+            return self.fail(87)
+        self.mu.mem_write(pointer, data + bytes(width))
+        return units
+
+    def _convert(self, to_wide, args):
+        page, flags, src, count, dest, capacity = args[:6]
+        page, flags, count, capacity = (x & DWORD for x in (page, flags, count, capacity))
+        default, used = (0, 0) if to_wide else args[6:8]
+        if (not src or not count or (count != DWORD and count > MAX_UNITS)
+                or capacity > 0x7FFFFFFF or (capacity and not dest) or src == dest or page not in CODECS):
+            return self.fail(87)
+        if page == 65001 and (default or used):
+            return self.fail(87)
+        strict = 8 if to_wide else 0x80
+        if flags & ~(strict if page == 65001 or to_wide else 0x400):
+            return self.fail(1004)
+        width = 1 if to_wide else 2
+        if count == DWORD:
+            raw = _terminated(self.mu, src, width, MAX_UNITS)
+            if raw is None:
+                return self.fail(87)
+        else:
+            raw = bytes(self.mu.mem_read(src, count * width))
+        errors = "strict" if flags & strict else "replace"
+        substituted = False
+        codec = CODECS[page]
+        if to_wide:
+            result = raw.decode(codec, errors).encode("utf-16le")
+            units = len(result) // 2
+        else:
+            text = raw.decode("utf-16le", errors)
+            try:
+                result = text.encode(codec)
+            except UnicodeEncodeError:
+                substituted = True
+                replacement = bytes(self.mu.mem_read(default, 1)) if default else b"?"
+                # All supported legacy output pages use one byte per character.
+                result = bytearray(text.encode(codec, "replace"))
+                if replacement != b"?":
+                    for index, char in enumerate(text):
+                        if result[index] == 63 and char != "?":
+                            result[index] = replacement[0]
+                result = bytes(result)
+            units = len(result)
+        if capacity and capacity < units:
+            return self.fail(122)
+        if capacity:
+            self.mu.mem_write(dest, result)
+        if used:
+            self.mu.mem_write(used, struct.pack("<I", substituted))
+        return units
+
+    def handle(self, fn, args):
+        from unicorn import UcError
+        try:
+            if fn == "GetLastError":
+                return self.last_error
+            if fn == "SetLastError":
+                self.last_error = args[0] & DWORD
+                return 0
+            if fn in FILE_ARGS:
+                return self._file_call(fn, args)
+            if fn in ("MultiByteToWideChar", "WideCharToMultiByte"):
+                return self._convert(fn == "MultiByteToWideChar", args)
+            if fn in SYSTEM_ARGS:
+                return self._system_call(fn, args)
+            return self._path_call(fn[:-1], fn.endswith("W"), args)
+        except UnicodeError:
+            return self.fail(1113)
+        except UcError:
+            self.last_error = 998
+            return DWORD if fn in ("SetFilePointer", "GetFileSize") else 0
+
+    def _path_call(self, name, wide, args):
+        width = 2 if wide else 1
+        if name == "GetCurrentDirectory":
+            return self.write_path(args[1], args[0], self.cwd, wide)
+        if name in ("GetTempPath", "GetTempPath2"):
+            return self.write_path(args[1], args[0], TEMP_DIR + "\\", wide)
+        if name in ("GetSystemDirectory", "GetWindowsDirectory", "GetSystemWindowsDirectory"):
+            path = SYSTEM_DIR if name == "GetSystemDirectory" else WINDOWS_DIR
+            return self.write_path(args[0], args[1], path, wide)
+        if name == "GetModuleFileName":
+            handle, dest, capacity = args
+            capacity &= DWORD
+            path = self.program
+            if handle and handle != self.image_base:
+                module = next((m for m in (*self.local_dlls.values(), *self.modules.values()) if m["base"] == handle), None)
+                if not module:
+                    return self.fail(126)
+                path = module["path"] if "path" in module else SYSTEM_DIR + "\\" + module["name"]
+            data = _encoded(path, wide)
+            if not capacity:
+                return self.fail(122)
+            if len(data) >= capacity * width:
+                self.mu.mem_write(dest, data[:(capacity - 1) * width] + bytes(width))
+                self.last_error = 122
+                return capacity
+            return self.write_path(dest, capacity, path, wide)
+
+        raw = _terminated(self.mu, args[0], width, 32768) if args[0] else None
+        if not raw or len(raw) == width:
+            return self.fail(3 if name == "SetCurrentDirectory" else 87)
+        path = self.full_path(raw[:-width].decode("utf-16le" if wide else "cp1252", "replace"))
+        if name == "SetCurrentDirectory":
+            key = path.rstrip("\\") if len(path) > 3 else path
+            folder = self.directories.get(key.casefold())
+            if not folder:
+                return self.fail(267 if key.casefold() == self.program.casefold() else 3)
+            self.cwd = folder
+            return 1
+        if name == "GetFullPathName":
+            _, capacity, dest, file_part = args
+            length = self.write_path(dest, capacity, path, wide)
+            if file_part and 0 < length < (capacity & DWORD):
+                prefix = path[:path.rfind("\\") + 1]
+                ptr = dest + len(_encoded(prefix, wide)) if prefix != path else 0
+                self.mu.mem_write(file_part, ptr.to_bytes(self.pointer_size, "little"))
+            return length
+        raise ValueError(name)
+
+    def _file_call(self, fn, args):
+        file = self.files.get(args[0])
+        if fn in ("ReadFile", "WriteFile") and args[3]:
+            self.mu.mem_write(args[3], bytes(4))
+        if fn == "WriteFile":
+            count = args[2] & DWORD
+            if file is None and args[0] & DWORD not in STANDARD_HANDLES:
+                return self.fail(6)
+            if file is None:
+                self.print(bytes(self.mu.mem_read(args[1], min(count, MAX_PRINTED))).decode("utf-8", "replace"))
+            elif not self.write(file, bytes(self.mu.mem_read(args[1], count)) if count else b""):
+                return 0
+            if args[3]:
+                self.mu.mem_write(args[3], struct.pack("<I", count))
+            return 1
+        if file is None:
+            self.last_error = 6  # ERROR_INVALID_HANDLE
+            return DWORD if fn in ("SetFilePointer", "GetFileSize") else 0
+        size = len(file["data"])
+        if fn == "SetEndOfFile":
+            if not file.get("writes"):
+                return self.fail(5)
+            del file["data"][file["pos"]:]
+            position = file["pos"]
+            return 1 if self.write(file, b"") and file["pos"] == position else 0
+        if fn == "GetFileSize":
+            if args[1]:
+                self.mu.mem_write(args[1], struct.pack("<I", size >> 32))
+            return size & DWORD
+        if fn == "GetFileSizeEx":
+            if not args[1]:
+                return self.fail(87)
+            self.mu.mem_write(args[1], struct.pack("<Q", size))
+            return 1
+        if fn == "ReadFile":
+            _, buffer, count, read, _overlapped = args
+            count &= DWORD
+            if count and not buffer:
+                return self.fail(87)
+            start = file["pos"]
+            chunk = bytes(file["data"][start:start + count])
+            if chunk:
+                self.mu.mem_write(buffer, chunk)
+            if read:
+                self.mu.mem_write(read, struct.pack("<I", len(chunk)))
+            file["pos"] += len(chunk)
+            return 1
+
+        extended = fn == "SetFilePointerEx"
+        if extended and self.pointer_size == 4:
+            _, low, high, out, method = args
+            displacement = low | (high << 32)
+        else:
+            _, displacement, out, method = args
+        if not extended:
+            displacement &= DWORD
+            if out:
+                displacement |= int.from_bytes(self.mu.mem_read(out, 4), "little") << 32
+        bits = 64 if extended or out else 32
+        if displacement & (1 << (bits - 1)):
+            displacement -= 1 << bits
+        method &= DWORD
+        error = 0 if extended else DWORD
+        if method > 2:
+            self.last_error = 87
+            return error
+        position = (0, file["pos"], size)[method] + displacement
+        if position < 0 or position >= 1 << 63 or (bits == 32 and position > DWORD):
+            self.last_error = 131 if position < 0 else 87
+            return error
+        if out:
+            value = struct.pack("<Q", position) if extended else struct.pack("<I", position >> 32)
+            self.mu.mem_write(out, value)
+        file["pos"] = position
+        if not extended and position & DWORD == DWORD:
+            self.last_error = 0
+        return 1 if extended else position & DWORD
+
+    def _system_call(self, fn, args):
+        mu, ptr = self.mu, self.pointer_size
+        if fn == "GetCurrentProcessId":
+            return PROCESS_ID
+        if fn == "GetCurrentThreadId":
+            return self.thread_id
+        if fn in ("GetLocalTime", "GetSystemTime", "GetSystemTimeAsFileTime"):
+            # The emulated machine runs on UTC, so local and system time agree.
+            filetime = FILETIME_BASE + self.clock() * 10000
+            if fn == "GetSystemTimeAsFileTime":
+                mu.mem_write(args[0], struct.pack("<Q", filetime))
+                return 0
+            moment = datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=filetime // 10)
+            mu.mem_write(args[0], struct.pack("<8H", moment.year, moment.month, (moment.weekday() + 1) % 7,
+                                              moment.day, moment.hour, moment.minute, moment.second,
+                                              moment.microsecond // 1000))
+            return 0
+        if fn == "GetACP":
+            return 1252
+        if fn == "GetOEMCP":
+            return 437
+        if fn in ("GetConsoleCP", "GetConsoleOutputCP"):
+            return 437 if self.console else self.fail(6)
+        if fn in ("GetUserDefaultLCID", "GetSystemDefaultLCID", "GetUserDefaultLangID",
+                  "GetSystemDefaultLangID", "GetUserDefaultUILanguage", "GetSystemDefaultUILanguage"):
+            return LCID_EN_US
+        if fn == "GetThreadLocale":
+            return self.thread_locale
+        if fn == "SetThreadLocale":
+            self.thread_locale = args[0] & DWORD
+            return 1
+        if fn == "GetCPInfo":
+            page = {0: 1252, 1: 437, 3: 1252}.get(args[0] & DWORD, args[0] & DWORD)
+            if page not in CODECS or not args[1]:
+                return self.fail(87)
+            mu.mem_write(args[1], struct.pack("<I2s12s", 4 if page == 65001 else 1, b"?", bytes(12)))
+            return 1
+        if fn in ("GetLocaleInfoA", "GetLocaleInfoW"):
+            return self._locale_info(fn.endswith("W"), args)
+        if fn in ("CompareStringA", "CompareStringW"):
+            return self._compare(fn.endswith("W"), args)
+        major, minor, build = OS_VERSION
+        if fn == "GetVersion":
+            return build << 16 | minor << 8 | major
+        if fn in ("GetVersionExA", "GetVersionExW"):
+            wide = fn.endswith("W")
+            size = int.from_bytes(mu.mem_read(args[0], 4), "little")
+            basic, extended = (276, 284) if wide else (148, 156)
+            if size not in (basic, extended):
+                return self.fail(122)
+            mu.mem_write(args[0] + 4, struct.pack("<4I", major, minor, build, 2) + bytes(size - 20))
+            if size == extended:
+                # Service pack 0, VER_SUITE_SINGLEUSERTS, VER_NT_WORKSTATION.
+                mu.mem_write(args[0] + basic, struct.pack("<HHHBB", 0, 0, 0x100, 1, 0))
+            return 1
+        if fn in ("GetStartupInfoA", "GetStartupInfoW"):
+            size = 104 if ptr == 8 else 68
+            mu.mem_write(args[0], struct.pack("<I", size) + bytes(size - 4))
+            return 0
+        if fn == "GetStdHandle":
+            which = args[0] & DWORD
+            if which not in (0xFFFFFFF6, 0xFFFFFFF5, 0xFFFFFFF4):
+                self.last_error = 6
+                return (1 << ptr * 8) - 1
+            # A GUI process starts without standard handles.
+            return (0x50 + (0xFFFFFFF6 - which) * 4) if self.console else 0
+        if fn == "GetFileType":
+            if args[0] in self.files:
+                return 1  # FILE_TYPE_DISK
+            return 2 if args[0] & DWORD in STANDARD_HANDLES else self.fail(6)
+        if fn in ("GetConsoleMode", "SetConsoleMode"):
+            if args[0] & DWORD not in STANDARD_HANDLES:
+                return self.fail(6)
+            if fn == "GetConsoleMode":
+                mu.mem_write(args[1], struct.pack("<I", 3))
+            return 1
+        if fn in ("WriteConsoleA", "WriteConsoleW"):
+            if args[0] & DWORD not in STANDARD_HANDLES:
+                return self.fail(6)
+            count, wide = args[2] & DWORD, fn.endswith("W")
+            text = bytes(mu.mem_read(args[1], min(count, MAX_PRINTED) << wide))
+            self.print(text.decode("utf-16le" if wide else "utf-8", "replace"))
+            if args[3]:
+                mu.mem_write(args[3], struct.pack("<I", count))
+            return 1
+        return self._critical_section(fn, args)
+
+    def _critical_section(self, fn, args):
+        # RTL_CRITICAL_SECTION: DebugInfo, LockCount, RecursionCount, OwningThread, LockSemaphore, SpinCount.
+        mu, ptr = self.mu, self.pointer_size
+        address = args[0]
+        if fn.startswith("Initialize"):
+            spin = args[1] & 0xFFFFFF if len(args) > 1 else 0
+            mu.mem_write(address, bytes(ptr) + struct.pack("<iI", -1, 0) + bytes(ptr * 2) + spin.to_bytes(ptr, "little"))
+            return 1 if fn != "InitializeCriticalSection" else 0
+        if fn == "DeleteCriticalSection":
+            mu.mem_write(address, bytes(ptr * 4 + 8))
+            return 0
+        lock, depth = struct.unpack("<iI", mu.mem_read(address + ptr, 8))
+        owner = int.from_bytes(mu.mem_read(address + ptr + 8, ptr), "little")
+        if fn in ("EnterCriticalSection", "TryEnterCriticalSection"):
+            if depth and owner != self.thread_id:
+                # Emulated threads run to completion one at a time, so another owner never releases it here.
+                return 0
+            mu.mem_write(address + ptr, struct.pack("<iI", lock + 1, depth + 1) + self.thread_id.to_bytes(ptr, "little"))
+            return 1 if fn == "TryEnterCriticalSection" else 0
+        if depth:
+            depth -= 1
+            mu.mem_write(address + ptr, struct.pack("<iI", lock - 1, depth) +
+                         (self.thread_id if depth else 0).to_bytes(ptr, "little"))
+        return 0
+
+    def _locale_info(self, wide, args):
+        _, kind, dest, capacity = args
+        kind &= DWORD
+        capacity &= DWORD
+        value = LOCALE_EN_US.get(kind & 0x0FFFFFFF)
+        if value is None:
+            return self.fail(1004)
+        width = 2 if wide else 1
+        if kind & 0x20000000:  # LOCALE_RETURN_NUMBER
+            if kind & 0x0FFFFFFF not in NUMERIC_LOCALE:
+                return self.fail(1004)
+            units = 4 // width
+            if capacity < units:
+                return self.fail(122)
+            self.mu.mem_write(dest, struct.pack("<I", int(value)))
+            return units
+        data = _encoded(value, wide) + bytes(width)
+        units = len(data) // width
+        if not capacity:
+            return units
+        if capacity < units:
+            return self.fail(122)
+        self.mu.mem_write(dest, data)
+        return units
+
+    def _compare(self, wide, args):
+        _, flags, first, first_count, second, second_count = args
+        width = 2 if wide else 1
+        texts = []
+        for pointer, count in ((first, first_count), (second, second_count)):
+            count &= DWORD
+            if not pointer or (count != DWORD and count > 0x7FFFFFFF):
+                return self.fail(87)
+            if count == DWORD:
+                raw = _terminated(self.mu, pointer, width, MAX_UNITS)
+                if raw is None:
+                    return self.fail(87)
+                raw = raw[:-width]
+            else:
+                raw = bytes(self.mu.mem_read(pointer, min(count, MAX_UNITS) * width))
+            text = raw.decode("utf-16le" if wide else "cp1252", "replace")
+            # Ordinal order after case folding approximates the en-US collation.
+            texts.append(text.casefold() if flags & 0x10000001 else text)
+        return 1 if texts[0] < texts[1] else 3 if texts[0] > texts[1] else 2

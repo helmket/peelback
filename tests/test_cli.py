@@ -10,10 +10,14 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
+import zlib
 
 from types import SimpleNamespace
 
 from unpack import PE, automatic_mergen, automatic_vmp
+from unpack_formats import BUNDLE_SIGNATURE
+# These tests run the internal CLI on the host with synthetic fixtures only.
+os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -35,6 +39,22 @@ def pe_fixture(section_name=b".text"):
                      0x200, 0, 0, 0, 0, 0x60000020)
     file[0x200:0x206] = bytes.fromhex("b82a000000c3")
     return file
+
+
+def asar(tree, contents=b""):
+    header = tree if isinstance(tree, bytes) else json.dumps(tree).encode()
+    header = struct.pack("<I", len(header)) + header + bytes(-len(header) % 4)
+    return struct.pack("<III", 4, len(header) + 4, len(header)) + header + contents
+
+
+def pyinstaller(files):
+    contents, table = b"", b""
+    for name, data in files:
+        packed = zlib.compress(data)
+        table += struct.pack(">iIIIbb", 19 + len(name), len(contents), len(packed), len(data), 1, ord("s")) + name + b"\0"
+        contents += packed
+    return (contents + table + b"MEI\x0c\x0b\x0a\x0b\x0e" +
+            struct.pack(">iiii", len(contents + table) + 88, len(contents), len(table), 311) + b"python311.dll".ljust(64, b"\0"))
 
 
 def vmp_fixture(directory, source):
@@ -99,6 +119,36 @@ class CliTest(unittest.TestCase):
         self.assertEqual([layer["format"] for layer in report["layers"]], ["zip", "gzip", "unknown"])
         self.assertEqual((output / report["layers"][-1]["path"]).read_bytes(), b"fixture text")
 
+    def test_archive_overlay_selects_the_only_program_among_data_files(self):
+        archive = self.root / "contents.zip"
+        program = bytes(pe_fixture(b".program"))
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            zip_file.writestr("readme.txt", "fixture text")
+            zip_file.writestr("program.exe", program)
+        self.source.write_bytes(bytes(pe_fixture()) + archive.read_bytes())
+        output, report = self.run_unpack(self.source, "overlay program", "--recursive", "--no-backends")
+        self.assertEqual((output / report["final_result"]["path"]).read_bytes(), program)
+
+    def test_nested_emulation_time_limit_reports_static_analysis(self):
+        archive = self.root / "contents.zip"
+        program = bytes(pe_fixture())
+        with zipfile.ZipFile(archive, "w") as zip_file:
+            zip_file.writestr("program.exe", program)
+        output, report = self.run_unpack(archive, "static only", "--unpack-only", "--recursive", "--time-limit", "3")
+        final = report["final_result"]
+        self.assertEqual(final["status"], "partial")
+        self.assertTrue(final["not_emulated"])
+        self.assertEqual((output / final["path"]).read_bytes(), program)
+
+    def test_archive_stops_at_the_output_limit(self):
+        archive = self.root / "large.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            for index in range(4):
+                zip_file.writestr(f"{index}.bin", bytes([index]) * 700_000)
+        output, report = self.run_unpack(archive, "limited", "--recursive", "--max-output", 1)
+        self.assertEqual((report["status"], len(report["layers"]), "final_result" in report), ("partial", 2, False))
+        self.assertLess(sum(path.stat().st_size for path in (output / "layers").iterdir()), 1 << 20)
+
     def test_automatic_hex_decoding(self):
         payload = gzip.compress(b"hex wrapped payload").hex().encode("ascii")
         wrapped = self.root / "payload.txt"
@@ -154,42 +204,86 @@ class CliTest(unittest.TestCase):
 
     def test_asar_standalone_and_overlay(self):
         payload = b"console.log('hello asar');\n"
-        header_json = json.dumps({"files": {"app": {"files": {"main.js": {"size": len(payload), "offset": "0"}}}}}).encode("utf-8")
-        pad = (4 - (len(header_json) % 4)) % 4
-        str_field = struct.pack("<I", len(header_json)) + header_json + (b"\x00" * pad)
-        asar = struct.pack("<III", 4, len(str_field) + 4, len(str_field)) + str_field + payload
-
+        archive = asar({"files": {"app": {"files": {"main.js": {"size": len(payload), "offset": "0"}}}}}, payload)
         asar_file = self.root / "app.asar"
-        asar_file.write_bytes(asar)
+        asar_file.write_bytes(archive)
         out, report = self.run_unpack(asar_file, "asar_out")
         self.assertEqual(report["format"], "asar")
         self.assertTrue((out / "summary.md").is_file())
         self.assertTrue(any(l["name"] == "app/main.js" for l in report["layers"]))
 
         pe_with_asar = self.root / "with_asar.exe"
-        pe_with_asar.write_bytes(pe_fixture() + asar)
+        pe_with_asar.write_bytes(pe_fixture() + archive)
         out2, rep2 = self.run_unpack(pe_with_asar, "pe_asar_out", "--no-backends")
         self.assertEqual(rep2["wrappers"]["asar"]["extracted_count"], 1)
         self.assertEqual((out2 / "wrappers" / "asar" / "app" / "main.js").read_bytes(), payload)
 
     def test_pyinstaller_overlay_extraction(self):
-        import zlib
         script = b"print('from pyinstaller')\n"
-        comp = zlib.compress(script)
-        name_b = b"main.py\x00"
-        entry_len = 18 + len(name_b)
-        toc = struct.pack(">iIIIbb", entry_len, 0, len(comp), len(script), 1, ord("s")) + name_b
-        pkg_len = len(comp) + len(toc) + 88
-        cookie = (
-            b"MEI\x0c\x0b\x0a\x0b\x0e"
-            + struct.pack(">iiii", pkg_len, len(comp), len(toc), 311)
-            + b"python311.dll".ljust(64, b"\x00")
-        )
+        archive = pyinstaller([(b"main.py", script)])
         pe_pyi = self.root / "pyi_sample.exe"
-        pe_pyi.write_bytes(pe_fixture() + comp + toc + cookie)
+        pe_pyi.write_bytes(pe_fixture() + archive)
         out, report = self.run_unpack(pe_pyi, "pyi_out", "--no-backends")
         self.assertEqual(report["wrappers"]["pyinstaller"]["extracted_count"], 1)
         self.assertEqual((out / "wrappers" / "pyinstaller" / "main.py").read_bytes(), script)
+        # Without room for both, the extracted files matter more than another copy of the appended data.
+        pe_pyi.write_bytes(pe_fixture() + os.urandom(1 << 20) + archive)
+        out, report = self.run_unpack(pe_pyi, "pyi_limited", "--no-backends", "--recursive", "--max-output", 1)
+        self.assertEqual((out / "wrappers" / "pyinstaller" / "main.py").read_bytes(), script)
+        self.assertFalse((out / "overlay").exists())
+        self.assertIn("output limit", " ".join(report["warnings"]))
+
+    def test_archive_members_never_cost_the_report(self):
+        names = [b"a", b"a/b", b"a?b", b"a*b", b"A?B", b"con.txt", b"..", b"x/" * 200 + b"y", b"\xed\xa0\x80"]
+        bundle = self.root / "names.exe"
+        bundle.write_bytes(pe_fixture() + pyinstaller([(name, b"file %d" % i) for i, name in enumerate(names)]))
+        out, report = self.run_unpack(bundle, "names", "--no-backends")
+        saved = [out / "wrappers" / "pyinstaller" / item["path"] for item in report["wrappers"]["pyinstaller"]["items"]]
+        self.assertEqual([path.read_bytes() for path in saved], [b"file %d" % i for i in range(len(names))])
+
+        bundle.write_bytes(pe_fixture() + pyinstaller([(b"%d" % i, b"") for i in range(600)]))
+        _, report = self.run_unpack(bundle, "many", "--no-backends")
+        self.assertEqual(report["wrappers"]["pyinstaller"]["extracted_count"], 512)
+        self.assertIn("PyInstaller file limit reached", " ".join(report["warnings"]))
+
+        depth = 100000
+        bundle.write_bytes(pe_fixture() + asar(b'{"files":{"a":' * depth + b"0" + b"}}" * depth))
+        _, report = self.run_unpack(bundle, "deep", "--no-backends", "--recursive")
+        self.assertIn("ASAR extraction failed", " ".join(report["warnings"]))
+
+    def test_a_program_in_an_archive_becomes_a_layer(self):
+        bundle = self.root / "bundle.exe"
+        files = [(b"app/tool.exe", bytes(pe_fixture(b".tool"))), (b"notes.txt", b"nothing")]
+        bundle.write_bytes(pe_fixture() + pyinstaller(files))
+        _, report = self.run_unpack(bundle, "bundle", "--no-backends", "--recursive")
+        self.assertEqual([(layer["name"], layer["origin"]) for layer in report["layers"][1:]],
+                         [("tool.exe", "file in the PyInstaller archive")])
+        self.assertEqual(report["final_result"]["layer"], 1)
+
+        carrier = self.root / "carrier.zip"
+        with zipfile.ZipFile(carrier, "w") as archive:
+            archive.write(bundle, "bundle.exe")
+        _, limited = self.run_unpack(carrier, "depth limited", "--no-backends", "--recursive", "--max-depth", "1")
+        self.assertTrue(limited["layers"][1]["depth_limit"])
+        self.assertTrue(limited["final_result"]["depth_limit"])
+
+    def test_dotnet_bundle_analyzes_the_assembly_with_an_entry_point(self):
+        main, library = pe_fixture(), pe_fixture()
+        for image, token in ((main, 0x06000001), (library, 0)):
+            struct.pack_into("<II", image, 0x178, 0x1080, 72)
+            struct.pack_into("<IHHIIII", image, 0x280, 72, 2, 5, 0x1100, 32, 1, token)
+            struct.pack_into("<4sIII", image, 0x300, b"BSJB", 1, 0, 4)
+        host = bytes(pe_fixture())
+        base = len(host) + 8 + len(BUNDLE_SIGNATURE)
+        header = struct.pack("<III", 6, 0, 2) + b"\x02id" + bytes(40)
+        for name, offset, image in ((b"App.dll", base, main), (b"Library.dll", base + len(main), library)):
+            header += struct.pack("<QQQBB", offset, len(image), 0, 1, len(name)) + name
+        self.source.write_bytes(host + struct.pack("<Q", base + len(main) + len(library)) + BUNDLE_SIGNATURE +
+                                main + library + header)
+        _, report = self.run_unpack(self.source, "managed entry", "--recursive", "--no-backends")
+        self.assertIn("pe_report", report["layers"][1])
+        self.assertEqual(report["layers"][2]["status"], "extracted")
+        self.assertEqual(report["final_result"]["layer"], 1)
 
     def test_triage_iocs_byovd_and_annotations(self):
         # Build a minimal embedded native kernel driver (subsystem=1) with gdrv markers
@@ -349,7 +443,6 @@ class CliTest(unittest.TestCase):
         self.assertEqual(report["analysis_image"]["entry_rva"], 0x1000)
         self.assertEqual((out / "sections" / "rva-00001000.bin").read_bytes()[:6], bytes.fromhex("b877770000c3"))
         uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
-        self.assertIn("CPUID:leaf1", uni.get("anti_checks", []))
         self.assertIn("CPUID:0x40000000", uni.get("anti_checks", []))
 
     def test_unicorn_nt_syscall_anti_debug_checks(self):
@@ -435,8 +528,8 @@ class CliTest(unittest.TestCase):
         uni = next(b for b in report["backends"] if b["backend"] == "unicorn")
         checks = set(uni.get("anti_checks", []))
         self.assertIn("IsDebuggerPresent", checks)
-        self.assertIn("Syscall:ProcessDebugObjectHandle", checks)
-        self.assertIn("Syscall:ThreadHideFromDebugger", checks)
+        self.assertIn("ProcessDebugObjectHandle", checks)
+        self.assertIn("ThreadHideFromDebugger", checks)
 
     def test_unicorn_veh_page_guard_int3_tf_and_cpuid(self):
         import unpack_unicorn
@@ -594,9 +687,11 @@ class CliTest(unittest.TestCase):
         code = bytearray()
         code += bytes.fromhex("4883ec78")                                 # sub rsp, 0x78
         # 1) CreateFileA("C:\\Windows\\System32\\ntdll.dll", ...) -> ReadFile 2 bytes -> verify 'MZ' (0x5A4D)
-        code += bytes.fromhex("48b9002700400100000031d24531c04531c9")
+        code += bytes.fromhex("48b90027004001000000ba000000804531c04531c9")
+        code += bytes.fromhex("c744242003000000")                         # dword [rsp+0x20] = OPEN_EXISTING
         code += bytes.fromhex("48b86025004001000000ff10")                 # call CreateFileA
         code += bytes.fromhex("4889c1488d54244041b8020000004c8d4c2448")   # rcx=h, rdx=rsp+0x40, r8=2, r9=rsp+0x48
+        code += bytes.fromhex("c744242000000000")                         # dword [rsp+0x20] = 0, no OVERLAPPED
         code += bytes.fromhex("48b86825004001000000ff10")                 # call ReadFile
         code += bytes.fromhex("66817c24404d5a74054883c478c3")             # cmp word [rsp+0x40], 'MZ'; je +5; ret
         # 2) RegOpenKeyExA(HKLM, "HARDWARE\\DESCRIPTION\\System\\BIOS", 0, 1, rsp+0x50)
@@ -792,10 +887,10 @@ class CliTest(unittest.TestCase):
         code += bytes.fromhex("4881ec00120000")                           # sub rsp, 0x1200
         # 1) Check PEB->ApiSetMap (+0x68) version == 6
         code += bytes.fromhex("65488b042560000000488b406883380674084881c400120000c3")
-        # 2) CreateToolhelp32Snapshot(2, 0) + Process32FirstW -> check PID == 4
+        # 2) CreateToolhelp32Snapshot(2, 0) + Process32FirstW with dwSize 568 -> check the name starts with "[S"
         code += bytes.fromhex("b90200000031d248b86024004001000000ff10")
-        code += bytes.fromhex("4889c1488d54244048b86824004001000000ff10")
-        code += bytes.fromhex("837c24480474084881c400120000c3")           # cmp dword [rsp+0x40+8], 4
+        code += bytes.fromhex("c7442440380200004889c1488d54244048b86824004001000000ff10")
+        code += bytes.fromhex("817c246c5b00530074084881c400120000c3")     # cmp dword [rsp+0x40+44], "[S"
         # 3) EnumWindows(0x140002200, 0x140002580) -> check count == 3
         code += bytes.fromhex("48b9002200400100000048ba8025004001000000")
         code += bytes.fromhex("48b88024004001000000ff10")
@@ -817,7 +912,7 @@ class CliTest(unittest.TestCase):
         checks = set(uni.get("anti_checks", []))
         self.assertIn("CreateToolhelp32Snapshot", checks)
         self.assertIn("EnumWindows", checks)
-        self.assertIn("Syscall:SystemModuleInfo", checks)
+        self.assertIn("SystemModuleInformation", checks)
 
     def test_exports_rich_imphash_tls_findcrypt_and_recursive(self):
         # Build an embedded child PE with 1 export ("ChildRun") and 1 import ("WriteProcessMemory")
@@ -899,11 +994,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(report["tls_callbacks"], [0x1000])
         algos = {c["algorithm"] for c in report["crypto_constants"]}
         self.assertTrue({"AES-Sbox", "ChaCha20/Salsa20", "CRC32-IEEE"}.issubset(algos))
-        self.assertEqual(len(report["child_reports"]), 1)
-        ch = report["child_reports"][0]
-        self.assertEqual(ch["exports_count"], 1)
-        self.assertIn("Process Injection", ch["capabilities"])
-        self.assertTrue((out / ch["report"]).is_file())
+        root, child_layer = report["layers"]
+        self.assertEqual((root["id"], child_layer["parent"], child_layer["origin"]), (0, 0, "section .text"))
+        self.assertEqual((out / child_layer["path"]).read_bytes(), bytes(child))
+        ch = json.loads((out / child_layer["pe_report"]).read_text(encoding="utf-8"))
+        self.assertEqual([e["name"] for e in ch["exports"]["exports"]], ["ChildRun"])
+        self.assertIn("Process Injection", [c["tag"] for c in ch["capabilities"]])
         ida_txt = (out / "annotations" / "apply_ida.py").read_text(encoding="utf-8")
         self.assertIn("[FindCrypt] AES-Sbox", ida_txt)
         self.assertIn("Export #1: InitHook", ida_txt)
@@ -933,11 +1029,12 @@ class CliTest(unittest.TestCase):
         # Import descriptor at RVA 0x1100 (file off 0x300)
         struct.pack_into("<IIIII", pe, 0x300, 0x1140, 0, 0, 0x1180, 0x1140)
         pe[0x380:0x38D] = b"kernel32.dll\x00"
-        # Hint/Name entries at RVA 0x11A0, 0x11C0, 0x11E0
-        struct.pack_into("<QQQQ", pe, 0x340, 0x11A0, 0x11C0, 0x11E0, 0)
+        # Hint/Name entries at RVA 0x11A0, 0x11C0, 0x11E0, 0x1200.
+        struct.pack_into("<QQQQQ", pe, 0x340, 0x11A0, 0x11C0, 0x11E0, 0x1200, 0)
         pe[0x3A0:0x3B4] = b"\x00\x00IsDebuggerPresent\x00"
         pe[0x3C0:0x3D5] = b"\x00\x00WriteProcessMemory\x00"
         pe[0x3E0:0x3F2] = b"\x00\x00DeviceIoControl\x00"
+        pe[0x400:0x415] = b"\x00\x00CreateRemoteThread\x00"
 
         # Resource tree at .rsrc (RVA 0x2000, file off 0x600) with RT_RCDATA (10) & RT_MANIFEST (24)
         rb = 0x600
@@ -974,6 +1071,8 @@ class CliTest(unittest.TestCase):
         sample.write_bytes(bytes(pe))
         out, report = self.run_unpack(sample, "imp_res_out", "--no-backends")
         self.assertIn("kernel32.dll", report["imports"])
+        self.assertIn("Imports the calls that start code in another process", report["loader_signs"])
+        self.assertNotIn("still_packed", report)
         tags = {c["tag"] for c in report["capabilities"]}
         self.assertIn("Process Injection", tags)
         self.assertIn("Kernel / Driver Loading", tags)

@@ -58,14 +58,13 @@ def references(report):
     if report.get("format") == "integrity-v1":
         yield from report["artifacts"]
         return
-    for key in ("input", "analysis_image", "rebuilt_pe"):
+    for key in ("input", "analysis_image", "rebuilt_pe", "section_map", "final_result"):
         item = report.get(key)
         if item and item.get("path") and (key != "input" or item.get("sha256")):
             yield item
-    yield from report.get("recovered_sections", ())
-    for key in ("layers", "embedded_pe", "gzip_resources", "qml", "drivers", "annotations"):
+    for key in ("recovered_sections", "layers", "embedded_pe", "gzip_resources", "qml", "drivers", "annotations"):
         for item in report.get(key, ()):
-            if item.get("path") and item.get("retained") is not False:
+            if (item.get("path") or key == "recovered_sections") and item.get("retained") is not False:
                 yield item
     for item in (report.get("resources") or {}).get("rcdata", ()):
         if item.get("path"):
