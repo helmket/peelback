@@ -18,20 +18,23 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "review" / "mcp_server.py"
 
 
-def make_zip(extra=None, mismatch=False):
+def make_zip(extra=None, mismatch=None, final_path="data.bin"):
     sample = b"Hello\x1b\xc2\x85\n" + "Wide\0écho\0".encode("utf-16le")
     report = {"format": "pe", "status": "decoded", "input": {"name": "a.exe"},
               "layers": [{"id": 3, "name": "a.exe", "format": "pe", "status": "decoded",
-                          "run": "started", "pe_report": "pe/3/report.json"}],
-              "final_result": {"path": "data.bin", "layer": 3}, "packer_candidates": [{"family": "FSG"}],
-              "warnings": ["x" * 21000], "backends": [{"behavior": {"commands": ["sample command"]}}]}
+                          "run": "started", "path": "data.bin", "pe_report": "pe/3/report.json"}],
+              "final_result": {"path": final_path, "layer": 3}, "packer_candidates": [{"family": "FSG"}],
+              "warnings": ["x" * 19994 + "🙂" + "é" * 1000 + "\udce9"],
+              "backends": [{"behavior": {"commands": ["sample command"]}}]}
     report_bytes = json.dumps(report).encode()
-    files = {"report.json": report_bytes, "summary.md": b"summary\n", "data.bin": sample,
+    files = {"report.json": report_bytes, "summary.md": b"summary\n", "data.bin": sample, "rebuilt.exe": b"MZrebuilt",
+             "utf8.txt": "aé🙂中Z".encode(), "le.txt": b"\xff\xfe" + "aé🙂中Z".encode("utf-16le"),
+             "be.txt": b"\xfe\xff" + "aé🙂中Z".encode("utf-16be"),
              "pe/3/report.json": b'{"status":"decoded","nested":true}'}
     artifacts = [{"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                  for name, data in files.items()]
     if mismatch:
-        files["data.bin"] = b"changed"
+        files[mismatch] += b" "
     files["integrity.json"] = json.dumps({"format": "integrity-v1", "artifacts": artifacts}).encode()
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as archive:
@@ -46,7 +49,9 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
     delay = 0
     busy = 0
     extra = None
-    mismatch = False
+    mismatch = None
+    rejection = None
+    final_path = "data.bin"
     started = threading.Event()
 
     def do_HEAD(self):
@@ -55,6 +60,14 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
+        if type(self).rejection:
+            status, body = type(self).rejection
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Retry-After", "9999")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if type(self).busy:
             type(self).busy -= 1
             self.send_response(429)
@@ -64,7 +77,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
         self.started.set()
         if type(self).delay:
             time.sleep(type(self).delay)
-        body = make_zip(type(self).extra, type(self).mismatch)
+        body = make_zip(type(self).extra, type(self).mismatch, type(self).final_path)
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(body)))
@@ -139,7 +152,8 @@ class MCPTests(unittest.TestCase):
                         PEELBACK_URL=f"http://127.0.0.1:{self.http.server_port}")
         FakeHandler.delay = FakeHandler.busy = 0
         FakeHandler.extra = None
-        FakeHandler.mismatch = False
+        FakeHandler.mismatch = FakeHandler.rejection = None
+        FakeHandler.final_path = "data.bin"
         FakeHandler.started.clear()
         self.client = Client(self.env)
         self.assertEqual(self.client.request("initialize", {"protocolVersion": "2024-11-05"})["result"]["protocolVersion"], "2024-11-05")
@@ -186,7 +200,8 @@ class MCPTests(unittest.TestCase):
         first = self.value("read_report", result=result, section="warnings")
         second = self.value("read_report", result=result, section="warnings", offset=first["next_offset"])
         self.assertEqual(first["next_offset"], 20000)
-        self.assertEqual(json.loads(first["content"] + second["content"]), ["x" * 21000])
+        self.assertTrue(first["content"].endswith("🙂"))
+        self.assertEqual(json.loads(first["content"] + second["content"]), ["x" * 19994 + "🙂" + "é" * 1000 + "\udce9"])
         nested = self.value("read_report", result=result, layer=3, section="nested")
         self.assertEqual(json.loads(nested["content"]), True)
         self.client.close()
@@ -219,10 +234,54 @@ class MCPTests(unittest.TestCase):
             self.assertTrue(self.call("read_file", params)["isError"])
 
     def test_integrity_mismatch(self):
-        FakeHandler.mismatch = True
+        for path in ("data.bin", "report.json", "pe/3/report.json"):
+            with self.subTest(path=path):
+                FakeHandler.mismatch = path
+                summary = self.value("unpack_file", path=str(self.source))
+                self.assertEqual(summary["integrity_mismatches"], [path])
+                self.assertTrue({"final", "layers", "behavior", "packers", "report_sections"}.isdisjoint(summary))
+                self.assertIn("integrity", summary["integrity_warning"])
+                for layer in ({}, {"layer": 3}):
+                    report = self.call("read_report", {"result": summary["result"], **layer})
+                    self.assertTrue(report["isError"])
+                    self.assertIn(path, report["content"][0]["text"])
+                listing = self.value("list_files", result=summary["result"])
+                self.assertEqual(listing["integrity_mismatches"], [path])
+                self.assertEqual(next(item["integrity"] for item in listing["files"] if item["path"] == path), "failed")
+        FakeHandler.mismatch = None
+        FakeHandler.final_path = "rebuilt.exe"
         summary = self.value("unpack_file", path=str(self.source))
-        self.assertEqual(summary["integrity_mismatches"], ["data.bin"])
-        self.assertEqual(summary["final"]["sha256"], hashlib.sha256(b"changed").hexdigest())
+        self.assertFalse(summary["final"]["loader_started"])
+        self.assertEqual(summary["layers"][0]["run"], "started")
+
+    def test_http_failure_includes_bounded_worker_reason(self):
+        for status, reason in ((413, "Select a nonempty file up to 128 MiB."), (415, "Select a file to unpack."),
+                               (422, "The result exceeded the 128 MiB limit."), (429, "Try again in a minute."),
+                               (503, "The isolated worker is not running."), (504, "The isolated worker timed out.")):
+            FakeHandler.rejection = status, reason.encode() + b"\x1b " + b"x" * 600 + b" OMIT THIS"
+            response = self.call("unpack_file", {"path": str(self.source)})
+            self.assertTrue(response["isError"])
+            message = response["content"][0]["text"]
+            self.assertIn(f"HTTP {status}", message)
+            self.assertIn(reason, message)
+            self.assertNotIn("\x1b", message)
+            self.assertNotIn("OMIT THIS", message)
+
+    def test_text_pages_follow_unicode_boundaries(self):
+        summary = self.value("unpack_file", path=str(self.source))
+        for path, boundary in (("utf8.txt", 3), ("le.txt", 6), ("be.txt", 6)):
+            with self.subTest(path=path):
+                params = {"result": summary["result"], "path": path, "length": 1}
+                offset, content = 0, ""
+                while offset is not None:
+                    page = self.value("read_file", **params, offset=offset)
+                    self.assertEqual(page["offset"], offset)
+                    content += page["content"]
+                    offset = page.get("next_offset")
+                    self.assertTrue(offset is None or offset > page["offset"])
+                self.assertEqual(content, "aé🙂中Z")
+                page = self.value("read_file", **params, offset=boundary + 2)
+                self.assertEqual((page["offset"], page["content"], page["next_offset"]), (boundary, "🙂", boundary + 4))
 
     def test_busy_and_ping(self):
         FakeHandler.busy = 1

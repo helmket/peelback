@@ -432,8 +432,8 @@ class Start:
                 starts.append(Start.first(data, name, disk))
                 continue
             digest = sha256(data).hexdigest()
-            ways = [launch for launch in ordered if (launch.program_digest == digest if launch.program_digest else
-                                                     disk.get(launch.path.casefold(), {}).get("data") == data)][:MAX_WAYS]
+            ways = [launch for launch in ordered if (launch.program_digest == digest if launch.disk_captured or launch.program_digest
+                                                     else disk.get(launch.path.casefold(), {}).get("data") == data)][:MAX_WAYS]
             if not ways:
                 ways = [Launch(path, f'"{path}"', run=None)]
             first, *others = [Start(data, launch, Start.child_disk(disk, launch, versions)) for launch in ways]

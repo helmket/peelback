@@ -669,7 +669,7 @@ function reportsView() {
         saveLabel === 'Save rebuilt file' ? '.rebuilt' : '.unpacked';
       filename = stem + state + suffix;
     }
-    if (outputKind === 'Analysis image') filename = stem + '.memory.bin';
+    if (outputKind === 'Analysis image' && doc.analysis_image?.layout !== 'file') filename = stem + '.memory.bin';
     if (outputKind === 'Rebuilt file' && (row.bundle || partial)) {
       filename = stem + (partial ? '.partial' : '.rebuilt') + suffix;
     }
@@ -686,7 +686,7 @@ function reportsView() {
   if (layers.length) output.append(layersPanel(layers,folder));
   if (item.checks) {
     // The rebuild checks must describe the file on offer, which can be a program further inside.
-    const own = outputKind === 'Innermost program' && engine.list(doc.layers)[doc.final_result.layer];
+    const own = outputKind === 'Innermost program' && engine.list(doc.layers)[doc.final_result.analysis_layer ?? doc.final_result.layer];
     const inner = own && (own.result ? own.pe_report : undefined);
     const rebuild = outputKind !== 'Innermost program' ? item : results.find(r => r.path === folder + inner);
     if (Number.isInteger(rebuild?.score)) {

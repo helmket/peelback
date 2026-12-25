@@ -70,6 +70,18 @@ test('the final program type takes precedence over its storage name', () => {
   assert.equal(engine.describeResult(doc,item).extension,'.dll');
 });
 
+test('an analyzed program whose rebuild exceeded the limit is identified accurately', () => {
+  const path = 'layers/inner.exe';
+  const reason = 'The unpacked program did not fit in the output limit';
+  const doc = {format:'zip',final_result:{layer:1,path,status:'extracted',reason},layers:[
+    {id:0,parent:null},{id:1,parent:0,path,status:'extracted',reason}]};
+  const item = {checks:[{kind:'Innermost program',path,state:'Match'}]};
+  const shown = engine.describeResult(doc,item);
+  assert.match(shown.messages.join(' '),/unpacked.*output limit/);
+  assert.equal(shown.saveLabel,'Save inner program');
+  assert.notEqual(engine.layerRows(doc,item.checks)[0].state,'Saved, not analyzed');
+});
+
 test('duplicates keep paths, session stores only one copy of each document', async () => {
   const source = new Blob([JSON.stringify({mode:'offline-simulated',events:[
     {headers:'private',payloads:[{captured_bytes:7,text_utf8:'private',truncated:true}]}]})]);

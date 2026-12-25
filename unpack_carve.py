@@ -339,7 +339,7 @@ def is_itself(blob, origin, data):
     if blob == data:
         return True
     identity = image_identity(data) if origin.startswith(LOADED_ORIGINS) else None
-    return identity is not None and identity == image_identity(blob) and same_program(data, blob)
+    return identity is not None and identity == image_identity(blob) and changes_since_loading(data, blob) is not None
 
 
 def is_stand_in(blob):
@@ -368,18 +368,18 @@ def is_stand_in(blob):
 def _import_slots(view, info):
     """Where Windows writes the addresses of the imports, as (RVA, size) pairs."""
     step = 8 if struct.unpack_from("<H", view, info["optional"])[0] == 0x20B else 4
-    tables = [_directory(view, info["optional"], 12)]
+    tables = []  # The IAT directory can cover bytes that no import descriptor writes.
     position, _ = _directory(view, info["optional"], 1)
     left = MAX_IMPORT_SLOTS
     while 0 < position <= len(view) - 20 and len(tables) < 512:
         lookup, _, _, name, thunk = struct.unpack_from("<5I", view, position)
-        if not name or not thunk:
+        if not 0 < name < len(view) or not 0 < thunk <= len(view) - step:
             break
         end = lookup = lookup or thunk
         while left and end <= len(view) - step and any(view[end:end + step]):
             end += step
             left -= 1
-        tables.append((thunk, end - lookup))
+        tables.append((thunk, min(end - lookup, len(view) - thunk)))
         position += 20
     return tables
 
@@ -390,65 +390,83 @@ def _without(view, tables):
     return view
 
 
-def _view(data, info):
-    """The image as it looks in memory, with the slots of its imports left empty."""
-    view = bytearray(info["image_size"])
-    for virtual, rva, size, raw in info["sections"]:
-        part = data[raw:raw + min(size, info["image_size"] - rva)] if raw else b""
-        view[rva:rva + len(part)] = part
-    head = data[:min(info["table"] + 40 * info["count"], len(view))]
-    view[:len(head)] = head
-    return _without(view, _import_slots(view, info))
+def _data_can_drift(flags, start, end, entry):
+    # Mixed code and data sections have no reliable byte boundary for this comparison.
+    return flags & 0xA0000020 == 0x80000000 and flags & 0xC0 and not start <= entry < end
+
+
+def _changed_bytes(before, after):
+    if before == after:
+        return 0
+    size = max(len(before), len(after))
+    bits = int.from_bytes(before, "little") ^ int.from_bytes(after, "little")
+    return size - bits.to_bytes(size, "little").count(0)
 
 
 def loaded_from(file, wrapped):
     """Whether a program that started without headers, and that wrap_image put into a file, was loaded from this file."""
     info, other = _headers(file, 0), _headers(wrapped, 0)
-    if info is None or other is None or info["image_size"] <= PAGE:
+    if info is None or other is None or info["image_size"] <= PAGE or wrapped[info["image_size"]:].strip(b"\0"):
         return False
     magic, entry = struct.unpack_from("<H14xI", file, info["optional"])
     if (magic, entry) != struct.unpack_from("<H14xI", wrapped, other["optional"]):
         return False
     # The body of the wrapped file starts at the second page, so that offsets in it equal RVAs.
-    view, body = _view(file, info), bytearray(wrapped[:info["image_size"]])
+    view = bytearray(load_image(file))
+    slots = _import_slots(view, info)
     _relocate(view, info["optional"], preferred_base(wrapped))
-    _without(body, _import_slots(load_image(file), info))
+    _without(view, slots)
+    body = _without(bytearray(wrapped[:info["image_size"]]), slots)
     compared = False
     for index, (virtual, rva, size, _) in enumerate(info["sections"]):
-        size = min(size, virtual or size, len(view) - rva)
-        writable = struct.unpack_from("<I", file, info["table"] + 40 * index + 36)[0] & 0x80000000
-        left, right = (int.from_bytes(bytes(data[rva:rva + size]).ljust(size, b"\0"), "little") for data in (view, body))
-        if size - (left ^ right).to_bytes(size, "little").count(0) > (size * MAX_DRIFT if writable else 0):
+        end = min(rva + max(virtual, size), len(view))
+        flags = struct.unpack_from("<I", file, info["table"] + 40 * index + 36)[0]
+        allowance = (end - rva) * MAX_DRIFT if _data_can_drift(flags, rva, end, entry) else 0
+        if _changed_bytes(view[rva:end], body[rva:end]) > allowance:
             return False
-        compared = compared or rva <= entry < rva + size
+        compared = compared or rva <= entry < min(end, len(body))
     return compared
 
 
-def _differences(one, other, ignore_bss=False):
-    """Compare two files with equal identities. Yields (writable, size, changed bytes) for each section."""
-    files = [(data, _headers(data, 0)) for data in (one, other)]
-    views = [_view(data, info) for data, info in files]
-    if preferred_base(one) != preferred_base(other):  # Windows moves a mapped image and says so in its header.
-        _relocate(views[0], files[0][1]["optional"], preferred_base(other))
-    table = files[0][1]["table"]
-    for index, ((_, rva, size, _), (_, _, second, _)) in enumerate(zip(*(info["sections"] for _, info in files))):
-        size = min(size, second, len(views[0]) - rva)
-        flags = struct.unpack_from("<I", one, table + 40 * index + 36)[0]
-        if size > 0 and not (ignore_bss and flags & 0xE0 == 0x80):
-            left, right = (int.from_bytes(view[rva:rva + size], "little") for view in views)
-            yield bool(flags & 0x80000000), size, size - (left ^ right).to_bytes(size, "little").count(0)
-
-
 def same_program(one, other):
-    """Whether two files with equal identities are nearly the same in every section."""
-    return all(changed <= size * MAX_DRIFT for _, size, changed in _differences(one, other))
+    """Whether two files with equal identities match after relocation and import normalization."""
+    return _file_changes(one, other, allow_drift=False) == 0
 
 
 def changes_since_loading(file, image, *, ignore_bss=False):
     """How many bytes a program changed in its own data, or None when the image cannot come from this file."""
+    return _file_changes(file, image, allow_drift=True, ignore_bss=ignore_bss)
+
+
+def _file_changes(one, other, *, allow_drift, ignore_bss=False):
+    first, second = (_headers(data, 0) for data in (one, other))
+    magic, entry = struct.unpack_from("<H14xI", one, first["optional"])
+    if (magic, entry) != struct.unpack_from("<H14xI", other, second["optional"]):
+        return None
+    tails = []
+    for data, info in ((one, first), (other, second)):
+        end = max([info["headers_size"]] + [raw + size for _, _, size, raw in info["sections"] if raw and size])
+        tail = data[end:]
+        tails.append(tail if tail.strip(b"\0") else b"")
+    if tails[0] != tails[1] and (tails[1] or not allow_drift):
+        return None  # A loaded copy can omit the overlay, but it cannot introduce a different one.
+    before, after = (bytearray(load_image(data)) for data in (one, other))
+    slots = _import_slots(before, first)
+    _relocate(before, first["optional"], preferred_base(other))
+    _without(before, slots)
+    _without(after, slots)
     total = 0
-    for writable, size, changed in _differences(file, image, ignore_bss):
-        if changed > (size * MAX_DRIFT if writable else 0):
+    for index, ((virtual, rva, size, raw), (_, _, second_size, _)) in enumerate(zip(first["sections"], second["sections"])):
+        flags, other_flags = (struct.unpack_from("<I", data, info["table"] + 40 * index + 36)[0]
+                              for data, info in ((one, first), (other, second)))
+        if flags != other_flags:
+            return None
+        end = min(rva + max(virtual, size, second_size), len(before))
+        drift = allow_drift and _data_can_drift(flags, rva, end, entry)
+        if ignore_bss and drift and flags & 0xE0 == 0x80 and not (raw and size):
+            continue
+        changed = _changed_bytes(before[rva:end], after[rva:end])
+        if changed > ((end - rva) * MAX_DRIFT if drift else 0):
             return None
         total += changed
     return total
@@ -460,8 +478,12 @@ def repeats_loaded_image(data, pe, mapped):
     if info is None or len(mapped) < pe.image_size:
         return False
     mapped_info = _headers(mapped, 0)
-    if mapped_info is not None and image_identity(data) != image_identity(mapped):
-        return False
+    if mapped_info is not None:
+        if image_identity(data) != image_identity(mapped):
+            return False
+        for index, section in enumerate(pe.sections):
+            if section.flags != struct.unpack_from("<I", mapped, mapped_info["table"] + 40 * index + 36)[0]:
+                return False
     try:
         base = preferred_base(mapped) if mapped_info is not None else pe.image_base
         loaded = bytearray(load_image(data, base))
@@ -471,13 +493,8 @@ def repeats_loaded_image(data, pe, mapped):
     before, after = (_without(view, slots) for view in (loaded, bytearray(mapped)))
     for section in pe.sections:
         start = section.rva
-        end = min(start + (section.virtual_size or section.raw_size), pe.image_size)
-        one, other = before[start:end], after[start:end]
-        if one == other:
-            continue
-        if not section.flags & 0x80000000 or start <= pe.entry_rva < end:
-            return False
-        changed = (int.from_bytes(one, "little") ^ int.from_bytes(other, "little")).to_bytes(end - start, "little")
-        if len(changed) - changed.count(0) > len(changed) * MAX_DRIFT:
+        end = min(start + max(section.virtual_size, section.raw_size), pe.image_size)
+        allowance = (end - start) * MAX_DRIFT if _data_can_drift(section.flags, start, end, pe.entry_rva) else 0
+        if _changed_bytes(before[start:end], after[start:end]) > allowance:
             return False
     return True

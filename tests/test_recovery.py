@@ -22,7 +22,8 @@ import unpack
 import unpack_child
 import unpack_unicorn
 from unpack import PE, REPACKED, EmulationTime, LayerWalker, Output, Payload
-from unpack_carve import find_pes, image_identity, load_image, pe_at, restore_signatures, wrap_image
+from unpack_carve import (changes_since_loading, find_pes, image_identity, is_itself, load_image, loaded_from, pe_at,
+                          repeats_loaded_image, restore_signatures, same_program, wrap_image)
 from unpack_decode import find_encoded, find_packed, lznt1, xpress, xpress_huffman
 from unpack_dotnet import inspect_dotnet
 from unpack_formats import FormatError
@@ -97,6 +98,29 @@ PROGRAM = build_pe([(b".text", 0x1000, b"\x55\x8b\xec" + noise(0x700), CODE), (b
 
 
 class CarvingTests(unittest.TestCase):
+    def test_only_writable_data_can_drift_between_rebuilds(self):
+        for wide in (False, True):
+            base = 0x140000000 if wide else IMAGE_BASE
+            program = build_pe([(b".text", 0x1000, b"\x90" * 0x200, CODE),
+                                (b".more", 0x8000, b"\x90" * 0x200, WRITABLE_CODE),
+                                (b".data", 0x9000, b"x" * 0x200, DATA)], wide, base=base,
+                               directories={12: (0x8000, 16)})  # An IAT range alone does not identify written thunks.
+            pe = PE.parse(program)
+            self.assertFalse(same_program(program + b"old overlay", program + b"new overlay"))
+            self.assertIsNone(changes_since_loading(program + b"old overlay", program + b"new overlay"))
+            self.assertFalse(loaded_from(program, wrap_image(load(program) + b"extra", base, base + pe.entry_rva, wide)))
+            for rva, data_only in ((0x8000, False), (0x9000, True), (0x1001, False)):
+                with self.subTest(wide=wide, rva=hex(rva)):
+                    image = bytearray(load(program))
+                    image[rva] ^= 1
+                    rebuilt = pe_at(image, mapped=True)[0]
+                    wrapped = wrap_image(image, base, base + pe.entry_rva, wide)
+                    self.assertEqual(repeats_loaded_image(program, pe, image), data_only)
+                    self.assertEqual(changes_since_loading(program, rebuilt), 1 if data_only else None)
+                    self.assertEqual(is_itself(rebuilt, "loaded image in memory", program), data_only)
+                    self.assertEqual(loaded_from(program, wrapped), data_only)
+                    self.assertFalse(same_program(program, rebuilt))
+
     def test_files_and_loaded_images_are_told_apart(self):
         for wide in (False, True):
             program = build_pe([(b".text", 0x1000, b"\x90" * 0x300, CODE), (b".data", 0x2000, b"x" * 0x50, DATA)], wide)
@@ -350,6 +374,22 @@ class ImportTests(unittest.TestCase):
         names, details = self.rebuild(self.program(list(self.APIS)))
         self.assertEqual(names, [name for _, name in self.APIS.values()])
         self.assertEqual((details["entries"], details["source"]), (6, "resolved API pointers"))
+
+    def test_import_rebuild_advertises_a_previously_undeclared_directory(self):
+        data = bytearray(self.program(list(self.APIS)))
+        struct.pack_into("<I", data, 0x58 + 92, 0)
+        found, details = self.rebuild(bytes(data))
+        self.assertEqual(found, [name for _, name in self.APIS.values()])
+        self.assertEqual(details["entries"], 6)
+
+        compact = bytearray(build_pe([(b".tiny", 0x200, b"\0", DATA), (b".text", 0x1000, data[0x400:0x600], CODE),
+                                      (b".data", 0x2000, data[0x600:], DATA), (b".last", 0x3000, b"\0", DATA)]))
+        # The short header cannot grow to the standard size before the first section.
+        struct.pack_into("<H", compact, 0x40 + 20, 96)
+        struct.pack_into("<I", compact, 0x58 + 92, 0)
+        compact[0x58 + 96:0x58 + 96 + 160] = compact[0x58 + 224:0x58 + 224 + 160]
+        found, details = self.rebuild(bytes(compact))
+        self.assertEqual((found, details["entries"], details["source"]), ([], 0, "no room for an import directory header"))
 
     def test_data_that_looks_like_an_address_is_left_alone(self):
         apis = list(self.APIS)
@@ -700,15 +740,18 @@ class EmulatedLayerTests(unittest.TestCase):
 
     def test_a_program_that_leads_back_to_itself_is_not_opened_again(self):
         runs = []
+        packed = build_pe([(b"a", 0x1000, b"", WRITABLE_CODE), (b"b", 0x8000, noise(0x9000), WRITABLE_CODE),
+                           (b".data", 0x12000, bytes(0x200), DATA)], entry=0x8000)
 
         def emulate(data, pe, name, folder, *_):
             runs.append(name)
             folder.mkdir(parents=True)
             image = bytearray(load(data))
-            image[0x1000:0x1003] = b"\x31\xc0" + bytes([len(runs)])  # The packer's code changes something every time.
+            image[0x1000:0x1003] = b"\x31\xc0\xc3"
+            image[0x12000] = len(runs)
             (folder / "unpacked.bin").write_bytes(image)
             return bytes(image), pe_at(bytes(image), mapped=True)[0], pe.entry_rva, [], {}
-        report = self.report(self.PACKED, emulate)
+        report = self.report(packed, emulate)
         self.assertEqual((len(runs), report["status"], "layers" in report, "final_result" in report),
                          (2, "sections-recovered", False, False))
 
@@ -774,6 +817,35 @@ class GuestTextTests(unittest.TestCase):
 
 
 class EmulatorTests(unittest.TestCase):
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "requires Unicorn")
+    def test_helper_in_first_code_section_is_not_an_entry_point(self):
+        for wide in (False, True):
+            call = b"\xe8" + struct.pack("<i", 0x1000 - 0x3005) + b"\xc3"
+            store = b"\xc6\x05" + struct.pack("<i", 0x2000 - 0x3007 if wide else IMAGE_BASE + 0x2000) + b"\x01"
+            jump = store + b"\xe9" + struct.pack("<i", 0x1000 - 0x300C)
+            for transfer in (call, jump):
+                data = build_pe([(b".text", 0x1000, b"\x31\xc0\xc3", CODE), (b".data", 0x2000, bytes(8), DATA),
+                                 (b".start", 0x3000, transfer, CODE)], wide, entry=0x3000)
+                with self.subTest(wide=wide, call=transfer == call), tempfile.TemporaryDirectory() as folder:
+                    with self.assertRaises(NothingUnpacked) as caught:
+                        unpack_unicorn.run_unicorn_unpack(data, PE.parse(data), Start.first(data, "a.exe"), Path(folder))
+                    self.assertEqual(caught.exception.details["ended"], "returned")
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "requires Unicorn")
+    def test_dynamic_execution_alone_does_not_end_export_search(self):
+        def exports(box):
+            hits = box.dyn_exec_hits if box.PTR == 8 else box.dyn_exec
+            hits.append(box.base + 0x10000)
+            return [(name, 0x1000, []) for name in ("First", "Second")]
+
+        for wide, module in ((False, "unpack_x86"), (True, "unpack_unicorn")):
+            data = build_pe([(b".text", 0x1000, b"\xc3", CODE)], wide)
+            with self.subTest(wide=wide), tempfile.TemporaryDirectory() as folder, \
+                    patch(module + ".dll_export_calls", exports):
+                with self.assertRaises(NothingUnpacked) as caught:
+                    unpack_unicorn.run_unicorn_unpack(data, PE.parse(data), Start.first(data, "a.dll"), Path(folder))
+                self.assertEqual(caught.exception.details["exports_run"], 2)
+
     def test_backend_log_limits_repeats_and_utf8_bytes(self):
         log = BackendLog()
         for status in range(8):
@@ -1006,6 +1078,66 @@ class EmulatorTests(unittest.TestCase):
             items = record["details"]["dumped_payloads"]
             self.assertEqual({(path / item["path"]).read_bytes() for item in items}, {PROGRAM, PROGRAM + b"new"})
             self.assertEqual(sum(bool(item.get("started")) for item in items), 1)
+
+    def test_journal_drops_obsolete_file_when_replacement_exceeds_limit(self):
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn_ext.MAX_DUMP_BYTES", len(PROGRAM)):
+            path = Path(folder)
+            journal = PayloadJournal(path / "early", "x86", "a.exe")
+            origin = WRITTEN_TO + r"C:\stage.exe"
+            for blob in (PROGRAM, PROGRAM + b"replacement"):
+                journal.add([(origin, "stage.exe", blob, None)], replace_files=True)
+            details = unpack_child._read_run(path, b"sample", "time")["details"]
+            self.assertEqual((details["dumped_payloads"], details["payloads_left_out"]), ([], 1))
+
+    def test_only_the_executed_snapshot_claims_execution(self):
+        first, later = b"first contents", b"later contents"
+        blocks = [Block(0x10000, len(blob), contents=blob, start=start)
+                  for blob, start in ((first, 0x10000), (later, None))]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            saved, _ = carve_dynamic_payloads(None, blocks, [0x10000], path)
+            self.assertEqual({(path / item["path"]).read_bytes(): item["origin"] for item in saved},
+                             {first: "executed memory", later: "contents from a previously executed address"})
+
+    def test_payloads_from_other_runs_compete_for_the_limit(self):
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_child.MAX_DUMPS", 1):
+            path = Path(folder)
+            chosen, later = path / "run1", path / "run2"
+            first, _ = carve_dynamic_payloads(None, (), (), chosen, [
+                ("written", "helper.exe", PROGRAM, None), ("written", "config.txt", b"config", None)])
+            second, _ = carve_dynamic_payloads(None, (), (), later, [
+                ("scheduled", "stage.exe", PROGRAM + b"stage", "scheduled")])
+            details = {"dumped_payloads": first}
+            unpack_child._gather(details, chosen, [(chosen, details), (later, {"dumped_payloads": second})], b"sample")
+            item = details["dumped_payloads"][0]
+            self.assertTrue(item["scheduled"])
+            self.assertEqual((chosen / item["path"]).read_bytes(), PROGRAM + b"stage")
+            self.assertEqual(details["payloads_left_out"], 1)
+            self.assertEqual(len(list((chosen / "dumped").iterdir())), 2)
+
+    @unittest.skipUnless(unpack_child.METHOD == "fork", "the patched emulator only reaches a forked process")
+    def test_partial_rebuild_follows_restart_and_keeps_its_overlay(self):
+        original = b"original overlay"
+        for overlay, crash in ((b"replacement overlay", False), (b"", True), (original, False)):
+            start = Start.first(PROGRAM + original, "a.exe")
+            restart = Start(PROGRAM + overlay, Launch(start.program, "a.exe --second"))
+
+            def emulate(data, pe, run, folder, **_):
+                first = run.command == start.command
+                atomic_write(folder / "unpacked.bin", load(data))
+                atomic_write(folder / "rebuilt.exe", PROGRAM)
+                if not first and crash:
+                    PayloadJournal(folder / "early", "x86", run.command).publish(
+                        {"oep": pe.entry_rva, "oep_reason": "fixture entry point"})
+                    os._exit(1)
+                return load(data), PROGRAM, pe.entry_rva, [], {
+                    "oep_reason": None if first else "fixture entry point", "starts": [restart] if first else []}
+
+            with self.subTest(overlay=overlay), tempfile.TemporaryDirectory() as folder, \
+                    patch("unpack_unicorn.run_unicorn_unpack", emulate):
+                details = unpack_child.run_unicorn(PE.parse(start.data), start, Path(folder), 15)[4]
+                expected = None if overlay == original else overlay
+                self.assertEqual((details["oep_reason"], details.get("source_overlay")), ("fixture entry point", expected))
 
     def test_uncertain_payload_evidence_is_upgraded_without_changing_bytes(self):
         with tempfile.TemporaryDirectory() as folder:

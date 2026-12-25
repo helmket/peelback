@@ -1371,10 +1371,6 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
     mu = Uc(UC_ARCH_X86, UC_MODE_64)
     env = _Sandbox(mu, data, pe, start, sys32_dir=sys32_dir)
 
-    first_exec = next((s for s in pe.sections if s.flags & 0x20000000), pe.sections[0])
-    target_start = pe.image_base + first_exec.rva
-    target_end = target_start + max(first_exec.virtual_size, first_exec.raw_size)
-    watch_oep = [False]
     in_veh = [False]
 
     def hook_api(uc, addr, sz, ud):
@@ -1415,31 +1411,6 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         return mu.hook_add(UC_HOOK_CODE, hook_dyn_exec, (base, size), begin=base, end=base + size - 1)
 
     env.on_dynamic_alloc = watch_allocation
-
-    tls_frame = [None]
-
-    def hook_oep(uc, addr, sz, ud):
-        if not watch_oep[0] or in_veh[0] or env.tracing is not None:
-            return
-        if bytes(uc.mem_read(addr, 1)) == b"\xC3":
-            return
-        rsp = uc.reg_read(UC_X86_REG_RSP)
-        if tls_frame[0] is not None:
-            cb_addr, cb_rsp = tls_frame[0]
-            if rsp < cb_rsp or (rsp == cb_rsp and addr == cb_addr):
-                return
-            tls_frame[0] = None
-        # Protectors call the original TLS callbacks (hModule, DLL_PROCESS_ATTACH, NULL) before OEP.
-        ret = struct.unpack("<Q", bytes(uc.mem_read(rsp, 8)))[0]
-        if (uc.reg_read(UC_X86_REG_RCX) == env.image_base and uc.reg_read(UC_X86_REG_RDX) in (1, 2)
-                and uc.reg_read(UC_X86_REG_R8) == 0 and not target_start <= ret < target_end):
-            tls_frame[0] = (addr, rsp)
-            env.log.append(f"TLS callback at {addr:#x} called from {ret:#x}; still waiting for OEP")
-            return
-        env.oep, env.oep_reason = addr, "first instruction in the original code section"
-        env.log.append(f"OEP reached at {addr:#x}")
-        env.stopped = True
-        uc.emu_stop()
 
     def hook_intr(uc, intno, ud):
         rip = uc.reg_read(UC_X86_REG_RIP)
@@ -1807,8 +1778,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
     def run_worker_thread(t, count=0):
         """Run one thread until it stops or uses its instruction budget."""
         saved = mu.context_save()
-        state = env.stopped, watch_oep[0], env.current_thread, env.win32.thread_id, in_veh[0]
-        watch_oep[0] = env.stopped = in_veh[0] = False
+        state = env.stopped, env.current_thread, env.win32.thread_id, in_veh[0]
+        env.stopped = in_veh[0] = False
         env.current_thread, env.win32.thread_id, t["running"] = t, t["tid"], True
         try:
             if t["context"] is not None:
@@ -1847,7 +1818,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             env.log.append(f"Thread {t['tid']} finished -> exit={t['exit_code']:#x}")
         finally:
             t["running"] = False
-            env.stopped, watch_oep[0], env.current_thread, env.win32.thread_id, in_veh[0] = state
+            env.stopped, env.current_thread, env.win32.thread_id, in_veh[0] = state
             env.stopped = env.stopped or env.process_exited or env.oep is not None
             mu.context_restore(saved)
 
@@ -1955,10 +1926,6 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
 
     def run_from(start_va, arguments, program):
         """Call start_va. program says that this is the program itself and not a TLS callback before it."""
-        # This hook runs for every instruction, so it is only there when the program starts outside its code section.
-        watch_oep[0] = program and not target_start <= start_va < target_end
-        hook = mu.hook_add(UC_HOOK_CODE, hook_oep, begin=target_start,
-                           end=max(target_start, target_end - 1)) if watch_oep[0] else None
         env.stopped, env.ended = False, None
         rsp = env.stack_base + env.stack_size - 0x4000
         mu.mem_write(rsp, struct.pack("<Q", env.return_sentinel))
@@ -1986,9 +1953,6 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             if cur == env.return_sentinel:
                 env.ended = "returned"
                 break
-        if hook is not None:
-            mu.hook_del(hook)
-
         # A process lives on until its last thread ends, unless it asked to exit.
         if program and not env.process_exited and env.oep is None:
             env.stopped = False
@@ -2022,7 +1986,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         exports = dll_export_calls(env)
         for index, (name, rva, arguments) in enumerate(exports):
             left = deadline - time.monotonic()
-            if left < 1 or not requested and env.released_something(env.dyn_exec_hits):
+            if left < 1 or not requested and env.released_something():
                 break
             env.log.append(f"Export {name} @ {pe.image_base + rva:#x}")
             handle = env._new_thread(pe.image_base + rva, arguments)

@@ -16,7 +16,7 @@ from unpack_formats import FormatError
 from unpack_oep import NothingUnpacked
 from unpack_start import Launch
 import unpack_unicorn
-from unpack_unicorn_ext import ATOMIC_DIR, BackendLog, MAX_DUMPS, atomic_write, merge_payload_record
+from unpack_unicorn_ext import ATOMIC_DIR, BackendLog, MAX_DUMPS, atomic_write, merge_payload_record, payload_rank
 
 GRACE = 15  # Seconds after the emulation time for saving payloads and rebuilding imports.
 MAX_RUNS, SHORTEST_RUN = 4, 5
@@ -28,9 +28,9 @@ def _worth(result, folder, data):
     """How much a run recovered: 3 for a program that ran, 2 for code that ran, 1 for an image or what was only released, or 0."""
     if isinstance(result, NothingUnpacked):
         return 0
-    if result[1] is not None:
+    if result[1] is not None and result[4].get("oep_reason") is not None:
         return RUNNABLE
-    worth = int((folder / "unpacked.bin").is_file())
+    worth = int(result[1] is not None or (folder / "unpacked.bin").is_file())
     for item in result[4].get("dumped_payloads", ()):
         if not (item["kind"] == "pe" and is_itself((folder / item["path"]).read_bytes(), item["origin"], data)):
             ran = {"pe": RUNNABLE, "file": 1}.get(item["kind"], 2) if item.get("started") else 1
@@ -42,6 +42,7 @@ def _gather(best, chosen, runs, data):
     """Add the programs and files that the other runs released to the best one. runs has (folder, details) of each."""
     items = best.setdefault("dumped_payloads", [])
     known = {item["sha256"]: item for item in items}
+    sources = {}
     for number, (folder, details) in enumerate(runs, 1):
         for item in details.get("dumped_payloads", ()) if folder != chosen else ():
             source = folder / item["path"]
@@ -54,14 +55,24 @@ def _gather(best, chosen, runs, data):
                 prior.clear()
                 prior.update(merged)
             elif not (item["kind"] == "pe" and is_itself(source.read_bytes(), item["origin"], data)):
-                if len(items) >= 2 * MAX_DUMPS:
-                    best["payloads_left_out"] = best.get("payloads_left_out", 0) + 1
-                    continue
-                path = f"dumped/run{number}-{source.name}"
-                (chosen / "dumped").mkdir(exist_ok=True)
-                source.replace(chosen / path)
-                known[item["sha256"]] = {**item, "path": path}
-                items.append(known[item["sha256"]])
+                known[item["sha256"]] = dict(item)
+                sources[item["sha256"]] = (source, number)
+    ranked = sorted(known.values(), key=payload_rank, reverse=True)
+    kept, omitted = ranked[:2 * MAX_DUMPS], ranked[2 * MAX_DUMPS:]
+    for item in omitted:
+        if item["sha256"] not in sources:
+            (chosen / item["path"]).unlink(missing_ok=True)
+    for item in kept:
+        if item["sha256"] not in sources:
+            continue
+        source, number = sources[item["sha256"]]
+        path = f"dumped/run{number}-{source.name}"
+        (chosen / "dumped").mkdir(exist_ok=True)
+        source.replace(chosen / path)
+        item["path"] = path
+    items[:] = kept
+    if omitted:
+        best["payloads_left_out"] = best.get("payloads_left_out", 0) + len(omitted)
     launches = dict.fromkeys(Launch(**item) for _, details in runs for item in details.get("started_files", ()))
     best["started_files"] = [dict(vars(launch), order=index) for index, launch in enumerate(launches)]
 
@@ -94,8 +105,15 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
         seen.add(start.state())
         attempted += 1
         folder = destination / f"run{attempted}"
+        source_overlay = None
         try:
             image = pe if start.data == data else type(pe).parse(start.data)
+            if image is not pe:
+                _, overlay = image.appended(start.data)
+                if overlay != pe.appended(data)[1]:
+                    source_overlay = overlay
+                    if checkpoint is not None:
+                        atomic_write(folder / "early" / "source-overlay.bin", overlay)
             left = (deadline - time.monotonic()) / (1 + sum(way in ways for way in waiting))
             result = unpack_unicorn.run_unicorn_unpack(start.data, image, start, folder, timeout=max(left, 1), sys32_dir=sys32_dir)
             details = result[4]
@@ -111,14 +129,18 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
         waiting += details.pop("starts", ())
         if checkpoint is not None:
             checkpoint(folder, result, start.command, start not in ways)
+        elif source_overlay is not None:
+            details["source_overlay"] = source_overlay
         commands.append(start.command)
         runs.append((folder, details))
         worth = _worth(result, folder, data)
         if worth > most or worth == most and start not in ways:  # A later step of the same loader says more.
             best, most, chosen = result, worth, folder
-        if worth == RUNNABLE:
+        if worth == RUNNABLE and result[1] is None:
+            waiting = [way for way in waiting if way in ways]
+        elif worth == RUNNABLE and details.get("oep_reason") is not None:
             # An unpacked program goes on as a layer of its own, which starts in all of these ways again.
-            waiting = [way for way in waiting if way in ways] if result[1] is None else []
+            waiting.clear()
         gc.collect()  # The hooks of the finished emulator refer to it, so its memory is only free after this.
     if checkpoint is not None:
         return errors
@@ -198,6 +220,9 @@ def _read_run(folder, data, ending):
             record.update(oep=None, artifacts=[])
     # The rename commits the whole file, even if the process died before the next journal record.
     record["rebuilt"] = (folder / "rebuilt.exe").is_file()
+    overlay = early / "source-overlay.bin"
+    if overlay.is_file():
+        details["source_overlay"] = overlay.read_bytes()
     shutil.rmtree(early, ignore_errors=True)
     for temporary in list(folder.rglob(ATOMIC_DIR)):
         shutil.rmtree(temporary, ignore_errors=True)  # A write that the end of the process cut off.

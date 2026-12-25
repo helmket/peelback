@@ -1220,7 +1220,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         exports = dll_export_calls(self)
         for index, (name, rva, arguments) in enumerate(exports):
             left = deadline - time.monotonic()
-            if left < 1 or not requested and self.released_something(self.dyn_exec):
+            if left < 1 or not requested and self.released_something():
                 break
             self.log.append(f"Export {name} {self.base + rva:#x}")
             if not self._new_thread(self.base + rva, arguments):

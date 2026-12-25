@@ -4,6 +4,7 @@ Compose restarts the container after every job, so each upload starts with a fre
 process tree and an empty /tmp. The worker has no network interface besides loopback.
 """
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -86,6 +87,57 @@ def cancelled(jobs, job_id):
     return (jobs / "cancel" / job_id).exists()
 
 
+def limited_result(bundle, output, files, input_name):
+    """Keep a small report and the primary result when the complete result cannot be sent."""
+    doc = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    result = {"format": doc.get("format", "unknown"), "input": doc.get("input") or {"name": input_name},
+              "status": "partial", "transport_limited": True, "analysis_status": doc.get("status")}
+    index = {"format": "integrity-v1", "input": {"name": "Output folder"}, "artifacts": []}
+    kept = set()
+    for key in ("final_result", "rebuilt_pe", "analysis_image", "section_map", "extraction"):
+        item = doc.get(key) or {}
+        relative = item.get("path")
+        if relative not in files or relative == "report.json" or len(kept) + 2 >= MAX_FILES:
+            continue
+        if relative not in kept and sum(files[path] for path in kept | {relative}) > LIMIT - min(LIMIT // 2, 64 * 1024):
+            continue
+        result[key] = dict(item)
+        kept.add(relative)
+    if "rebuilt_pe" in result and doc.get("sections_without_file_data"):
+        result["sections_without_file_data"] = doc["sections_without_file_data"]
+    if final := result.get("final_result"):
+        layers = doc.get("layers") or []
+        prior = next((layer for layer in layers if layer["id"] == final.get("layer")), {})
+        result["layers"] = [{key: prior[key] for key in ("name", "depth", "origin", "run", "launch_uncertain") if key in prior}]
+        result["layers"][0].update(id=0, parent=None)
+        for key in ("analysis_layer", "uncertain_layer"):
+            final.pop(key, None)
+        final["layer"] = 0
+    result["warnings"] = [f"Worker output limit: {len(files.keys() - kept - {'report.json', 'integrity.json'})} files and "
+                          "the full analysis report were left out."]
+    report = json.dumps(result, separators=(",", ":")).encode()
+    for relative in sorted(kept):
+        path = output / relative
+        with path.open("rb") as stream:
+            digest = sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        index["artifacts"].append({"path": relative, "size": files[relative], "sha256": digest.hexdigest()})
+    index["artifacts"].append({"path": "report.json", "size": len(report), "sha256": sha256(report).hexdigest()})
+    manifest = json.dumps(index, separators=(",", ":")).encode()
+    if sum(files[path] for path in kept) + len(report) + len(manifest) > LIMIT:
+        report = json.dumps({"format": result["format"], "input": {"name": input_name},
+                             "status": "partial", "transport_limited": True,
+                             "warnings": ["Worker output limit: all artifacts and the full analysis report were left out."]}).encode()
+        kept.clear()
+        manifest = b""
+    bundle.writestr("report.json", report)
+    if manifest:
+        bundle.writestr("integrity.json", manifest)
+    for relative in sorted(kept):
+        bundle.write(output / relative, relative)
+
+
 def analyze(jobs, job_id, claimed, root):
     with claimed.open("rb") as stream:
         line = stream.readline(242)
@@ -121,8 +173,7 @@ def analyze(jobs, job_id, claimed, root):
         time.sleep(0.1)
     if process.returncode not in (0, 1) or not (output / "report.json").is_file():
         return INVALID, None
-    files, logs = [], []
-    total = 0
+    files, logs = {}, []
     for path in output.rglob("*"):
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             return INVALID, None
@@ -132,10 +183,14 @@ def analyze(jobs, job_id, claimed, root):
             if path.name == "backend.log" and "backends" in Path(relative).parts[:-1]:
                 logs.append((relative, size))
             else:
-                total += size
-                files.append(relative)
-                if total > LIMIT or len(files) > MAX_FILES:
-                    return TOO_LARGE, None
+                files[relative] = size
+    archive = jobs / "done" / f"{job_id}.zip.part"
+    total = sum(files.values())
+    if total > LIMIT or len(files) > MAX_FILES:
+        with ZipFile(archive, "w") as bundle:
+            limited_result(bundle, output, files, name)
+        return 0, archive
+    files = list(files)
     omitted = set()
     for relative, size in sorted(logs):
         if total + size <= LIMIT and len(files) < MAX_FILES:
@@ -143,7 +198,6 @@ def analyze(jobs, job_id, claimed, root):
             total += size
         else:
             omitted.add(relative)
-    archive = jobs / "done" / f"{job_id}.zip.part"
     with ZipFile(archive, "w") as bundle:
         for relative in sorted(files):
             path = output / relative

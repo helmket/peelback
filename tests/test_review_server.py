@@ -176,6 +176,31 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(index["logs_omitted"], [log])
             self.assertEqual({item["path"] for item in index["artifacts"]}, {"report.json", "payload.bin"})
 
+    def test_an_oversized_result_still_returns_a_report(self):
+        def fake_cli(command, **kwargs):
+            output = Path(command[-1])
+            output.mkdir()
+            (output / "payload.bin").write_bytes(b"x" * 65_536)
+            (output / "small.exe").write_bytes(b"program")
+            (output / "summary.md").write_text("Summary")
+            (output / "report.json").write_text(json.dumps({"format": "pe", "input": {"name": "test.exe"},
+                "status": "sections-recovered", "rebuilt_pe": {"path": "small.exe", "size": 7,
+                                                               "sha256": sha256(b"program").hexdigest()}}))
+            return type("Finished", (), {"poll": lambda self: 0, "returncode": 0})()
+
+        for limits in ({"LIMIT": 16_384}, {"MAX_FILES": 3}):
+            with self.subTest(limits=limits), patch.multiple(worker, **limits), patch.object(worker.subprocess, "Popen", fake_cli):
+                thread, _ = self.start_worker()
+                status, _, data = self.server.request(b"input")
+                thread.join(30)
+            self.assertEqual(status, 200, data[:200])
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                report = json.loads(archive.read("report.json"))
+                self.assertEqual(report["status"], "partial")
+                self.assertIn("output limit", " ".join(report["warnings"]))
+                self.assertEqual(archive.read(report["rebuilt_pe"]["path"]), b"program")
+                self.assertNotIn("payload.bin", archive.namelist())
+
     def test_missing_code_exports_a_verified_map_without_claiming_recovery(self):
         thread, _ = self.start_worker()
         source = pe_fixture()

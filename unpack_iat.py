@@ -266,6 +266,18 @@ def _original_directory(image, slots, step, wide, called=frozenset()):
     return None
 
 
+def _write_import_directory(image, headers, rva, size):
+    directories = headers.directories
+    count = struct.unpack_from("<I", image, directories - 4)[0]
+    if not count:
+        struct.pack_into("<II", image, directories, 0, 0)
+    if count < 2:
+        struct.pack_into("<I", image, directories - 4, 2)
+    struct.pack_into("<II", image, directories + 8, rva, size)
+    if count > 12 and directories + 104 <= headers.table:
+        struct.pack_into("<II", image, directories + 96, 0, 0)
+
+
 def _append_directory(image, headers, runs, wide, kept=b""):
     """Write an import directory into a new last section. `kept` holds descriptors that stay as they are."""
     step, flag, form = (8, 1 << 63, "<Q") if wide else (4, 1 << 31, "<I")
@@ -299,7 +311,7 @@ def _append_directory(image, headers, runs, wide, kept=b""):
                      0, 0, 0, 0, 0xC0000040)
     struct.pack_into("<H", image, headers.nt + 6, headers.count + 1)
     struct.pack_into("<I", image, headers.optional + 56, rva + size)
-    struct.pack_into("<II", image, headers.directories + 8, rva, directory)
+    _write_import_directory(image, headers, rva, directory)
     image += blob
 
 
@@ -633,6 +645,9 @@ def rebuild_with_imports(mapped, pe, oep_rva, api_at, trace=None, original=None,
     details = {"entries": 0, "dlls": [], "redirected": 0, "source": None}
     if not api_at:
         return bytes(image), details
+    if headers.directories + 16 > headers.table:
+        details["source"] = "no room for an import directory header"
+        return bytes(image), details
     slots, details["redirected"] = find_slots(image, pe.image_base, api_at, wide, code, trace, trace_exit, delay_slots)
     step = 8 if wide else 4
     program = next(((rva, rva + size) for _, rva, size in headers.sections(image) if rva <= oep_rva < rva + size), (0, 0))
@@ -642,8 +657,7 @@ def rebuild_with_imports(mapped, pe, oep_rva, api_at, trace=None, original=None,
         start, found = directory
         for count, thunk, lookup in found:
             image[thunk:thunk + count * step] = image[lookup:lookup + count * step]
-        struct.pack_into("<II", image, headers.directories + 8, start, (len(found) + 1) * 20)
-        struct.pack_into("<II", image, headers.directories + 96, 0, 0)
+        _write_import_directory(image, headers, start, (len(found) + 1) * 20)
         covered = {thunk + i * step for count, thunk, _ in found for i in range(count)}
         details.update(entries=len(covered), source="original import directory",
                        dlls=sorted({_cstring(image, struct.unpack_from("<I", image, start + 20 * i + 12)[0])
@@ -664,7 +678,6 @@ def rebuild_with_imports(mapped, pe, oep_rva, api_at, trace=None, original=None,
         return bytes(image), details
     runs = _runs(slots, step)[:1024]
     _append_directory(image, headers, runs, wide)
-    struct.pack_into("<II", image, headers.directories + 96, 0, 0)
     details.update(entries=sum(len(names) for _, _, names in runs), source="resolved API pointers",
                    dlls=sorted({dll for _, dll, _ in runs}))
     return bytes(image), details

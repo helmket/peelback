@@ -2675,14 +2675,20 @@ class ChildProcesses:
         for file in (*self.win32.deleted_files, *self.win32.disk.values()):
             data, launches = file["data"], file.get("launches", ())
             DroppedFiles._sync_file(self, data)
-            current_files.setdefault(file["path"].casefold(), []).append(data)
+            path = file["path"].casefold()
+            current_files.setdefault(path, []).append(data)
             current = hashlib.sha256(data).hexdigest() if launches else None
+            attached = []
             for launch in launches:
-                if launch.program_digest and launch.program_digest != current:
-                    earlier_launches.setdefault((launch.path.casefold(), launch.program_digest), []).append(launch)
-            if data and (launches or data != file.get("known")):
-                files.append({**file, "launches": [launch for launch in launches
-                                                   if not launch.program_digest or launch.program_digest == current]})
+                if launch.run == "scheduled" and not self.win32.scheduled_version(launch):
+                    continue
+                version = launch.path.casefold(), launch.program_digest
+                if version == (path, current):
+                    attached.append(launch)
+                else:
+                    earlier_launches.setdefault(version, []).append(launch)
+            if attached or data and (launches or data != file.get("known")):
+                files.append({**file, "launches": attached})
         for version, data in self.win32.file_versions.items():
             launches = earlier_launches.get(version, [])
             if launches or data not in current_files.get(version[0], ()):
@@ -2691,14 +2697,20 @@ class ChildProcesses:
 
     def started_files(self):
         """The launches of dropped files in execution order, ready for JSON."""
-        launches = (launch for file in self._changed_files() for launch in file.get("launches", ()))
+        launches = (launch for file in (*self.win32.deleted_files, *self.win32.disk.values())
+                    for launch in file.get("launches", ()) if launch.run != "scheduled" or self.win32.scheduled_version(launch))
         return [vars(launch) for launch in sorted(launches, key=lambda launch: launch.order)]
 
     def behavior(self):
         """What the sample did to other processes and to the disk, for the report."""
+        unfollowed = dict.fromkeys(line for line, _ in self.win32.unresolved_launches[:16])
+        for file in (*self.win32.deleted_files, *self.win32.disk.values()):
+            for launch in file.get("launches", ()):
+                if launch.run == "scheduled" and not self.win32.scheduled_version(launch):
+                    unfollowed.setdefault(launch.command, None)
         found = {
             "commands": self.commands,
-            "starts_not_followed": [line for line, _ in self.win32.unresolved_launches[:16]],
+            "starts_not_followed": list(unfollowed)[:16],
             "processes": [{"name": child.name, "memory_written": child.written, "code_started": child.code_started}
                           for child in self.children.values()],
             "files_written": [{"path": file["path"], "size": len(file["data"])} for file in self._changed_files()

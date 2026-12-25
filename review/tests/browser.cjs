@@ -90,12 +90,19 @@ function serve() {
     await page.click('#reset');
     await fs.unlink(saved);
     await fs.writeFile(path.join(dir,'record.txt'),'ok');
+    const inner = {path:'record.txt',size:2,sha256:hash('ok')};
+    const reason = 'The unpacked program did not fit in the output limit';
     await fs.writeFile(path.join(dir,'report.json'),JSON.stringify({
-      format:'zip',input:{name:'example.zip'},layers:[{path:'record.txt',size:2,
-        sha256:require('node:crypto').createHash('sha256').update('ok').digest('hex')}]}));
+      format:'pe',input:{name:'example.exe'},status:'payload-extracted',
+      final_result:{layer:2,analysis_layer:1,status:'extracted',reason,...inner},layers:[
+        {id:0,parent:null,name:'loader.exe'},{id:1,parent:0,depth:1,name:'released.exe',status:'extracted',reason,...inner},
+        {id:2,parent:0,depth:1,name:'started.exe',status:'duplicate',duplicate_of:1,run:'started',...inner}]}));
     await page.setInputFiles('#folder',dir);
-    await page.getByText('1 of 1 hash matched').waitFor();
-    await page.setViewportSize({width:390,height:844});
+    await page.getByText('3 of 3 hashes matched').waitFor();
+    await page.getByRole('heading',{name:'Rebuild exceeded the output limit'}).waitFor();
+    await page.getByText('started by the loader',{exact:true}).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.setViewportSize({width:375,height:844});
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.click('#reset');
     await page.evaluate(() => {

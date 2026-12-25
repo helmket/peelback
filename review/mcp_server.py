@@ -1,5 +1,6 @@
 """MCP stdio bridge for the local Peelback web service."""
 
+import codecs
 from contextlib import ExitStack, closing
 import hashlib
 import http.client
@@ -33,8 +34,9 @@ WORKERS = threading.BoundedSemaphore(4)
 CUSTOM_RESULTS = {}
 START = "Start Peelback with docker compose up -d --build in the project folder."
 GUIDE = ("Peelback unpacks packed Windows executables and archives in an isolated container, without running them on this computer. "
-         "Call unpack_file first. Its summary names the final program, every layer and what the file did. Then use read_report for "
+         "Call unpack_file first for a summary of the findings. Then use read_report for "
          "details, and list_files and read_file for the recovered files. ")
+INTEGRITY_WARNING = "Saved files failed the integrity check. Report evidence withheld. Use list_files or unpack the input again."
 
 
 def clean_text(value):
@@ -83,8 +85,9 @@ def _http_unpack(path, stream, size):
                         raise ValueError("Peelback returned an oversized or incomplete ZIP. Try unpacking again.")
                     return data
                 delay = response.getheader("Retry-After", "")
-                if status == 503 and b"worker is not running" in response.read(300).lower():
-                    raise ValueError(START)
+                reason = " ".join(clean_text(response.read(512).decode("utf-8", "replace")).split())[:300]
+                if status == 503 and "worker is not running" in reason.lower():
+                    raise ValueError(f"Peelback returned HTTP {status}. {reason}")
         except TimeoutError as exc:
             raise ValueError("Peelback timed out. Check the worker logs and try again.") from exc
         except (OSError, http.client.HTTPException) as exc:
@@ -93,7 +96,7 @@ def _http_unpack(path, stream, size):
         if status in (429, 503) and time.monotonic() + seconds < deadline:
             time.sleep(seconds)
             continue
-        raise ValueError(f"Peelback returned HTTP {status}. Check the file name, worker logs and PEELBACK_URL.")
+        raise ValueError(f"Peelback returned HTTP {status}. {reason or 'Check the worker logs and PEELBACK_URL.'}")
 
 
 def _parts(name):
@@ -136,7 +139,6 @@ def _resolve_result(value):
     if _is_link(candidate.lstat()) or not candidate.is_dir():
         raise ValueError("Use a real Peelback result folder.")
     candidate = candidate.resolve(strict=True)
-    _inside(candidate, "report.json")
     _inside(candidate, "integrity.json")
     return candidate
 
@@ -145,11 +147,14 @@ def _invalid_number(_value):
     raise ValueError("Use finite JSON numbers.")
 
 
-def _json(root, name):
+def _json(root, name, expected=None):
     with _result_file(root, name) as stream:
-        if os.fstat(stream.fileno()).st_size > LIMIT:
-            raise ValueError("Use a Peelback report or index up to 128 MiB.")
-        result = json.loads(stream.read(LIMIT + 1).decode("utf-8-sig"), parse_constant=_invalid_number)
+        data = stream.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError("Use a Peelback report or index up to 128 MiB.")
+    if expected is not None and hashlib.sha256(data).hexdigest() != expected["sha256"]:
+        raise ValueError(f"Integrity check failed for {name}. Unpack the input again.")
+    result = json.loads(data.decode("utf-8-sig"), parse_constant=_invalid_number)
     if not isinstance(result, dict):
         raise ValueError("Use a result folder with valid Peelback JSON reports.")
     return result
@@ -226,19 +231,28 @@ def _files(folder):
 
 def _integrity(folder, files):
     index = _json(folder, "integrity.json")
-    if index.get("format") != "integrity-v1" or not isinstance(index.get("artifacts"), list):
+    artifacts = index.get("artifacts")
+    if index.get("format") != "integrity-v1" or not isinstance(artifacts, list) or len(artifacts) > MAX_FILES:
         raise ValueError("Use a result folder with a valid Peelback integrity index.")
-    mismatches, seen = [], set()
-    for item in index["artifacts"]:
+    mismatches, seen = set(), set()
+    for item in artifacts:
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             raise ValueError("Peelback returned an invalid integrity entry. Try unpacking again.")
         path = item["path"]
         current = files.get(path)
         if (path in seen or not current or type(item.get("size")) is not int or item["size"] != current["size"]
                 or str(item.get("sha256", "")).lower() != current["sha256"]):
-            mismatches.append(path)
+            mismatches.add(path)
         seen.add(path)
-    return mismatches + sorted(files.keys() - seen - {"integrity.json"})
+    return sorted(mismatches | ((files.keys() | {"report.json"}) - seen - {"integrity.json"}))
+
+
+def _integrity_notice(mismatches):
+    result = {}
+    if mismatches:
+        result["integrity_warning"] = INTEGRITY_WARNING
+        _add_list(result, "integrity_mismatches", mismatches, 100)
+    return result
 
 
 def _add_list(result, key, items, limit=20):
@@ -248,10 +262,13 @@ def _add_list(result, key, items, limit=20):
             result[key + "_omitted"] = len(items) - limit
 
 
-def _summary(folder, stage, report, files, mismatches):
+def _summary(folder, stage, files, mismatches):
+    if mismatches:
+        return _integrity_notice(mismatches)
+    report = _json(stage, "report.json", files["report.json"])
     result = {key: report[key] for key in ("status", "format") if report.get(key)}
     layers = report.get("layers") or []
-    layer_keys = ("id", "name", "origin", "format", "run", "path", "status", "reason", "launch_uncertain")
+    layer_keys = ("id", "parent", "name", "origin", "format", "run", "path", "pe_report", "status", "reason", "launch_uncertain")
     _add_list(result, "layers", [{k: item[k] for k in layer_keys if k in item and item[k] not in (None, "")}
                                  for item in layers])
     final = report.get("final_result") or report.get("rebuilt_pe") or {}
@@ -260,17 +277,20 @@ def _summary(folder, stage, report, files, mismatches):
                       and item.get("format") == "pe"), {})
     if info := files.get(final.get("path")):
         layer = next((item for item in layers if item["id"] == final.get("layer", final.get("id"))), {})
-        started = (layer.get("run") == "started" and not layer.get("launch_uncertain")
+        started = (layer.get("path") == info["path"] and layer.get("run") == "started" and not layer.get("launch_uncertain")
                    and layer.get("origin") != "unpacked executable, opened again")
         result["final"] = {**info, "path": str(folder / info["path"]), "loader_started": started,
                            "still_packed": bool(final.get("still_packed") or layer.get("still_packed")
                                                 or final.get("entry_unknown")),
                            **{key: True for key in ("uncertain", "depth_limit") if final.get(key)}}
+    elif final.get("path"):
+        return _integrity_notice([final["path"]])
     warnings, packers, seen = [], {}, {}
-    unsafe = set(mismatches)
-    nested = (item["pe_report"] for item in layers if item.get("pe_report") in files and item["pe_report"] not in unsafe)
+    nested = (item["pe_report"] for item in layers if item.get("pe_report"))
     for path in dict.fromkeys(("report.json", *nested)):
-        doc = report if path == "report.json" else _json(stage, path)
+        if path not in files:
+            return _integrity_notice([path])
+        doc = report if path == "report.json" else _json(stage, path, files[path])
         warnings.extend(doc.get("warnings") or [])
         packers.update((item["family"], None) for item in doc.get("packer_candidates", ()) if item.get("family"))
         if doc.get("format") == "upx":
@@ -286,7 +306,6 @@ def _summary(folder, stage, report, files, mismatches):
     if behavior:
         result["behavior"] = behavior
     _add_list(result, "warnings", [clean_text(item[:500]) + ("..." if len(item) > 500 else "") for item in warnings])
-    _add_list(result, "integrity_mismatches", mismatches)
     _add_list(result, "report_sections", list(report), 50)
     return result
 
@@ -310,9 +329,8 @@ def unpack_file(arguments):
     with tempfile.TemporaryDirectory(prefix=".peelback-", dir=folder.parent) as scratch:
         stage = Path(scratch)
         _extract(data, stage)
-        report = _json(stage, "report.json")
         files = _files(stage)
-        summary = _summary(folder, stage, report, files, _integrity(stage, files))
+        summary = _summary(folder, stage, files, _integrity(stage, files))
         if folder.is_symlink():
             raise ValueError("Use an empty or new output_dir.")
         # POSIX can replace an empty directory atomically.
@@ -324,21 +342,33 @@ def unpack_file(arguments):
     return {"result": result_id, "folder": str(folder), **summary}
 
 
+def _report_text(value):
+    # Legacy filenames can carry an unpaired surrogate. Keep those as JSON escapes.
+    return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def read_report(arguments):
     folder = _resolve_result(arguments["result"])
-    report = _json(folder, "report.json")
+    files = _files(folder)
+    mismatches = _integrity(folder, files)
+    if mismatches:
+        raise ValueError(f"{INTEGRITY_WARNING} First failed path: {mismatches[0][:200]}")
+    report = _json(folder, "report.json", files["report.json"])
     section = arguments.get("section")
     layer_id = arguments.get("layer")
     if layer_id is not None:
         entry = next((item for item in report.get("layers", ()) if item["id"] == layer_id), None)
         if entry is None:
             raise ValueError("Select a layer ID listed in the report.")
-        report = _json(folder, entry["pe_report"]) if entry.get("pe_report") else entry
+        path = entry.get("pe_report")
+        if path and path not in files:
+            raise ValueError(f"{INTEGRITY_WARNING} Missing report: {path[:200]}")
+        report = _json(folder, path, files[path]) if path else entry
     if section is None:
-        return {"sections": {key: len(json.dumps(value, ensure_ascii=True, indent=2)) for key, value in report.items()}}
+        return {"sections": {key: len(_report_text(value)) for key, value in report.items()}}
     if section not in report:
         raise ValueError("Select a section listed by read_report.")
-    encoded = json.dumps(report[section], ensure_ascii=True, indent=2, allow_nan=False)
+    encoded = _report_text(report[section])
     offset = arguments.get("offset", 0)
     chunk = encoded[offset:offset + PAGE]
     result = {"section": section, "offset": offset, "content": chunk, "total_chars": len(encoded)}
@@ -348,7 +378,14 @@ def read_report(arguments):
 
 
 def list_files(arguments):
-    return {"files": list(_files(_resolve_result(arguments["result"])).values())}
+    folder = _resolve_result(arguments["result"])
+    files = _files(folder)
+    mismatches = _integrity(folder, files)
+    failed = set(mismatches)
+    for path, info in files.items():
+        if path != "integrity.json":
+            info["integrity"] = "failed" if path in failed else "verified"
+    return {"files": list(files.values()), **_integrity_notice(mismatches)}
 
 
 def _strings(data, offset):
@@ -372,23 +409,64 @@ def _strings(data, offset):
     return sorted(hits, key=lambda item: item["offset"])
 
 
+def _text_page(stream, size, offset, length):
+    if not length or offset >= size:
+        return "", offset, 0
+    head = stream.read(3)
+    encoding, bom = "utf-8", 0
+    if head.startswith(codecs.BOM_UTF16_LE):
+        encoding, bom = "utf-16le", 2
+    elif head.startswith(codecs.BOM_UTF16_BE):
+        encoding, bom = "utf-16be", 2
+    elif head.startswith(codecs.BOM_UTF8):
+        bom = 3
+    width = 2 if encoding.startswith("utf-16") else 1
+    start = max(offset - offset % width, bom)
+    stream.seek(max(bom, start - 4))
+    prefix = stream.read(min(4, start - bom))
+    decode = codecs.getincrementaldecoder(encoding)
+    decoder = decode("replace")
+    decoder.decode(prefix)
+    pending = decoder.getstate()[0]
+    if pending and start < size:
+        try:
+            decode().decode(pending + stream.read(width))
+        except UnicodeDecodeError:
+            pass  # The malformed prefix ends before the requested character.
+        else:
+            start -= len(pending)
+    offset = 0 if offset < bom else start
+    stream.seek(start)
+    requested = max(0, offset + length - start)
+    data = stream.read(requested + 3)
+    decoder.reset()
+    used = min(requested, len(data))
+    content = decoder.decode(data[:used], final=start + used >= size)
+    # A tiny page must still advance past one whole character or the BOM.
+    while not content and start == offset and used < len(data):
+        content = decoder.decode(data[used:used + 1], final=start + used + 1 >= size)
+        used += 1
+    return clean_text(content), offset, start - offset + used - len(decoder.getstate()[0])
+
+
 def read_file(arguments):
     folder = _resolve_result(arguments["result"])
     path = arguments["path"]
     offset, length, view = arguments.get("offset", 0), arguments.get("length", 4096), arguments.get("view", "text")
     with _result_file(folder, path) as stream:
-        stream.seek(min(offset, os.fstat(stream.fileno()).st_size))
-        data = stream.read(length)
-    result = {"path": path, "offset": offset, "length": len(data), "view": view}
-    if view == "hex":
-        content = data.hex()
-    elif view == "text":
-        encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
-        content = clean_text(data.decode(encoding, "replace"))
-    else:
+        size = os.fstat(stream.fileno()).st_size
+        if view == "text":
+            content, offset, count = _text_page(stream, size, offset, length)
+        else:
+            stream.seek(min(offset, size))
+            data = stream.read(length)
+            content, count = data.hex() if view == "hex" else [], len(data)
+    result = {"path": path, "offset": offset, "length": count, "view": view, "content": content}
+    if 0 < count < size - offset:
+        result["next_offset"] = offset + count
+    if view == "strings":
         _add_list(result, "content", _strings(data, offset), 128)
-        return {"content": [], **result}
-    return {"content": content, **result}
+    return result
 
 
 def status(_arguments):
@@ -403,24 +481,25 @@ def status(_arguments):
 
 
 TOOLS = [
-    {"name": "unpack_file", "description": "Unpack one packed or suspicious file with the local Peelback service and return a summary. Takes up to two minutes.",
+    {"name": "unpack_file", "description": "Unpack one file with the local Peelback service and summarize verified findings.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "Local regular file path."},
        "output_dir": {"type": "string", "description": "Optional empty output folder."}}, "required": ["path"]},
      "annotations": {"readOnlyHint": False}},
-    {"name": "read_report", "description": "Read report section names or a paged report section.",
+    {"name": "read_report", "description": "Read verified report sections. Follow next_offset and join the pages to parse the section JSON.",
      "inputSchema": {"type": "object", "properties": {"result": {"type": "string", "description": "Result id or folder."},
        "section": {"type": "string", "description": "Report section name. Omit this to list sections."},
        "layer": {"type": "integer", "minimum": 0, "description": "Layer ID for its nested report."},
        "offset": {"type": "integer", "minimum": 0, "description": "Character offset for paging."}}, "required": ["result"]},
      "annotations": {"readOnlyHint": True}},
-    {"name": "list_files", "description": "List result files with sizes and SHA-256 hashes.",
+    {"name": "list_files", "description": "List result files with actual sizes, SHA-256 hashes and integrity results.",
      "inputSchema": {"type": "object", "properties": {"result": {"type": "string", "description": "Result id or folder."}}, "required": ["result"]},
      "annotations": {"readOnlyHint": True}},
-    {"name": "read_file", "description": "Read a bounded result file as text, hex, or strings.",
+    {"name": "read_file", "description": "Read result bytes as text, hex, or strings. Follow next_offset for the next page.",
      "inputSchema": {"type": "object", "properties": {"result": {"type": "string", "description": "Result id or folder."},
        "path": {"type": "string", "description": "Relative file path inside the result."},
        "offset": {"type": "integer", "minimum": 0, "description": "Byte offset, 0 by default."},
-       "length": {"type": "integer", "minimum": 0, "maximum": 16384, "description": "Byte count, up to 16 KiB. 4096 by default."},
+       "length": {"type": "integer", "minimum": 0, "maximum": 16384,
+                  "description": "Byte count, up to 16 KiB. Defaults to 4096. Text pages honor character boundaries."},
        "view": {"type": "string", "enum": ["text", "hex", "strings"], "description": "Output view, text by default."}},
        "required": ["result", "path"]}, "annotations": {"readOnlyHint": True}},
     {"name": "peelback_status", "description": "Check whether the Peelback web service answers.",
@@ -464,7 +543,7 @@ def call_tool(name, arguments):
             result = {"untrusted_data": UNTRUSTED, **result}
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=True, allow_nan=False)}]}
     except ValueError as exc:
-        return error(f"{str(exc).strip()[:500]} Check the arguments and try again.")
+        return error(str(exc).strip()[:500])
     except (OSError, zipfile.BadZipFile, RuntimeError, TypeError, KeyError, AttributeError, NotImplementedError):
         return error("Could not complete the tool call. Check file paths, permissions and the Peelback worker logs.")
 

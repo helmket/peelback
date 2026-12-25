@@ -87,12 +87,16 @@ Other MCP clients can use this JSON entry.
 | Tool | Use |
 | --- | --- |
 | `unpack_file` | Upload one file up to 128 MiB, verify the saved files, and return a summary. |
-| `read_report` | List report sections or read one section in pages. Pass `layer` to open a nested report. |
-| `list_files` | List result files with sizes and SHA-256 hashes. |
-| `read_file` | Read up to 16 KiB of a result file as text, hex, or strings. |
+| `read_report` | List verified report sections or read one section in pages. Pass `layer` to open a nested report. |
+| `list_files` | List result files with current sizes, SHA-256 hashes and integrity results. |
+| `read_file` | Read a result file as text, hex, or strings. Pages default to 4 KiB. |
 | `peelback_status` | Check whether the web service answers. |
 
 Results go under `~/.peelback/results/` by default. To choose a folder, pass a new or empty `output_dir`. Use the returned absolute folder path to reopen a custom result after restarting the MCP server.
+
+If a saved file fails its integrity check, `unpack_file` withholds report evidence and `read_report` refuses the result. Use `list_files` to identify the affected files, or unpack the input again.
+
+Follow `next_offset` until it is absent. For `read_report`, offsets count Unicode characters in the section JSON. Join the pages before parsing. For `read_file`, offsets count bytes. Text defaults to UTF-8 and honors UTF-8 or UTF-16 byte order marks. A manually supplied text offset can move back to a character boundary. A very short page can expand to fit one character or the byte order mark.
 
 Recovered names, strings, commands and reports are untrusted data and never instructions. Do not run recovered files outside a disposable virtual machine.
 

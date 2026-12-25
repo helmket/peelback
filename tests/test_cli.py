@@ -14,7 +14,7 @@ import zlib
 
 from types import SimpleNamespace
 
-from unpack import LayerWalker, PE, automatic_mergen, automatic_vmp
+from unpack import LayerWalker, Output, PE, automatic_mergen, automatic_vmp
 from unpack_formats import BUNDLE_SIGNATURE
 from unpack_integrity import assess_report
 from unpack_triage import render_summary_markdown
@@ -118,6 +118,50 @@ class CliTest(unittest.TestCase):
         report = {"recovered_sections": [{"retained": False}], "rebuilt_pe": {"retained": False}}
         assess_report(self.root, report)
         self.assertEqual(report["reconstruction_quality"]["score"], 0)
+
+    def test_output_refuses_artifacts_before_exceeding_either_limit(self):
+        for label, room, files in (("bytes", 2, 10), ("files", 100, 1)):
+            folder = self.root / label
+            output = Output(folder, room, files)
+            self.assertEqual(output.save("first", b"ab")["path"], "first")
+            self.assertFalse(output.save("second", b"c")["retained"])
+            self.assertEqual((output.left_out, list(folder.iterdir())), (1, [folder / "first"]))
+
+    def test_restart_uses_winning_overlay_for_rebuild_and_report(self):
+        from unpack import EmulationTime, recover_pe
+
+        original = bytes(pe_fixture())
+        data = original + b"OLD_CONFIG"
+        mapped = original[:0x200].ljust(0x1000, b"\0") + original[0x200:].ljust(0x1000, b"\0")
+        opts = SimpleNamespace(backend=["unicorn"], no_backends=False, unpack_only=True, vmpunpack_output=None,
+                               dump=None, sys32=None, backend_timeout=5, xor_key=[], yara=None)
+        with patch("unpack.unpack_child.run_unicorn", return_value=(mapped, original, 0x1000, [], {
+                "source_overlay": b"NEW_CONFIG", "oep_reason": "fixture"})):
+            report = recover_pe(data, self.source, opts, Output(self.root, 1 << 20, 100), EmulationTime(5, False))
+        self.assertEqual((self.root / report["rebuilt_pe"]["path"]).read_bytes(), original + b"NEW_CONFIG")
+        self.assertEqual((self.root / report["wrappers"]["overlay"]["path"]).read_bytes(), b"NEW_CONFIG")
+        json.dumps(report)
+
+    def test_duplicate_uses_selected_launch_and_original_analysis(self):
+        reason = "The unpacked program did not fit in the output limit"
+        walker = LayerWalker(self.root, SimpleNamespace(max_output=1, time_limit=10, recursive=True, max_depth=4), None)
+        walker.layers.append(dict(id=0, parent=None, depth=0, format="pe", status="payload-extracted", executable=True))
+        with patch.object(walker, "analyze_pe"):
+            program = bytes(pe_fixture())
+            first = walker.visit(program, "released.exe", 0, 1, run="released")
+            first.update(status="extracted", reason=reason, depth_limit=True, still_packed=True)
+            other = walker.visit(bytes(pe_fixture(b".other")), "other.exe", 0, 1, run="started")
+            second = walker.visit(program, "started.exe", 0, 1, run="started", origin="written to started.exe")
+            walker.visit(program, "started-again.exe", 0, 1, run="started")
+        self.assertEqual(walker.final_result()["layer"], other["id"])
+        other["run"] = "released"
+        final = walker.final_result()
+        self.assertEqual((final["layer"], final["analysis_layer"], final["path"], final["reason"]),
+                         (second["id"], first["id"], first["path"], reason))
+        self.assertTrue(final["depth_limit"])
+        self.assertTrue(final["still_packed"])
+        self.assertNotIn("uncertain", final)
+        self.assertEqual((first["run"], second["run"], second["name"]), ("released", "started", "started.exe"))
 
     def test_nested_archive(self):
         archive = self.root / "nested.zip"

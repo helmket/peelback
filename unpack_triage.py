@@ -920,7 +920,7 @@ def custom_resource(type_id):
     return isinstance(type_id, str) or type_id == 10 or type_id > 24
 
 
-def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES):
+def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES, save=None):
     """Read the manifest, and list the resources a program defines itself. Saves up to limit bytes into stage."""
     manifest_info = None
     rcdata_items = []
@@ -938,7 +938,9 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES):
                 "ui_access": ui_m.group(1) if ui_m else None,
                 "size": len(blob),
             }
-            if stage is not None:
+            if save is not None:
+                manifest_info.update(save("resources/manifest.xml", blob))
+            elif stage is not None:
                 m_path = stage / "resources" / "manifest.xml"
                 m_path.parent.mkdir(parents=True, exist_ok=True)
                 m_path.write_bytes(blob)
@@ -952,8 +954,10 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES):
                 "sha256": sha256(blob).hexdigest(),
                 "format": detect_format(blob),
             }
-            if stage is not None:
-                rel = f"resources/rcdata-{len(rcdata_items):02d}-{safe_id}.bin"
+            rel = f"resources/rcdata-{len(rcdata_items):02d}-{safe_id}.bin"
+            if save is not None:
+                rec.update(save(rel, blob))
+            elif stage is not None:
                 p = stage / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(blob)
@@ -1356,10 +1360,9 @@ def rebuild_pe_image(mapped_bytes, pe, oep_rva=None):
     return bytes(buf)
 
 
-def export_re_scripts(stage, report):
+def export_re_scripts(stage, report, save=None):
     """Emit ready-to-run IDAPython and Ghidra Python scripts annotating recovered findings."""
     ann_dir = stage / "annotations"
-    ann_dir.mkdir(parents=True, exist_ok=True)
     image = report.get("image") or {}
     base = image.get("image_base", 0x140000000)
     analysis = report.get("analysis_image") or {}
@@ -1431,8 +1434,12 @@ def export_re_scripts(stage, report):
     out = []
     for fname, content in (("apply_ida.py", "\n".join(ida_lines)), ("apply_ghidra.py", "\n".join(ghidra_lines))):
         data = content.encode("utf-8")
-        (ann_dir / fname).write_bytes(data)
-        out.append({"path": f"annotations/{fname}", "size": len(data), "sha256": sha256(data).hexdigest()})
+        if save is not None:
+            out.append(save(f"annotations/{fname}", data))
+        else:
+            ann_dir.mkdir(parents=True, exist_ok=True)
+            (ann_dir / fname).write_bytes(data)
+            out.append({"path": f"annotations/{fname}", "size": len(data), "sha256": sha256(data).hexdigest()})
     return out
 
 
@@ -1500,6 +1507,8 @@ def render_summary_markdown(report):
         layer = by_id.get(final.get("layer"), {})
         label = "DLL" if final.get("dll") else "Innermost program"
         lines.append(f"- **{label}:** `{final['path']}`")
+        if final.get("reason"):
+            lines.append(f"- {final['reason']}.")
         if final.get("dll"):
             lines.append("- A DLL runs inside a host process.")
         if final.get("uncertain"):

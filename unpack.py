@@ -45,10 +45,11 @@ MAX_INPUT = 512 * 1024 * 1024
 MAX_BATCH_FILES = 128
 MAX_LAYER_FILES = 256
 MAX_OUTPUT_FILES = 900
-FILES_PER_REPORT = 40
 REPORT_FILES = "report.json", "summary.md"
 NOT_ANALYZED = "Saved without analysis because a time or output limit was reached"
 NOT_EMULATED = "Saved with static analysis because the nested emulation time limit was reached"
+REBUILD_LIMIT = "The unpacked program did not fit in the output limit"
+LAYER_LIMIT = "The file did not fit in the output limit"
 MAX_NESTED_LIFTS = 4
 MAX_REGION = 128 * 1024 * 1024
 MAX_DICTIONARY = 32 * 1024 * 1024
@@ -59,7 +60,7 @@ MIN_SEARCH, MAX_SEARCH = 64 * 1024 * 1024, 384 * 1024 * 1024  # Bytes that the s
 REPACKED = "unpacked executable, opened again"
 NO_SIGNS = "No signs of packing. Emulated to make sure."
 INJECTION_IMPORT_SIGN = "Imports the calls that start code in another process"
-REPORT_ROOM = 4 * 1024 * 1024  # For the reports themselves.
+REPORT_ROOM = 256 * 1024  # For the reports themselves.
 MAX_EMULATION = 45
 MIN_EMULATION = 5
 # A program without signs of packing runs as well, since a small loader shows none. Most of them end within a second.
@@ -578,11 +579,10 @@ class Output:
         return max(0, self.room - folder_size(self.folder))
 
     def members_left(self):
-        """How many files a wrapper may add, so that the rest of the report still fits."""
-        return max(0, self.files - FILES_PER_REPORT - sum(1 for path in self.folder.rglob("*") if path.is_file()))
+        return max(0, self.files - sum(1 for path in self.folder.rglob("*") if path.is_file()))
 
     def save(self, name, data):
-        if len(data) > self.left():
+        if len(data) > self.left() or self.members_left() <= 0:
             self.left_out += 1
             return {"retained": False, "size": len(data), "sha256": sha256(data).hexdigest()}
         return write_artifact(self.folder, name, data)
@@ -611,12 +611,12 @@ class EmulationTime:
 
 def save_partial_sections(output, data, report):
     """Keep available section bytes at their RVAs without fabricating a PE or a successful recovery."""
-    if (report["status"] != "partial" or report.get("rebuilt_pe") or report.get("analysis_image")
+    if (report["status"] != "partial" or report.get("rebuilt_pe") or (report.get("analysis_image") or {}).get("path")
             or not report["sections_without_file_data"]):
         return
     pe = PE.parse(data)
     # A large virtual extent in an untrusted header must not crowd out the other results.
-    if pe.image_size + REPORT_ROOM > min(output.left(), MAX_REGION):
+    if pe.image_size > min(output.left(), MAX_REGION) or not output.members_left():
         report["warnings"].append("The section map would exceed the output limit.")
         return
     recovered = {row["rva"]: row for row in report["recovered_sections"] if "path" in row}
@@ -768,7 +768,7 @@ def automatic_mergen(pe, allow_lift, packed_entry=False):
 
 def resource_payloads(items, stage):
     for item in items:
-        if item["format"] not in FINAL_FORMATS:
+        if item.get("path") and item["format"] not in FINAL_FORMATS:
             yield Payload(Path(item["path"]).name, f"resource {item['id']}", (stage / item["path"]).read_bytes())
 
 
@@ -825,7 +825,7 @@ def is_released_code(item, suspected=True):
         suspected or item.get("launch_uncertain") or not item["origin"].startswith(WRITTEN_TO))
 
 
-def fit_emulator_output(folder, payloads, artifacts, room, files, warnings, image_first=False):
+def fit_emulator_output(folder, payloads, artifacts, room, files, warnings, image_first=False, label="Emulator"):
     """Keep released programs first when the emulator used more than its share of the output.
 
     image_first says that the memory image is all there is of the unpacked program, so plain files come after it.
@@ -864,7 +864,9 @@ def fit_emulator_output(folder, payloads, artifacts, room, files, warnings, imag
             if name in paths:
                 paths[name]["retained"] = False
     if omitted:
-        warnings.append(f"Emulator files left out because of the output limit: {', '.join(omitted)}")
+        warnings.append(f"{label} files left out because of the output limit: {', '.join(omitted[:20])}" +
+                        (f" and {len(omitted) - 20} more" if len(omitted) > 20 else ""))
+    return bool(omitted)
 
 
 def program_name(stem, data):
@@ -874,15 +876,21 @@ def program_name(stem, data):
 
 def save_rebuilt(output, rebuilt, appended, warnings):
     """Save a rebuilt program with the data that followed the packed one, because the program may read it."""
+    omitted = 0
     if appended and len(rebuilt) + len(appended) > output.left():
+        omitted = len(appended)
         warnings.append(f"The rebuilt file does not include the {len(appended)} bytes that were appended to the packed "
                         "file, because of the output limit.")
         appended = b""
-    if len(rebuilt) > output.left():
-        warnings.append("The rebuilt file is larger than the output limit and was not saved.")
+    saved = output.save("images/" + program_name("rebuilt", rebuilt), bytes(rebuilt) + appended)
+    if not saved.get("path"):
+        warnings.append("The rebuilt file did not fit in the output limit and was not saved.")
         return None
-    return {**output.save("images/" + program_name("rebuilt", rebuilt), bytes(rebuilt) + appended),
-            **({"appended_size": len(appended)} if appended else {})}
+    if appended:
+        saved["appended_size"] = len(appended)
+    if omitted:
+        saved["appended_omitted"] = omitted
+    return saved
 
 
 def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False, allow_lift=True, found=None, start=None,
@@ -895,6 +903,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     start = start or Start.first(data, path.name)
     original, stage = PE.parse(data), output.folder
     _, appended = original.appended(data)
+    overlay_data, overlay_pe = data, original
     digest = sha256(data).hexdigest()
     warnings = []
     report = {
@@ -963,6 +972,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     vmp_record = backend_records.get("vmpunpack")
     if vmp_record is not None and vmp_record["status"] == "pending":
         vmp_record["input_sha256"] = digest
+        room, files = output.left(), output.members_left()
         try:
             if original.machine != 0x8664:
                 raise FormatError("vmpunpack expects a native x64 PE")
@@ -973,6 +983,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             vmp_record.update(status="failed", error=str(exc))
         else:
             vmp_record["status"] = "completed"
+            room -= len(lifted_image) if len(lifted_image) <= room else 0
+            files -= 1
+        fit_emulator_output(stage / "backends" / "vmpunpack", [], vmp_record.setdefault("artifacts", []),
+                            room, files, warnings, label="vmpunpack")
     vmp_recovered = lifted_image is not None
 
     # Fast static offline VMProtect raw LZMA1 section recovery before falling back to live emulation
@@ -1018,6 +1032,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     zero_filled = []
     u_rebuilt = None
     uni_dumped_payloads, started_files = [], []
+    source_overlay = None
     uni_record = backend_records.get("unicorn")
     if uni_record is not None and uni_record["status"] == "pending":
         uni_record["input_sha256"] = digest
@@ -1031,17 +1046,18 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             )
         except (FormatError, OSError) as exc:
             fault_details = getattr(exc, "details", {})
+            source_overlay = fault_details.get("source_overlay")
             if automatic and not fault_details.get("emulator_error"):
                 uni_record.update(status="no-results", reason=str(exc))
             else:
                 uni_record.update(status="failed", error=fault_details.get("emulator_error") or str(exc))
-            uni_record.update({k: v for k, v in fault_details.items() if v and k != "started_files"})
+            uni_record.update({k: v for k, v in fault_details.items() if v and k not in ("started_files", "source_overlay")})
             fit_emulator_output(uni_dir, [], uni_record.setdefault("artifacts", []), room, files, warnings)
         except RuntimeError as exc:
             uni_record.update(status="failed", error=str(exc))
             fit_emulator_output(uni_dir, [], uni_record.setdefault("artifacts", []), room, files, warnings)
         else:
-            same = reopened and u_oep == original.entry_rva and (
+            same = reopened and "source_overlay" not in u_extra and u_oep == original.entry_rva and (
                 u_rebuilt == data[:original.extent] or repeats_loaded_image(data, original, u_mapped))
             interrupted = u_rebuilt is None and not same and (uni_dir / "unpacked.bin").is_file()
             if same:
@@ -1058,6 +1074,9 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 if u_extra.get(k):
                     uni_record[k] = u_extra[k]
             uni_dumped_payloads, started_files = u_extra.get("dumped_payloads") or [], u_extra.get("started_files") or []
+            source_overlay = u_extra.get("source_overlay")
+            if source_overlay is not None:
+                appended = source_overlay
             for item in list(uni_dumped_payloads):
                 dumped = uni_dir / item["path"]
                 if item["kind"] != "pe" or not dumped.is_file():
@@ -1073,11 +1092,14 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                     dumped.unlink()
                     uni_dumped_payloads.remove(item)
             # The rebuilt program is in memory until save_rebuilt. Reserve its space before keeping lesser files.
-            if u_rebuilt is not None and len(u_rebuilt) <= room:
+            rebuilt_fits = u_rebuilt is not None and len(u_rebuilt) <= room and files > 0
+            if rebuilt_fits:
                 room -= len(u_rebuilt)
+                files -= 1
                 if len(appended) <= room:
                     room -= len(appended)
-            fit_emulator_output(uni_dir, uni_dumped_payloads, u_artifacts, room, files, warnings, interrupted)
+            fit_emulator_output(uni_dir, uni_dumped_payloads, u_artifacts, room, files, warnings,
+                                interrupted or u_rebuilt is not None and not rebuilt_fits)
             if not any(item.get("retained") is not False for item in uni_dumped_payloads):
                 if not uni_dumped_payloads:
                     uni_record.pop("dumped_payloads", None)
@@ -1093,7 +1115,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 warnings.append(f"The sample released more payloads than Peelback keeps. {u_extra['payloads_left_out']} "
                                 "of them were not saved.")
             if interrupted:
-                warnings.append("The emulator saved a memory image but did not finish rebuilding the program.")
+                warnings.append("The emulator did not finish rebuilding the program.")
                 report["rebuild_incomplete"] = True
             if u_rebuilt is not None or interrupted:
                 dump = uni_dir / "unpacked.bin"
@@ -1117,6 +1139,22 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 "captured_payload_bytes": network_report["captured_payload_bytes"],
             }
 
+    if source_overlay is not None:
+        appended = source_overlay
+        if original.certificate_size:
+            end = max([original.headers_size] + [s.raw_offset + s.raw_size for s in original.sections if s.raw_size])
+            prefix = bytearray(data[:end])
+            clear_mapped_certificate(prefix)
+            overlay_data = bytes(prefix) + appended
+            overlay_pe = PE.parse(overlay_data)
+        else:
+            overlay_data = data[:original.extent] + appended
+        payload_signs = unpack_triage.loader_signs(overlay_data, overlay_pe, original_imports)
+        if payload_signs:
+            report["loader_signs"] = payload_signs
+        else:
+            report.pop("loader_signs", None)
+
     if opts.dump:
         dump, dump_data = opts.dump, read_input(opts.dump)
     if dump_data is not None:
@@ -1136,7 +1174,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         if emu_recovered:
             recovered = [(region, emu_origin, blob) for region, _, blob in recovered]
             image_record = {"sha256": sha256(dump_data).hexdigest()}
-            if dump.is_file():
+            if (stage / f"backends/{emu_origin}/unpacked.bin").is_file():
                 image_record["path"] = f"backends/{emu_origin}/unpacked.bin"
         else:
             image_record = {"sha256": sha256(dump_data).hexdigest()}
@@ -1158,6 +1196,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                     report["rebuilt_pe"] = rebuilt_file
                     if unicorn_recovered and not uni_record.get("oep_reason"):
                         rebuilt_file["entry_unknown"] = True
+                else:
+                    report["rebuild_omitted"] = True
             except (FormatError, ValueError) as exc:
                 warnings.append(f"Could not write rebuilt PE: {exc}")
         if lifted_image is None and (auto_native or any(name in backend_records for name in ("mergen", "novmp"))):
@@ -1168,6 +1208,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         recovered = [(r, "raw-lzma1", r.data) for r in decoded]
         if decoded and original.image_size > min(output.left(), MAX_REGION):
             warnings.append("The image of this program is larger than the output limit and was not rebuilt.")
+            report["rebuild_omitted"] = True
         elif decoded:
             try:
                 mapped_img = bytearray(original.image_size)
@@ -1185,6 +1226,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                     report["rebuilt_pe"] = rebuilt_file
                     if not original.cli_rva and entry and entry.rva not in {r.rva for r in decoded}:
                         rebuilt_file["entry_unknown"] = True  # It still starts in the code of the packer.
+                else:
+                    report["rebuild_omitted"] = True
                 if lifted_image is None:
                     lifted_image = rebuilt_bytes
             except (FormatError, ValueError) as exc:
@@ -1226,6 +1269,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     for name, record in backend_records.items():
         if name in ("vmpunpack", "unicorn") or record["status"] != "pending":
             continue
+        room, files = output.left(), output.members_left()
+        if not room or not files:
+            record.update(status="skipped", reason="No room left for backend artifacts")
+            continue
         try:
             if name == "ilspy":
                 if not original.cli_rva:
@@ -1247,6 +1294,12 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             lift_backend(name, opts, lifted_image if lifted_image is not None else data, stage, record)
         except (FormatError, OSError) as exc:
             record.update(status="failed", error=str(exc))
+        finally:
+            omitted = fit_emulator_output(stage / "backends" / name, [], record.setdefault("artifacts", []),
+                                          room, files, warnings, label=name)
+            if omitted and record["status"] == "completed" and not any(
+                    item["name"] != "backend.log" for item in record["artifacts"]):
+                record.update(status="no-results", reason="Backend artifacts did not fit within the output limit")
 
     # The rebuilt file holds the same sections, so separate copies are only a convenience.
     for region, method, blob in recovered:
@@ -1258,7 +1311,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     sec_stats = unpack_triage.section_entropies(data, original)
     report["section_entropies"] = sec_stats
     report["packer_candidates"] = unpack_triage.packer_evidence(data, original)
-    report["fingerprints"] = unpack_triage.fingerprint_pe(data, original, regions, sec_stats)
+    report["fingerprints"] = unpack_triage.fingerprint_pe(overlay_data, overlay_pe, regions, sec_stats)
     try:
         imp_pe = PE.parse(lifted_image) if lifted_image is not None else original
         imp_blob = lifted_image if lifted_image is not None else data
@@ -1292,19 +1345,34 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     rich_hdr = unpack_triage.parse_rich_header(data)
     if rich_hdr:
         report["rich_header"] = rich_hdr
-    pe_res = unpack_triage.parse_pe_resources(data, original, stage=stage, limit=output.left())
+    pe_res = unpack_triage.parse_pe_resources(data, original, save=output.save)
     if pe_res:
         report["resources"] = pe_res
     if original.certificate_size:
         auth = unpack_triage.inspect_authenticode(data, original)
         if auth:
             report["authenticode"] = auth
-    wrappers = unpack_wrappers.inspect_pe_overlay(data, original, stage, warnings, output.left(), output.members_left())
+    wrappers = unpack_wrappers.inspect_pe_overlay(overlay_data, overlay_pe, stage, warnings, output.left(), output.members_left())
+    if "overlay" in wrappers and overlay_data is not data:
+        wrappers["overlay"]["source"] = "emulator restart"
     if wrappers:
         report["wrappers"] = wrappers
     if original.cli_rva:
-        dn_info = unpack_dotnet.inspect_dotnet(data, original, stage=stage, warnings=warnings,
-                                               limit=min(unpack_dotnet.MAX_RESOURCE_OUT, output.left()))
+        with tempfile.TemporaryDirectory(prefix="unpack-dotnet-") as scratch:
+            dn_info = unpack_dotnet.inspect_dotnet(data, original, stage=Path(scratch), warnings=warnings,
+                                                   limit=min(unpack_dotnet.MAX_RESOURCE_OUT, output.left()))
+            if dn_info:
+                saved = {}
+                for key in ("costura_extracted", "inflated", "embedded_images"):
+                    for item in dn_info[key]:
+                        relative = item.pop("path")
+                        if relative not in saved:
+                            saved[relative] = output.save(relative, (Path(scratch) / relative).read_bytes())
+                        if item["sha256"] == saved[relative]["sha256"]:
+                            item.update(saved[relative])
+                        else:
+                            item["retained"] = False
+                            warnings.append(f".NET resource {item['resource']} was not saved under its colliding file name.")
         if dn_info:
             report["dotnet"] = dn_info
         payload_signs = unpack_triage.managed_resource_signs(data, original, dn_info and dn_info["manifest_resources"])
@@ -1412,11 +1480,11 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         if appended and not archives:
             found += overlay_payloads(appended, wrappers["overlay"].get("path", ""), budget)
         found += [Payload(Path(item["path"]).name, "Costura resource", (stage / item["path"]).read_bytes())
-                  for item in (report.get("dotnet") or {}).get("costura_extracted") or ()]
+                  for item in (report.get("dotnet") or {}).get("costura_extracted") or () if item.get("path")]
         managed = report.get("dotnet") or {}
         found += [Payload(Path(item["path"]).name + ".dll", f".NET resource {item['resource']}, {item['method']}",
                           (stage / item["path"]).read_bytes())
-                  for item in (*(managed.get("inflated") or ()), *(managed.get("embedded_images") or ()))]
+                  for item in (*(managed.get("inflated") or ()), *(managed.get("embedded_images") or ())) if item.get("path")]
         found += embedded_payloads
         for item in report["gzip_resources"]:
             if "path" in item:
@@ -1451,17 +1519,17 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 kept = report["rebuilt_pe"]
                 found.append(Payload(program_name("rebuilt", program), REPACKED, program, "started",
                                      kept["path"] if kept["size"] == len(program) else None, start.of(program)))
-    if output.left_out:
-        warnings.append(f"Files left out because of the output limit: {output.left_out}")
     if budget.exhausted:
         warnings.append("The search for hidden executables reached its time or size limit. Some may be missing.")
 
-    report["annotations"] = unpack_triage.export_re_scripts(stage, report)
+    report["annotations"] = unpack_triage.export_re_scripts(stage, report, save=output.save)
+    if output.left_out:
+        warnings.append(f"Files left out because of the output limit: {output.left_out}")
     unrecovered = automatic and (protected_entry or needs_vmp_recovery) and dump_data is None and not restored
     released_code = dump_data is None and any(item.get("retained") is not False and is_released_code(item, suspected)
                                                for item in uni_dumped_payloads)
     payloads_omitted = any(item.get("retained") is False for item in uni_dumped_payloads)
-    incomplete = interrupted or (u_rebuilt is not None and "rebuilt_pe" not in report)
+    incomplete = interrupted or report.get("rebuild_omitted") or (report.get("rebuilt_pe") or {}).get("appended_omitted")
     report["status"] = ("payload-extracted" if released_code else
                         "partial" if report["sections_without_file_data"] or unrecovered or payloads_omitted or incomplete else
                         "sections-recovered" if restored or report.get("rebuilt_pe") else "inspected")
@@ -1508,8 +1576,9 @@ class LayerWalker:
         self.seen = {}
         self.starts = {}  # The ways in which each PE has been analyzed, by digest.
         self.remaining = MAX_INPUT
-        self.output_left = opts.max_output * 1024 * 1024
-        self.files_left = MAX_OUTPUT_FILES
+        room = opts.max_output * 1024 * 1024
+        self.output_left = room - min(REPORT_ROOM, room // 8)
+        self.files_left = MAX_OUTPUT_FILES - len(REPORT_FILES) - 3  # Session, scripts and integrity index.
         self.known = {}  # The payloads of each layer. A program that was unpacked from it may give them again.
         self.clock = EmulationTime(opts.time_limit, opts.recursive)
         self.nested_lifts = 0
@@ -1519,7 +1588,9 @@ class LayerWalker:
         deepest = entry["depth"] >= self.opts.max_depth
         payloads = [] if self.opts.recursive else None
         before = time.monotonic()
-        output = Output(folder, self.output_left, self.files_left)
+        room = self.output_left - min(REPORT_ROOM, self.output_left // 8) if nested else self.output_left
+        files = self.files_left - len(REPORT_FILES) if nested else self.files_left
+        output = Output(folder, room, files)
         report = recover_pe(data, Path(name), self.opts, output, self.clock, nested=nested,
                             reopened=entry.get("origin") == REPACKED, allow_lift=self.nested_lifts < MAX_NESTED_LIFTS, found=payloads,
                             start=start, depth_limited=deepest)
@@ -1532,10 +1603,12 @@ class LayerWalker:
         entry["status"] = "partial" if any(item["status"] == "failed" for item in attempted) else report["status"]
         if any(item.get("reason") == NOT_EMULATED for item in report.get("backends", ())):
             entry.update(reason=NOT_EMULATED, status="partial", not_emulated=True)
-        if (report.get("analysis_image") or {}).get("origin") == "unicorn":
+        if report.get("rebuilt_pe") or (report.get("analysis_image") or {}).get("origin") in ("unicorn", "vmpunpack"):
             entry["unpacked"] = True
         if report.get("still_packed"):
             entry["still_packed"] = True
+        if nested:
+            write_report(folder, report)
         sizes = [p.stat().st_size for p in folder.rglob("*") if p.is_file()]
         self.output_left -= sum(sizes)
         self.files_left -= len(sizes)
@@ -1558,6 +1631,9 @@ class LayerWalker:
                 if RUN_RANK[payload.run] > RUN_RANK[item.run] or payload.has_launch() and not item.payload.has_launch():
                     continue
                 if payload.data == item.payload.data:
+                    if payload.start and payload.start.launch.run and (not item.payload.start or
+                            payload.start.state() not in {way.state() for way in (item.payload.start, *item.payload.start.others)}):
+                        continue
                     return True
                 if payload.has_launch() or payload.origin.startswith(WRITTEN_TO):
                     continue
@@ -1642,10 +1718,11 @@ class LayerWalker:
             if same is None:
                 kept.append(item)
             else:
-                if (same.digest == digest and payload.origin.startswith(WRITTEN_TO) and
-                        RUN_RANK[item.run] > RUN_RANK[same.run]):
+                if (same.digest == digest and payload.origin != REPACKED and same.payload.origin != REPACKED and (
+                        RUN_RANK[item.run], payload.has_launch()) > (RUN_RANK[same.run], same.payload.has_launch())):
                     same.copies.append(copy_of(same))
-                    same.payload = payload
+                    same.payload = replace(payload, saved=payload.saved or same.payload.saved,
+                                           start=payload.start or same.payload.start)
                 elif same.digest == digest and payload.saved and not same.payload.saved:
                     same.payload = replace(same.payload, saved=payload.saved)
                 same.copies.extend(item.copies)
@@ -1664,8 +1741,7 @@ class LayerWalker:
 
         for item in sorted(kept, key=priority):
             payload = item.payload
-            if len(self.layers) >= MAX_LAYER_FILES or payload.saved is None and (
-                    self.files_left <= 0 or len(payload.data) > min(self.remaining, self.output_left)):
+            if len(self.layers) >= MAX_LAYER_FILES:
                 skipped += 1
                 continue
             saved = payload.saved
@@ -1674,6 +1750,8 @@ class LayerWalker:
             mapped = bool(payload.start and payload.start.launch.mapped_dll)
             entry = self.visit(payload.data, payload.name, parent["id"], parent["depth"] + 1, origin=payload.origin,
                                run=item.run, saved=saved, start=payload.start, member_only=mapped)
+            if entry.get("reason") == LAYER_LIMIT:
+                skipped += 1
             if mapped:
                 entry["mapped_dll"] = True
             if item.copies:
@@ -1686,11 +1764,16 @@ class LayerWalker:
         """Drop the newest layer, an unpacked program that its parent already holds as the final result."""
         self.layers.pop()
         self.output_left, self.files_left = output_left, files_left
-        if self.seen[entry["sha256"]] is not entry:
-            return
-        del self.seen[entry["sha256"]]
-        self.starts.pop(entry["sha256"], None)
-        if entry["path"].startswith("layers/"):  # Otherwise it is the file of its parent.
+        digest = entry["sha256"]
+        if self.seen.get(digest) is entry:
+            prior = next((item for item in self.layers if item["sha256"] == digest), None)
+            if prior is None:
+                del self.seen[digest]
+            else:
+                self.seen[digest] = prior
+        if digest in self.starts:
+            self.starts[digest] = {state: item for state, item in self.starts[digest].items() if item is not entry}
+        if entry.get("path", "").startswith(f"layers/{entry['id']:04d}-"):
             (self.stage / entry["path"]).unlink()
             self.output_left += entry["size"]
             self.files_left += 1
@@ -1699,8 +1782,8 @@ class LayerWalker:
     def analyze_pe(self, entry, data, name, start=None):
         layer_id = entry["id"]
         before = self.output_left, self.files_left
-        if self.opts.recursive and (time.monotonic() >= self.clock.deadline or self.output_left <= 0 or
-                                    self.files_left < FILES_PER_REPORT):
+        if (self.opts.recursive and time.monotonic() >= self.clock.deadline or self.output_left <= 0 or
+                self.files_left < len(REPORT_FILES)):
             if entry.get("origin") == REPACKED:
                 self.forget(entry, *before)
                 self.warnings.append(f"The time or output limit was reached before the unpacked {name} could be opened "
@@ -1713,6 +1796,7 @@ class LayerWalker:
         try:
             report = self.visit_pe(entry, data, name, folder, start=start)
         except FormatError as exc:
+            shutil.rmtree(folder)
             entry.update(status="invalid", reason=str(exc))
             return
         if (entry.get("origin") == REPACKED and not entry.get("unpacked") and
@@ -1728,11 +1812,8 @@ class LayerWalker:
             entry["result"] = {**report["rebuilt_pe"], "path": f"pe/{layer_id:04d}/{report['rebuilt_pe']['path']}"}
         elif report.get("rebuild_incomplete"):
             entry.update(status="partial", reason="The emulator did not finish rebuilding the program")
-        elif entry.get("unpacked"):
-            entry.update(status="extracted", reason="The unpacked program did not fit in the output limit")
-        write_report(folder, report)
-        self.output_left -= sum((folder / name).stat().st_size for name in REPORT_FILES)
-        self.files_left -= len(REPORT_FILES)
+        elif report.get("rebuild_omitted"):
+            entry.update(status="extracted", reason=REBUILD_LIMIT)
 
     def archive_children(self, outputs, parent, depth, kind):
         """Collect siblings within the extraction limits before starting any program."""
@@ -1791,21 +1872,26 @@ class LayerWalker:
                 entry["dll"] = True
         self.layers.append(entry)
         prior = self.seen.get(digest)
+        if prior and prior.get("path"):
+            saved = prior["path"]
+        if parent is not None and saved is None and (self.files_left <= 0 or len(data) > min(self.remaining, self.output_left)):
+            entry.update(status="partial", retained=False, reason=LAYER_LIMIT)
+            return entry
         # A program can do something else when it gets other arguments or finds other files.
         archive_member = parent is not None and (self.layers[parent]["format"] in ARCHIVE_FORMATS or
                                                  origin in ("file in the PyInstaller archive", "file in the ASAR archive"))
-        states = {way.state() for way in (start, *start.others)} if start and (start.launch.run or archive_member) else {None}
-        analyzed = self.starts.setdefault(digest, set())
-        if prior is not None and (states <= analyzed | {None} or kind not in ("pe", "upx") or len(analyzed) >= MAX_STARTS):
-            entry.update(status="duplicate", duplicate_of=prior["id"])
-            if "path" in prior:
-                entry["path"] = prior["path"]
-            return entry
-        analyzed |= states
-        if prior is None:
-            self.seen[digest] = entry
-        else:
-            saved = prior.get("path", "")
+        states = [way.state() for way in (start, *start.others)] if start and (start.launch.run or archive_member) else [None]
+        analyzed = self.starts.setdefault(digest, {})
+        reused = next((analyzed[state] for state in states if state in analyzed), None)
+        use_prior = member_only or kind not in ("pe", "upx") or len(analyzed) >= MAX_STARTS
+        if prior is not None and (use_prior or states == [None] and analyzed):
+            reused = reused or next(iter(analyzed.values()), prior)
+        if reused is not None and not member_only and reused.get("depth_limit") and depth < reused["depth"]:
+            reused = None  # Open it again when there is room to follow what came out of it.
+        if reused is not None and (use_prior or all(state is None or state in analyzed for state in states)):
+            entry.update(status="duplicate", duplicate_of=reused["id"])
+        elif not member_only:
+            analyzed.update(dict.fromkeys(states, entry))
         if saved:
             entry["path"] = saved
         elif saved is not None:
@@ -1817,7 +1903,11 @@ class LayerWalker:
             self.remaining -= len(data)
             self.output_left -= len(data)
             self.files_left -= 1
+        if prior is None or "path" not in prior and "path" in entry:
+            self.seen[digest] = entry
 
+        if "duplicate_of" in entry:
+            return entry
         if member_only:
             # A framework bundle can contain hundreds of libraries. Preserve each
             # member as data without dispatching a separate analysis for every DLL.
@@ -1897,35 +1987,55 @@ class LayerWalker:
         def runs(item):
             return "executable" in original(item) and original(item)["status"] != "invalid"
 
-        children, has_program = {}, set()
-        for item in reversed(self.layers):
-            if "path" in item or item["id"] in children:
-                children.setdefault(item["parent"], []).append(item)
-                if runs(item) or item["id"] in has_program:
-                    has_program.add(item["id"])
-                    has_program.add(item["parent"])
+        def evidence(item):
+            return RUN_RANK[item.get("run")], bool(item.get("launch_uncertain"))
 
-        layer, program, seen, uncertainty = self.layers[0], None, set(), {}
-        while layer["id"] not in seen:
+        def unique(items):
+            choices = {}
+            for item in items:
+                key = original(item)["id"]
+                if key not in choices or evidence(item) > evidence(choices[key]):
+                    choices[key] = item
+            return sorted(choices.values(), key=lambda item: item["id"])
+
+        def contains_program(item):
+            pending, checked = [item], set()
+            while pending:
+                child = pending.pop()
+                if runs(child):
+                    return True
+                key = original(child)["id"]
+                if key not in checked:
+                    checked.add(key)
+                    pending.extend(children.get(key, ()))
+            return False
+
+        children = {}
+        for item in self.layers:
+            children.setdefault(item["parent"], []).append(item)
+
+        selected, program, seen, uncertainty = self.layers[0], None, set(), {}
+        while (layer := original(selected))["id"] not in seen:
             seen.add(layer["id"])
-            if runs(layer) and (layer["id"] == 0 or "path" in layer):
-                program = layer
-            inside = list(reversed(children.get(layer["id"], ())))
+            if runs(selected) and (selected["id"] == 0 or "path" in selected):
+                program = selected
+            inside = [item for item in children.get(layer["id"], ()) if "path" in item or original(item)["id"] in children]
             if layer["format"] != "pe":
-                branches = [item for item in inside if item["id"] in has_program]
+                inside = unique(inside)
+                branches = [item for item in inside if contains_program(item)]
                 if layer["format"] == "dotnet-bundle":
                     branches = [item for item in branches if "pe_report" in original(item) or
                                 original(item).get("reason") == NOT_ANALYZED]
                 following = inside[0] if len(inside) == 1 else branches[0] if len(branches) == 1 else None
             else:
-                archives = [item for item in inside if item["id"] in has_program and (
+                archives = unique(item for item in inside if (
                     item.get("origin") in ("file in the PyInstaller archive", "file in the ASAR archive") or
                     item["format"] in ARCHIVE_FORMATS and
-                    item.get("origin") in ("archive appended to the file", "data appended to the file"))]
+                    item.get("origin") in ("archive appended to the file", "data appended to the file")) and contains_program(item))
                 # Programs in another format, such as UPX, count too. Their contents come next.
                 inside = [item for item in inside if runs(item) or item["format"] in ARCHIVE_FORMATS and
-                          item["id"] in has_program and item.get("run") in ("started", "scheduled")]
-                if layer.get("origin") == REPACKED:
+                          item.get("run") in ("started", "scheduled") and contains_program(item)]
+                if selected.get("origin") == REPACKED:
                     # An unpacked program is a result by itself. Only leave it for what it was seen to start.
                     inside = [item for item in inside if item.get("run") == "started"]
                 libraries = [item for item in inside if original(item).get("dll") or item.get("mapped_dll")]
@@ -1942,23 +2052,21 @@ class LayerWalker:
                 else:
                     inside = [item for item in inside if not item.get("mapped_dll")]
                 following = next((item for item in inside if item.get("origin") == REPACKED), None)
+                inside = unique(inside)
                 observed = [item for item in inside if item.get("run") == "started"]
                 if following is None and (observed or layer["status"] == "payload-extracted" and inside):
                     # Follow what the loader was seen to start. Anything else it carries can be a decoy.
-                    def evidence(item):
-                        return RUN_RANK[item.get("run")], bool(item.get("launch_uncertain"))
-
                     following = max(inside, key=evidence)
                     rivals = [item for item in inside if evidence(item) == evidence(following)]
                     if len(rivals) > 1 and not uncertainty:
-                        uncertainty = {"uncertain": True, "uncertain_layer": layer["id"]}
+                        uncertainty = {"uncertain": True, "uncertain_layer": selected["id"]}
                         if following.get("run"):
                             uncertainty["uncertain_run"] = following["run"]
-                if following is None and layer.get("origin") != REPACKED and not layer.get("unpacked") and len(archives) == 1:
+                if following is None and selected.get("origin") != REPACKED and not layer.get("unpacked") and len(archives) == 1:
                     following = archives[0]
             if following is None:
                 break
-            layer = original(following)
+            selected = following
         else:
             return None  # The files contain each other.
         if program is None or program["id"] == 0:
@@ -1967,13 +2075,16 @@ class LayerWalker:
         for item in reversed(self.layers):
             if item.get("depth_limit") or item["id"] in limited:
                 limited.update((item["id"], item["parent"]))
-        packed = program.get("still_packed") or program["status"] == "blocked"
-        return {"layer": program["id"], "status": program["status"],
-                **({"dll": True} if program.get("dll") or program.get("mapped_dll") else {}),
+        analysis = original(program)
+        packed = analysis.get("still_packed") or analysis["status"] == "blocked"
+        return {"layer": program["id"], "status": analysis["status"],
+                **({"analysis_layer": analysis["id"]} if analysis is not program else {}),
+                **({"dll": True} if analysis.get("dll") or program.get("mapped_dll") else {}),
                 **uncertainty, **({"still_packed": True} if packed else {}),
-                **({"depth_limit": True} if program["id"] in limited else {}),
-                **({"not_emulated": True} if program.get("not_emulated") else {}),
-                **(program.get("result") or {key: program[key] for key in ("path", "size", "sha256")})}
+                **({"depth_limit": True} if program["id"] in limited or analysis["id"] in limited else {}),
+                **({"not_emulated": True} if analysis.get("not_emulated") else {}),
+                **(analysis.get("result") or {key: program[key] for key in ("path", "size", "sha256")}),
+                **({"reason": analysis["reason"]} if analysis.get("reason") else {})}
 
     def report(self):
         incomplete = {"unsupported", "partial", "invalid", "blocked"}
@@ -2002,7 +2113,7 @@ class LayerWalker:
         final = self.final_result()
         # The one file that came out needs no second mention, unless there is more to say about it.
         if final and (final["path"] != result.get("extraction", {}).get("path") or
-                      final.get("still_packed") or final.get("depth_limit") or final["status"] == "partial"):
+                      final.get("still_packed") or final.get("depth_limit") or final.get("reason") or final["status"] == "partial"):
             result["final_result"] = final
         return result
 
@@ -2016,10 +2127,12 @@ def analyze(data, path, kind, forced, opts, stage, password):
             return walker.report()
         walker.layers.clear()
         walker.seen.clear()
+        walker.starts.clear()
     entry = {"id": 0, "parent": None, "depth": 0, "name": path.name, "format": "pe", "size": len(data),
              "sha256": sha256(data).hexdigest()}
     walker.layers.append(entry)
     walker.seen[entry["sha256"]] = entry
+    walker.starts[entry["sha256"]] = {None: entry}
     try:
         report = walker.visit_pe(entry, data, path, stage, nested=False)
     except FormatError as exc:
@@ -2028,7 +2141,8 @@ def analyze(data, path, kind, forced, opts, stage, password):
         return {"format": "pe", "input": {key: entry[key] for key in ("name", "size", "sha256")}, "status": "invalid",
                 "error": str(exc), "warnings": walker.warnings}
     report["warnings"] += walker.warnings
-    save_partial_sections(Output(stage, opts.max_output * 1024 * 1024, MAX_OUTPUT_FILES), data, report)
+    save_partial_sections(Output(stage, folder_size(stage) + walker.output_left,
+                                sum(1 for p in stage.rglob("*") if p.is_file()) + walker.files_left), data, report)
     if len(walker.layers) > 1:
         report["layers"] = walker.layers
         final = walker.final_result()

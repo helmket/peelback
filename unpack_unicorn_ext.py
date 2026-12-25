@@ -245,10 +245,9 @@ class PayloadJournal:
                     size += row["size"]
                     kept[row["sha256"]] = row
             if digest not in kept:
-                self.missed += 1
-                changed = True
-                continue
-            if old is None:
+                # An omitted replacement still invalidates the previous contents at its path.
+                kept = {key: rows[key] for key in self.items if key in rows}
+            elif old is None:
                 atomic_write(self.folder / item["path"], blob)
             removed = [row for key, row in self.items.items() if key not in kept]
             self.items, self.missed = kept, self.missed + len(rows) - len(kept)
@@ -324,7 +323,7 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
             except Exception:
                 continue
         known = False
-        hit = next((va for va in exec_hits if base <= va < base + size), None)
+        hit = block.start if block.start is not None else next((va for va in exec_hits if base <= va < base + size), None)
         for offset, blob, layout in find_pes(raw, address=base):
             known = True
             started = block.start is not None and base + offset <= block.start < base + offset + len(blob)
@@ -345,7 +344,9 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
             known = True
             add(raw[damaged:max(len(trimmed), damaged + 0x200)], base + damaged, "pe", "damaged PE headers in memory")
         if not known and hit is not None and len(trimmed) >= 8:
-            add(trimmed, hit, "shellcode", "executed memory")
+            ran = block.start is not None and base <= hit < base + len(trimmed)
+            origin = "executed memory" if ran else "contents from a previously executed address"
+            add(trimmed, hit, "shellcode", origin, ran)
     for label, base, size, initial in others:
         try:
             raw = bytes(mu.mem_read(base, min(size, 4 * MAX_REGION)))

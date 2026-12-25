@@ -69,6 +69,20 @@ def references(report):
     for item in (report.get("resources") or {}).get("rcdata", ()):
         if item.get("path"):
             yield item
+    manifest = (report.get("resources") or {}).get("manifest") or {}
+    if manifest.get("path") and manifest.get("sha256"):
+        yield manifest
+    for layer in report.get("layers", ()):
+        if (result := layer.get("result")) and result.get("path") and result.get("retained") is not False:
+            yield result
+    overlay = (report.get("wrappers") or {}).get("overlay") or {}
+    if overlay.get("path"):
+        yield overlay
+    managed = report.get("dotnet") or {}
+    for key in ("costura_extracted", "inflated", "embedded_images"):
+        for item in managed.get(key, ()):
+            if item.get("path") and item.get("retained") is not False:
+                yield item
     for backend in report.get("backends", ()):
         if backend.get("backend") == "unicorn":
             for item in backend.get("dumped_payloads", ()):

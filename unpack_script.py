@@ -2,6 +2,7 @@
 
 import ast
 import base64
+from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from io import BytesIO
 from itertools import chain, islice
@@ -59,9 +60,10 @@ FILE_VERBS = {"copy": "copy", "xcopy": "copy", "move": "move", "ren": "rename", 
 MODELED_TOOLS = {"cmd", "powershell", "pwsh", "certutil"}
 PS_FILES = {alias: verb for verb, aliases in {
     "copy": "copy-item copy cp cpi", "move": "move-item move mv mi", "rename": "rename-item ren rni",
-    "delete": "remove-item del erase rd ri rm rmdir"}.items() for alias in aliases.split()}
+    "delete": "remove-item del erase rd ri rm rmdir", "mkdir": "md mkdir", "new": "new-item ni",
+    "write": "set-content sc out-file", "append": "add-content ac"}.items() for alias in aliases.split()}
 PS_FILE_METHOD = re.compile(r"\[(?:system\.)?io\.file\]\s*::\s*(copy|move|delete|writeallbytes|writealltext)\s*(?=\()", re.I)
-SCRIPT_CALLS = re.compile(SCRIPT_STARTS.pattern + r"|\.(copy|move|delete)file\b", re.I)
+SCRIPT_CALLS = re.compile(SCRIPT_STARTS.pattern + r"|\.(copy|move|delete|create)(file|folder)\b", re.I)
 PS_VARIABLE = re.compile(r"\$(?:\{(env:\w+)\}|(env:\w+|\w+))", re.I)
 # A method that starts a program: of WScript.Shell, Shell.Application, WMI and .NET.
 PS_METHOD = re.compile(r"(?:\.(run|exec|shellexecute|create|start)|::(start))\s*(?=\()", re.I)
@@ -136,10 +138,12 @@ class World:
     """What scripts and command lines find around them. Each answer may be None for not known."""
 
     def __init__(self, expand=str, exists=lambda _: None, glob=lambda _: None, directory=lambda _: None,
-                 read=lambda _: None, write=lambda path, data: False):
+                 read=lambda _: None, write=lambda path, data: False, tree=lambda _: ()):
         self.expand, self.exists, self.glob, self.directory = expand, exists, glob, directory
         self.read, self.write = read, write
+        self.tree = tree
         self.files, self.files_known = {}, True
+        self.subtrees, self.patterns = {}, {}
         self.write_room = MAX_WRITES
         self.work = MAX_WORK  # What all scripts of one launch have left together.
         self.cuts = 0
@@ -167,7 +171,66 @@ class World:
 
     def state(self, path, default=True, directory=False):
         """File facts are absent (False), possible (None), readable (True) or 'changed'."""
-        return self.files.get((path.casefold(), directory), default if self.files_known else None)
+        path = path.casefold()
+        if (path, directory) in self.files:
+            return self.files[path, directory]
+        if not self.subtrees and not self.patterns:
+            return default if self.files_known else None
+        parent, name = ntpath.split(path)
+        if any(fnmatchcase(name, mask) for mask in self.patterns.get(parent, ())):
+            return None
+        while parent != path:
+            if parent in self.subtrees:
+                return self.subtrees[parent]
+            path, parent = parent, ntpath.dirname(parent)
+        return default if self.files_known else None
+
+    def affect(self, path, state=None, tree=False):
+        """Invalidate only the names a mutation can reach."""
+        if not path:
+            self.files.clear()
+            self.subtrees.clear()
+            self.patterns.clear()
+            self.files_known = False
+            return
+        key = path.casefold()
+        pattern = "*" in key or "?" in key
+        if (tree or pattern) and not self.spend(len(self.files) + len(self.subtrees) + len(self.patterns)):
+            return
+        if tree:
+            prefix = key.rstrip("\\") + "\\"
+            for facts in (self.files, self.subtrees, self.patterns):
+                for name in list(facts):
+                    if (name[0] if isinstance(name, tuple) else name).startswith(prefix):
+                        del facts[name]
+            self.files[key, True] = self.subtrees[key] = state
+        elif pattern:
+            parent, mask = ntpath.split(key)
+            mask = "*" if mask == "*.*" else mask
+            masks = self.patterns.setdefault(parent, set())
+            masks.add(mask)
+            if len(masks) > MAX_MENTIONS:
+                self.patterns[parent] = {"*"}
+                mask = "*"
+            for name, directory in list(self.files):
+                folder, base = ntpath.split(name)
+                if folder == parent and fnmatchcase(base, mask):
+                    del self.files[name, directory]
+        else:
+            self.files[key, False] = state
+
+    @contextmanager
+    def forecasting(self, scheduled):
+        if not scheduled or not self.active:
+            yield
+            return
+        facts = self.files.copy(), self.subtrees.copy(), {path: masks.copy() for path, masks in self.patterns.items()}, self.files_known
+        self.active = False
+        try:
+            yield
+        finally:
+            self.files, self.subtrees, self.patterns, self.files_known = facts
+            self.active = True
 
 
 class _Unknown(Exception):
@@ -385,6 +448,8 @@ class _Value:
         name = name.casefold()
         if name == "psscriptroot" and self.shell.path:
             return ntpath.dirname(self.shell.path)
+        if name == "pwd" and self.shell.cwd:
+            return self.shell.cwd
         value = {"null": "", "true": True, "false": False}.get(name, self.shell.names.get("$" + name))
         if value is None:
             raise _Unknown
@@ -661,10 +726,17 @@ class _Shell:
             matches = self.glob(path)
             return None if matches is None else bool(matches)
         state = self.world.state(path, "disk", directory)
+        if not directory and state == "disk":
+            state = self.world.state(path, "disk", True)
         return ((self.world.directory if directory else self.world.exists)(path) if state == "disk"
                 else None if state is None else bool(state))
 
-    def glob(self, path, deleting=False):
+    def parent(self, path):
+        folder = ntpath.dirname(path)
+        default = folder.casefold() == (self.cwd or "").casefold() or self.world.directory(folder) or None
+        return self.world.state(folder, default, directory=True)
+
+    def glob(self, path, deleting=False, directories=False):
         absolute = shell_path(path, self.cwd)
         if absolute is None or not self.world.files_known or not self.world.spend(len(self.world.files)):
             return None
@@ -672,15 +744,20 @@ class _Shell:
         pattern = ntpath.basename(absolute.casefold())
         if pattern == "*.*":
             pattern = "*"
+        folder = ntpath.dirname(absolute.casefold())
+        if directories and matches is not None:
+            matches += tuple(name for name, directory in self.entries(folder) if directory and ntpath.dirname(name.casefold()) == folder
+                             and fnmatchcase(ntpath.basename(name).casefold(), pattern))
         # Add what the script made since then and leave out what it deleted.
         changed = {name: there for (name, directory), there in self.world.files.items()
-                   if not directory and ntpath.dirname(name) == ntpath.dirname(absolute.casefold())
+                   if (directories or not directory) and ntpath.dirname(name) == folder
                    and fnmatchcase(ntpath.basename(name), pattern)}
-        if changed and matches is not None:
-            if None in changed.values() and not deleting:
-                return None
+        if matches is not None:
             seen = {item.strip('"').casefold(): item for item in matches}
-            kept = tuple(item for name, item in seen.items() if changed.get(name) is not False)
+            facts = {name: self.world.state(name, directory=directories and self.exists(name, directory=True) is True) for name in seen}
+            if (None in changed.values() or None in facts.values()) and not deleting:
+                return None
+            kept = tuple(item for name, item in seen.items() if facts[name] is not False)
             matches = kept + tuple(f'"{name}"' if " " in name else name for name, there in changed.items()
                                    if name not in seen and there is not False)
         if not ntpath.dirname(path.strip('"')) and matches is not None:
@@ -694,17 +771,16 @@ class _Shell:
     def write_file(self, path, chunks, doubtful, append=False):
         """Set the overlay even if the file's bytes cannot be saved."""
         world = self.world
-        if not world.active:
-            return None
         if path and path.strip('"').startswith("\\\\"):
             return None
-        doubtful = doubtful or self.doubtful
-        path = shell_path(path, self.cwd) if path is not None else None
-        if not path or "*" in path or "?" in path:
-            world.files.clear()
-            world.files_known = False
+        doubtful = doubtful or self.doubtful or not world.active
+        absolute = shell_path(path, self.cwd) if path is not None else None
+        if not absolute or "*" in absolute or "?" in absolute:
+            folder = shell_path(ntpath.dirname(path.strip('"')), self.cwd) if path else None
+            world.affect(absolute or folder, tree=not absolute and bool(folder))
             return None
-        parent = self.exists(ntpath.dirname(path) or ".", directory=True)
+        path = absolute
+        parent = self.parent(path)
         if parent is False or self.exists(path, directory=True) is True:
             return False
         state = None
@@ -725,38 +801,77 @@ class _Shell:
                 world.write_room -= size
                 if world.write(path, b"".join(parts)):
                     state = True
-        world.files[path.casefold(), False] = state
+        world.affect(path, state)
         return True if state is not None else None
 
-    def change_files(self, verb, paths, doubtful, *, wildcard=True, folder=True, replace=True, join=False, ascii_copy=None):
-        """Apply copy, move, rename or delete after the language has bound its operands."""
-        if not self.world.active:
+    def mkdir(self, path, doubtful, force=False):
+        path = shell_path(path, self.cwd) if path else None
+        if not path:
             return None
+        if self.exists(path, directory=True) is True or path == self.cwd:
+            return force
+        missing = []
+        while self.exists(path, directory=True) is not True and path != self.cwd:
+            if self.exists(path) is True:
+                return False
+            missing.append(path.casefold())
+            parent = ntpath.dirname(path)
+            if parent == path:
+                return None
+            path = parent
+        state = None if doubtful or self.doubtful or not self.world.active else True
+        self.world.files.update(((key, True), state) for key in missing)
+        return state
+
+    def change_files(self, verb, paths, doubtful, *, wildcard=True, folder=True, replace=True, join=False, ascii_copy=None,
+                     directories=False, recurse=False, xcopy=False):
+        """Apply copy, move, rename or delete after the language has bound its operands."""
+        doubtful = doubtful or not self.world.active
         if len(paths) < (1 if verb == "delete" else 2):
             return False
         sources, target = (paths, None) if verb == "delete" else (paths[:-1], paths[-1])
         absolute, unknown = [], False
+        guard = doubtful or self.doubtful
         for source in sources:
             path = shell_path(source, self.cwd) if isinstance(source, str) else None
             if verb == "delete" and isinstance(source, str) and source.strip('"').startswith("\\\\"):
                 continue
             if path and ("*" in path or "?" in path):
-                items = self.glob(path, deleting=verb == "delete") if wildcard else ()
+                if wildcard and recurse and (xcopy or verb == "delete"):
+                    root, mask = ntpath.split(path)
+                    if xcopy:
+                        destination = shell_path(target, self.cwd)
+                        return self.transfer_tree(verb, root, destination, guard, True, mask)
+                    items = (child for child, directory in self.entries(root)
+                             if not directory and fnmatchcase(ntpath.basename(child).casefold(), mask.casefold()))
+                else:
+                    items = self.glob(path, deleting=verb == "delete", directories=directories) if wildcard else ()
                 unknown |= items is None
+                if verb == "delete" and items is None:
+                    self.world.affect(path)
                 absolute.extend(item.strip('"') for item in items or ())
             elif path:
                 absolute.append(path)
             else:
                 unknown = True
+                if verb == "delete":
+                    parent = shell_path(ntpath.dirname(source.strip('"')), self.cwd) if isinstance(source, str) else None
+                    self.world.affect(parent, tree=bool(parent))
         if not self.world.spend(sum(len(path) + 16 for path in absolute)):
             return None
         if verb == "delete":
-            if unknown:
-                self.world.files.clear()
-                self.world.files_known = False
             for path in absolute:
-                if self.exists(path, directory=True) is not True and self.exists(path) is not False:
-                    self.world.files[path.casefold(), False] = None if doubtful or self.doubtful else False
+                if self.exists(path, directory=True) is True:
+                    if directories:
+                        if not recurse and any(self.entries(path)):
+                            return False
+                        self.world.affect(path, None if guard else False, tree=True)
+                    else:
+                        for child, directory in self.entries(path):
+                            if not directory and (recurse or ntpath.dirname(child).casefold() == path.casefold()):
+                                self.world.affect(child, None if guard else False)
+                else:
+                    self.world.affect(path, None if guard else False)
             return None if unknown else True
         if not absolute and not unknown:
             return False
@@ -764,7 +879,10 @@ class _Shell:
             return self.write_file(None, (), doubtful)
         concatenate = verb == "concat"
         destination = shell_path(target, self.cwd)
-        to_folder = folder and destination and (target.endswith(("\\", "/")) or self.exists(destination, directory=True))
+        explicit_folder = target.endswith(("\\", "/"))
+        to_folder = folder and destination and (explicit_folder or self.exists(destination, directory=True))
+        if xcopy and to_folder and not unknown and self.mkdir(destination, guard, force=True) is False:
+            return False
         concatenate |= join and not to_folder and len(absolute) > 1
         groups = [absolute] if concatenate or unknown else [[path] for path in absolute]
         if len(groups) > 1 and verb != "rename" and not to_folder:
@@ -775,33 +893,77 @@ class _Shell:
             path = destination
             if verb == "rename" and source:
                 name = target
+                if ntpath.dirname(name):
+                    result.append(False)
+                    continue
                 if wildcard and ("*" in name or "?" in name):
                     parts = ntpath.basename(source).split(".", 1)
                     mask = name.split(".", 1)
                     name = ".".join("".join(part[index:] if char == "*" else part[index:index + 1] if char == "?" else char
                                             for index, char in enumerate(pattern))
                                     for pattern, part in zip(mask, (*parts, "")))
-                path = shell_path(name, ntpath.dirname(source)) if not ntpath.dirname(name) else None
-            if to_folder and verb != "rename":
+                path = shell_path(name, ntpath.dirname(source))
+            source_dir = source and self.exists(source, directory=True) is True
+            if to_folder and verb != "rename" and not (xcopy and source_dir):
                 path = ntpath.join(destination, ntpath.basename(source)) if source and not unknown else None
                 if path and concatenate:
                     path = None
+                if not path and unknown:
+                    self.world.affect(ntpath.join(destination, "*"))
+                    return None
             known = [self.exists(item) for item in sources]
-            occupied = self.exists(path) if not replace else False
-            if (False in known or occupied is True or not concatenate and source and path and source.casefold() == path.casefold()
+            occupied = self.exists(path) if replace is not True else False
+            if (False in known or occupied is True and replace is False
+                    or not concatenate and source and path and source.casefold() == path.casefold()
                     or not concatenate and len(sources) > 1):
                 result.append(False)
                 continue
-            guard = doubtful or unknown or None in known or occupied is None
+            guard = doubtful or self.doubtful or unknown or None in known or occupied is None or replace is None and occupied is True
+            if source_dir:
+                result.append(self.transfer_tree(verb, source, path, guard, recurse) if directories else False)
+                continue
             chunks = (self.read_file(item) for item in sources)
             if ascii_copy or ascii_copy is None and concatenate:
                 chunks = chain((data.split(b"\x1a", 1)[0] if data is not None else None for data in chunks), (b"\x1a",))
-            success = self.write_file(path, chunks, guard)
+            success = self.write_file(path or target, chunks, guard)
             if verb in ("move", "rename") and success is not False:
                 for item in sources:
-                    self.world.files[item.casefold(), False] = False if success and not guard else None
+                    self.world.affect(item, False if success and not guard else None)
             result.append(success)
         return None if None in result else all(result)
+
+    def entries(self, root):
+        prefix = root.casefold().rstrip("\\") + "\\"
+        paths = {(name.casefold(), directory): name for name, directory in self.world.tree(root)}
+        if self.world.spend(len(self.world.files)):
+            paths.update({(name, directory): name for name, directory in self.world.files if name.startswith(prefix)})
+        return ((name, directory) for (key, directory), name in paths.items()
+                if self.world.state(key, directory=directory) is not False)
+
+    def transfer_tree(self, verb, source, target, doubtful, recurse, mask="*"):
+        if not target or target.casefold() == source.casefold() or target.casefold().startswith(source.casefold().rstrip("\\") + "\\"):
+            return False
+        if self.parent(target) is not True or doubtful:
+            self.world.affect(target, tree=True)
+            if verb in ("move", "rename"):
+                self.world.affect(source, tree=True)
+            return None
+        before = self.world.cuts
+        entries = sorted(self.world.limit(self.entries(source), MAX_TOKENS)) if recurse or verb != "copy" else ()
+        if self.mkdir(target, False, force=verb == "copy") is False:
+            return False
+        if self.world.cuts != before:
+            self.world.affect(target, tree=True)
+        certain = self.world.cuts == before
+        for name, directory in entries:
+            path = ntpath.join(target, ntpath.relpath(name, source))
+            if directory:
+                self.mkdir(path, False, force=True)
+            elif fnmatchcase(ntpath.basename(name).casefold(), mask.casefold()):
+                certain &= self.write_file(path, (self.read_file(name),), False) is True
+        if verb in ("move", "rename"):
+            self.world.affect(source, False if certain else None, tree=True)
+        return True if certain else None
 
     def location(self, path, doubtful, push=False, pop=False):
         target = self.locations[-1] if pop and self.locations else shell_path(path, self.cwd)
@@ -1011,7 +1173,7 @@ class _Shell:
                     failed |= (self.exists(ntpath.dirname(target) or ".", directory=True) is False
                                or self.exists(target, directory=True) is True)
                 else:
-                    self.write_file(None, (), doubtful)
+                    self.write_file(name, (), doubtful)
             elif channel in (None, "1"):
                 failed |= self.write_file(name, (b"",), doubtful, mode == ">>") is False
             else:
@@ -1298,7 +1460,9 @@ class _Shell:
     def _batch_files(self, verb, rest, doubtful):
         # Batch quotes don't escape a backslash at the end of a folder name.
         pattern = r'"[^"]*"|\+|[^\s"+]+' if verb == "copy" else r'"[^"]*"|[^\s"]+'
-        args = [arg.strip('"') for arg in re.findall(pattern, rest) if not arg.startswith("/")
+        tokens = re.findall(pattern, rest)
+        options = {arg.casefold() for arg in tokens if arg.startswith("/")}
+        args = [arg.strip('"') for arg in tokens if not arg.startswith("/")
                 and not (verb == "attrib" and re.fullmatch(r"[+-][a-z]", arg, re.I))]
         if verb in FILE_VERBS:
             op = FILE_VERBS[verb]
@@ -1310,19 +1474,24 @@ class _Shell:
                     args.append(args[0])  # With no destination, COPY concatenates into its first operand.
             modes = re.findall(r'"[^"]*"|(?<!\S)/([ab])(?=\s|$)', rest, re.I) if verb == "copy" else []
             mode = next((mode.casefold() for mode in reversed(modes) if mode), None)
-            success = self.change_files(op, args, doubtful, replace=op != "rename", join=verb == "copy",
-                                        ascii_copy=mode == "a" if mode else None)
+            if verb == "xcopy" and len(args) >= 2 and self.exists(args[-1]) is not True:
+                if not args[-1].endswith(("\\", "/")):
+                    doubtful |= "/i" not in options or not (self.exists(args[0], directory=True) or re.search(r"[?*]", args[0]))
+                    if "/i" in options:
+                        args[-1] += "\\"
+            replace = None if "/-y" in options and op not in ("delete", "rename") else op != "rename"
+            success = self.change_files(op, args, doubtful, replace=replace, join=verb == "copy",
+                                        ascii_copy=mode == "a" if mode else None, directories=verb in ("xcopy", "move", "ren", "rename"),
+                                        recurse=bool(options & {"/s", "/e"}), xcopy=verb == "xcopy")
             self.result(success, doubtful)
             return
-        directory = verb != "attrib"
-        create = verb in ("md", "mkdir")
-        known = [self.exists(path, directory) for path in args]
-        success = None if None in known or not args else not any(known) if create else all(known)
-        if directory and success is not False and self.world.active:
-            for arg in args:
-                if path := shell_path(arg, self.cwd):
-                    self.world.files[path.casefold(), True] = None if doubtful or self.doubtful or success is None else create
-        self.result(success, doubtful)
+        if verb in ("rd", "rmdir"):
+            targets = [path for path in args if self.exists(path, directory=True) is True]
+            guard = doubtful or "/s" in options and "/q" not in options
+            self.result(self.change_files("delete", targets, guard, wildcard=False, directories=True, recurse="/s" in options), guard)
+            return
+        results = [self.exists(path) if verb == "attrib" else self.mkdir(path, doubtful) for path in args]
+        self.result(None if None in results or not args else all(results), doubtful)
 
     def ps_file(self, call, part, doubtful):
         method = call[1].casefold()
@@ -1348,10 +1517,10 @@ class _Shell:
 
     def ps_item(self, verb, rest, doubtful):
         tokens = iter(PS_TOKEN.findall(rest))
-        position, named = [], {}
-        switches = ("force", "recurse", "confirm", "whatif", "passthru", "verbose", "debug")
+        position, named, enabled = [], {}, set()
+        switches = ("force", "recurse", "confirm", "whatif", "passthru", "verbose", "debug", "append", "noclobber", "nonewline")
         parameters = ("path", "literalpath", "destination" if verb != "rename" else "newname", "erroraction",
-                      "warningaction", "filter", "include", "exclude")
+                      "warningaction", "filter", "include", "exclude", "itemtype", "name", "value", "filepath", "encoding", "width")
         for token in tokens:
             if not token.startswith("-"):
                 position.append(_ps_value(token))
@@ -1362,13 +1531,28 @@ class _Shell:
             flag = flag if flag in names else names[0] if len(names) == 1 else ""
             if flag == "whatif" and inline != "$false":
                 return
+            if flag in switches and inline != "$false":
+                enabled.add(flag)
             if flag in parameters:
                 # Keep the spelling of inline paths.
                 named[flag] = _ps_value(token.partition(":")[2] if inline else next(tokens, "$unknown"))
-        for path in ("literalpath", "path"):
+        for path in ("literalpath", "path", "filepath"):
             if path in named:
                 position.insert(0, named[path])
                 break
+        if verb in ("new", "mkdir", "write", "append"):
+            path = position[0] if position else ""
+            if "name" in named:
+                path = ntpath.join(path, named["name"])
+            if verb == "mkdir" or verb == "new" and named.get("itemtype", "").casefold() in ("directory", "container"):
+                self.mkdir(path, doubtful, force="force" in enabled)
+            elif path and not ((verb == "new" and "force" not in enabled or "noclobber" in enabled) and self.exists(path) is True):
+                data = b"" if verb == "new" and len(position) < 2 and "value" not in named else None
+                value = named.get("value", position[1] if len(position) > 1 else None)
+                if value is not None and named.get("encoding", "").casefold() == "ascii" and not re.search(r"[^\x00-\x7f]|[$%]", value):
+                    data = value.encode("ascii") + (b"" if "nonewline" in enabled else b"\r\n")
+                self.write_file(path, (data,), doubtful, append=verb == "append" or "append" in enabled)
+            return
         if verb != "delete":
             target = named.get("newname", named.get("destination"))
             if target is not None:
@@ -1377,7 +1561,8 @@ class _Shell:
                 position.append(".")
         if position:
             self.change_files(verb, position, doubtful or any(key in named for key in ("filter", "include", "exclude")),
-                              wildcard="literalpath" not in named, replace=verb != "rename")
+                              wildcard="literalpath" not in named, replace=verb == "copy" or verb == "move" and "force" in enabled,
+                              directories=True, recurse="recurse" in enabled)
 
     def ps_expand(self, text):
         def variable(match):
@@ -1388,6 +1573,8 @@ class _Shell:
                 return value if value != reference else match[0]
             if name == "psscriptroot" and self.path:
                 return ntpath.dirname(self.path)
+            if name == "pwd" and self.cwd:
+                return self.cwd
             value = self.names.get("$" + name)
             known = isinstance(value, (str, int)) and self.world.spend(len(str(value)))
             return str(value) if known else match[0]
@@ -1548,9 +1735,6 @@ class _Shell:
             if word in PS_FILES:
                 self.ps_item(PS_FILES[word], self.ps_literals(part[len(word):]), guard)
                 continue
-            if self.world.active and re.match(r"(?i)^(?:new|set|add)-(?:item|content)\b|^out-file\b", part):
-                self.world.files.clear()
-                self.world.files_known = False
             if word in ("set-location", "sl", "cd", "chdir", "push-location", "pushd", "pop-location", "popd"):
                 path = re.sub(r"^\S+\s*(?:-(?:path|literalpath)\s+)?", "", part, flags=re.I)
                 value = self.ps_assigned(path)
@@ -1914,7 +2098,7 @@ def _script_lines(text, kind, shell, unsure=False, depth=0):
     """Follow the statements of VBScript or JScript. Returns True when they end the script, "maybe" when they may."""
     if kind == ".js":  # object['Run'] is object.Run.
         text = re.sub(r"""(?<=[\w)\]])\[\s*(["'])([A-Za-z_]\w*)\1\s*\]""", r".\2", text)
-    blocks, ended = [], False
+    blocks, ended, resume = [], False, False
     shell.wmi = shell.wmi or "win32_process" in text.casefold()
     statements = (_js_statements if kind == ".js" else _vbs_statements)(text, shell.world)
     for line, doubtful in shell.world.limit(statements, MAX_SCRIPT_LINES):
@@ -1923,6 +2107,9 @@ def _script_lines(text, kind, shell, unsure=False, depth=0):
             break
         if kind == ".vbs":
             line = line.strip()
+            if re.fullmatch(r"on\s+error\s+(?:resume\s+next|goto\s+0)", line, re.I):
+                resume = "resume" in line.casefold()
+                continue
             if re.match(r"(?:end\s+(?:if|select)|next|loop|wend)\b", line, re.I) and blocks:
                 blocks.pop()
                 continue
@@ -1982,8 +2169,15 @@ def _script_lines(text, kind, shell, unsure=False, depth=0):
                     if shell.names.get(name) == ("fso",) or not owner and re.search(
                             r"""(?:CreateObject|ActiveXObject)\s*\(["']Scripting\.FileSystemObject["']\s*\)\s*$""",
                             line[:match.start()], re.I):
-                        shell.change_files(method, values[:1 if method == "delete" else 2], doubtful,
-                                           replace=method == "copy" and (len(values) < 3 or values[2] is not False))
+                        folder = match[3].casefold() == "folder"
+                        if method == "create" and folder:
+                            success = shell.mkdir(values[0], doubtful) if isinstance(values[0], str) else None
+                        else:
+                            success = shell.change_files(method, values[:1 if method == "delete" else 2], doubtful,
+                                                         replace=method == "copy" and (len(values) < 3 or values[2] is not False),
+                                                         directories=folder, recurse=folder)
+                        if success is False and kind == ".vbs" and not resume and not doubtful:
+                            return True
                     continue
                 if not isinstance(values[0], str):
                     yield line, True, shell.cwd

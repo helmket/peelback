@@ -316,9 +316,9 @@ class EntryWatch:
     def how_it_ended(self):
         return {"ended": self.ended, "exit_code": self.exit_code, "exports_run": self.exports_run}
 
-    def released_something(self, executed):
-        """Whether calling exports of a DLL is no longer needed. executed lists the memory that ran outside the image."""
-        return self.oep is not None or bool(self.captured or executed)
+    def released_something(self):
+        """Whether calling exports of a DLL is no longer needed."""
+        return self.oep is not None or bool(self.captured)
 
     def _init_watch(self):
         self.candidates = []
@@ -527,12 +527,13 @@ class EntryWatch:
         balanced = sp == self.entry_sp
         last = self.candidates[-1] if self.candidates else None
         near = last is not None and last["section"] == index and abs(address - last["last"]) < PAGE and not self.hop
-        if not self._changed(address):
+        changed = self._changed(address)
+        if not changed:
             if near and index != self.entry_section and last["literal"] < MAX_LITERAL_CODE:
                 # Data that does not compress stays as it is, and a stub's last instructions can be such data.
                 last["last"], last["literal"] = address, last["literal"] + 1
                 return
-            if index in self.stub_sections or not balanced or not self._image_rewritten():
+            if index in self.stub_sections or not balanced or not self._code_rewritten():
                 # Code from the file: this section holds part of the stub.
                 self.stub_sections.add(index)
                 self._disarm(index)
@@ -567,7 +568,8 @@ class EntryWatch:
                 return
         self._note(address, index, balanced, sp, code)
         if balanced and index == 0:
-            self._accept(self.candidates[-1], "rewritten code reached with the entry stack restored")
+            evidence = "rewritten code reached" if changed else "code reached after changes in an executable section"
+            self._accept(self.candidates[-1], f"{evidence} with the entry stack restored")
         elif balanced:
             # Packers with several stages also start later ones this way. Allow time for a better match.
             self.settle = time.monotonic() + SETTLE_SECONDS
@@ -594,7 +596,7 @@ class EntryWatch:
         self.mu.emu_stop()
 
     def _note(self, address, index, balanced, sp, code):
-        self.log.append(f"Rewritten code at {address:#x} sp={sp:#x} balanced={balanced} code={code.hex()}")
+        self.log.append(f"Entry candidate at {address:#x} sp={sp:#x} balanced={balanced} code={code.hex()}")
         prologue = bool(self.PROLOGUE.match(code))
         entry = {"va": address, "last": address, "section": index, "balanced": balanced, "prologue": prologue,
                  "startup": False, "image": None, "literal": 0, "steps": 0, "span": (address, address)}
@@ -624,7 +626,7 @@ class EntryWatch:
                 return
             candidate["startup"] = True
             if self._score(candidate) >= ACCEPT_SCORE:
-                self._accept(candidate, f"rewritten code that starts like a program and calls {name}")
+                self._accept(candidate, f"code that starts like a program and calls {name}")
 
     def settle_best(self):
         """Pick the most convincing candidate once emulation ends without a definite entry point."""
@@ -633,7 +635,9 @@ class EntryWatch:
             # A single jump to code that starts like a program, never followed by the stub again, also counts.
             alone = len(self.candidates) == 1 and best["prologue"] and best["section"] == 0
             if self._score(best) >= ACCEPT_SCORE - alone:
-                self._accept(best, "best match among the rewritten code reached")
+                self._accept(best, "best match among the entry candidates")
 
-    def _image_rewritten(self):
-        return bytes(self.mu.mem_read(self.base + PAGE, self.size - PAGE)) != self.initial[PAGE:]
+    def _code_rewritten(self):
+        # An entry point can be stored verbatim even when the stub that hands control to it was decoded.
+        return any(self._changed(self.base + section.rva, max(section.virtual_size, section.raw_size))
+                   for section in self.pe.sections if section.flags & 0x20000000 and section.rva < self.size)
