@@ -519,7 +519,7 @@ class LayerTests(unittest.TestCase):
         walker = LayerWalker(None, SimpleNamespace(max_output=1, time_limit=1, recursive=True, max_depth=8), None)
         for index, (parent, status, more) in enumerate(layers):
             walker.layers.append({"id": index, "parent": parent, "format": "pe", "status": status, "path": f"layers/{index}",
-                                  "size": index, "sha256": str(index), "executable": True, **more})
+                                  "name": f"layer {index}", "size": index, "sha256": str(index), "executable": True, **more})
         return walker
 
     def test_final_result_follows_packers_and_loaders(self):
@@ -604,6 +604,17 @@ class LayerTests(unittest.TestCase):
             walker.lose(0)
             self.assertIsNone(walker.final_result())
             self.assertEqual(bool(walker.final_note), missing, kind)
+
+    def test_an_archive_with_several_programs_says_that_none_is_chosen(self):
+        archive, inner = (None, "decoded", {"format": "zip"}), (0, "decoded", {"format": "zip"})
+        walker = self.walker(archive, (0, "inspected", {}), (0, "inspected", {}))
+        del walker.layers[0]["executable"]
+        self.assertIsNone(walker.final_result())
+        self.assertIn("holds 2 programs", walker.final_note)
+        walker = self.walker(archive, inner, inner, (1, "inspected", {}), (2, "duplicate", {"duplicate_of": 3}))
+        for layer in walker.layers[:3]:
+            del layer["executable"]
+        self.assertEqual((walker.final_result()["layer"], walker.final_note), (3, None))
 
     def test_final_result_survives_a_file_that_contains_itself(self):
         walker = self.walker((None, "payload-extracted", {}), (0, "payload-extracted", {}), (1, "duplicate", {"duplicate_of": 0}))

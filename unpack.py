@@ -2176,22 +2176,24 @@ class LayerWalker:
             return sorted(choices.values(), key=lambda item: item["id"])
 
         def contains_program(item):
-            pending, checked = [item], set()
+            """The outermost programs in it."""
+            pending, checked, programs = [item], set(), set()
             while pending:
                 child = pending.pop()
-                if runs(child):
-                    return True
                 key = original(child)["id"]
-                if key not in checked:
+                if runs(child):
+                    programs.add(key)
+                elif key not in checked:
                     checked.add(key)
                     pending.extend(children.get(key, ()))
-            return False
+            return programs
 
         children = {}
         for item in self.layers:
             children.setdefault(item["parent"], []).append(item)
 
         self.final_note = None
+        several = None
         selected, program, seen, uncertainty = self.layers[0], None, set(), {}
         path, missed = set(), []
         while (layer := original(selected))["id"] not in seen:
@@ -2205,7 +2207,11 @@ class LayerWalker:
                 if layer["format"] == "dotnet-bundle":
                     branches = [item for item in branches if "pe_report" in original(item) or
                                 original(item).get("reason") == NOT_ANALYZED]
-                following = inside[0] if len(inside) == 1 else branches[0] if len(branches) == 1 else None
+                programs = set().union(*map(contains_program, branches))
+                following = inside[0] if len(inside) == 1 else branches[0] if len(programs) == 1 else None
+                if following is None and branches:
+                    several = (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
+                               "is the main one. Unpack the one you want on its own, or look at each layer.")
             else:
                 archives = unique(item for item in inside if (
                     item.get("origin") in ("file in the PyInstaller archive", "file in the ASAR archive") or
@@ -2271,6 +2277,8 @@ class LayerWalker:
                 if rank == RUN_RANK[run]), "Part of the contents was left out")
             self.final_note = f"{what}, so " + (
                 "this may not be the final program." if found else "the final program may be missing.")
+        elif several:
+            self.final_note = several
         if not found:
             return None
         limited = set()
