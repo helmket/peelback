@@ -261,6 +261,9 @@ test('a program that only lay in an archive is not called unpacked', () => {
   doc.layers[1].status = 'payload-extracted';
   assert.deepEqual(said(),['Program unpacked','Save unpacked program']);
   delete doc.layers[1].status;
+  doc.layers[2].origin = 'unpacked executable, opened again';
+  assert.deepEqual(said(),['Program unpacked','Save unpacked program']);
+  delete doc.layers[2].origin;
   doc.layers[1].format = 'zip';
   doc.layers[2].unpacked = true;
   assert.deepEqual(said(),['Program unpacked','Save unpacked program']);
@@ -750,6 +753,8 @@ test('a full output is said once, and an inner archive that did not open is not 
   assert.deepEqual(engine.describeResult(doc,{checks:[]}).messages,
     ['Some files or data did not fit. See Warnings for what was left out.','Open Files to see what was saved.']);
   assert.equal(engine.layerRows(doc,[],[])[0].state,'Could not unpack');
+  Object.assign(doc,{final_result_note:'Part of the contents was left out, so this may not be the final program.',final_result:{layer:1,path:'layers/1'}});
+  assert.ok(engine.describeResult(doc,{checks:[]}).messages.includes(doc.final_result_note));
 });
 
 function storedZip(name, extra = Buffer.alloc(0), flags = 0) {

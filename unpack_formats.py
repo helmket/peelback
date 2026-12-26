@@ -10,6 +10,7 @@ import gzip
 import io
 import json
 import lzma
+import math
 from pathlib import Path
 import re
 import shutil
@@ -18,6 +19,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import time
 import zipfile
 import zlib
 
@@ -83,7 +85,21 @@ def zip_end(data):
             if 0 <= len(data) - stop <= 7 and not data[stop:].strip(b"\0"):
                 return end
         end = data.rfind(b"PK\x05\x06", minimum, end)
-    return last if last >= 0 else data.rfind(b"PK\x05\x06")  # zipfile can still recover a ZIP with a truncated comment.
+    if last >= 0:
+        return last  # zipfile can still recover a ZIP with a truncated comment.
+    at = 0
+    for _ in range(MAX_ZIP_RECORDS):  # With a lot of data behind it. That can hold the signature by chance.
+        at = data.find(b"PK\x05\x06", at)
+        if at < 0 or at + 22 > len(data):
+            break
+        size = int.from_bytes(data[at + 12:at + 16], "little")
+        if not any(data[at + 4:at + 20]) or data.startswith(b"PK\x06\x07", max(0, at - 20)) or (
+                size <= at and data.startswith(b"PK\x01\x02", at - size)):
+            last = at
+            at += 22 + int.from_bytes(data[at + 20:at + 22], "little")
+        else:
+            at += 4
+    return last
 
 
 def zip_stream(data, end):
@@ -545,7 +561,8 @@ def asar_files(data, *, external=None):
 class Notes:
     """The warnings about one archive, without repeats. A crafted one can ask for a warning for each of a million entries."""
 
-    def __init__(self, label, warnings):
+    def __init__(self, label, warnings, deadline=math.inf):
+        self.deadline = deadline
         self.label, self.warnings, self.seen, self.more = label, warnings, set(), 0
         self.lost = False  # Whether a member was not delivered.
         self.locks = set()  # Why encrypted contents stayed closed: "password" or "unsupported".
@@ -554,6 +571,8 @@ class Notes:
         self.lost = True
         self.locks |= {lock} - {None}
         self.append(text)
+        if time.monotonic() > self.deadline:  # Members that are damaged or too large cost time, but no output.
+            raise FormatError("Reading the archive took too long. Later members were not read.")
 
     def append(self, text):
         if self.warnings is None or text in self.seen:
@@ -570,13 +589,14 @@ class Notes:
             self.more = 0
 
 
-def archive_members(data, kind, limit, password, warnings, archive_library=None, lost=None, locks=None, beyond=True):
+def archive_members(data, kind, limit, password, warnings, archive_library=None, lost=None, locks=None, beyond=True,
+                    deadline=math.inf):
     """Yield the name and bytes of each member. lost gets an entry when some member could not be delivered, locks gets
     "password" when the right password would open more, and "unsupported" for encryption that no password opens here.
 
     beyond adds what other tools do not show: further ZIP archives in the file, and data behind the archive.
     """
-    notes = Notes(kind, warnings)
+    notes = Notes(kind, warnings, deadline)
     try:
         yield from _archive_members(data, kind, limit, password, notes, archive_library, beyond)
     finally:

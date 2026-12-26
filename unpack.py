@@ -49,6 +49,7 @@ import unpack_yara
 MAX_INPUT = 512 * 1024 * 1024
 MAX_BATCH_FILES = 128
 MAX_LAYER_FILES = 256
+READING_GRACE = 10  # Seconds after the time limit in which archives and streams are still read.
 MAX_OUTPUT_FILES = 900
 REPORT_FILES = "report.json", "summary.md"
 NOT_ANALYZED = "Saved without analysis because a time or output limit was reached"
@@ -826,39 +827,41 @@ def is_program(data):
         return False
 
 
-def holds_program(data, library, budget, depth=3):
+def holds_program(data, opts, budget, depth=3):
     """Whether an archive can have a program in it. Most that belong to Python or a web page only hold modules or pictures."""
-    kind, room, lost = detect_format(data), max(0, min(budget.left, MAX_MEMBER)), []
+    kind, room, lost = identify(data, opts), max(0, min(budget.left, MAX_MEMBER)), []
     if kind not in ARCHIVE_FORMATS | STREAM_FORMATS:
         return False
+    if not budget.spend():
+        return True
     try:
-        for _, blob in ([("", decode_stream(data, kind, room, library))] if kind in STREAM_FORMATS else
-                        archive_members(data, kind, room, None, [], library, lost)):
-            if not budget.spend(len(blob)) or not depth or is_program(blob) or holds_program(blob, library, budget, depth - 1):
+        for _, blob in ([("", decode_stream(data, kind, room, opts.libarchive))] if kind in STREAM_FORMATS else
+                        archive_members(data, kind, room, None, [], opts.libarchive, lost, deadline=budget.deadline)):
+            if not budget.spend(len(blob)) or not depth or is_program(blob) or holds_program(blob, opts, budget, depth - 1):
                 return True
     except DECODER_ERRORS as exc:  # The layer of a damaged archive says what is wrong with it.
-        return kind in ARCHIVE_FORMATS or isinstance(exc, LimitError)
+        return kind != "zlib" or isinstance(exc, LimitError)
     return bool(lost)
 
 
-def member_payloads(wrapper, kind, stage, library):
+def member_payloads(wrapper, kind, stage, opts):
     """The programs among the files of a PyInstaller or ASAR archive, and archives with one. Libraries belong to its runtime."""
     label = {"asar": "ASAR", "pyinstaller": "PyInstaller"}[kind]
     files, disk, budget = [], {}, unpack_decode.Budget(MAX_SEARCH)
+    budget.deadline = time.monotonic() + unpack_decode.SEARCH_SECONDS
     for item in wrapper["items"]:
         saved = f"wrappers/{kind}/{item['path']}"
         blob = (stage / saved).read_bytes()
         path = Start.archive_path(item["name"]) if not item.get("incomplete") else ""
         if path:
             disk[path.casefold()] = Start.archive_file(path, blob)
-        if blob.startswith(b"MZ"):
+        if is_program(blob):
             files.append((item, blob, path, saved))
-        elif not item.get("incomplete") and holds_program(blob, library, budget):
+        elif not item.get("incomplete") and holds_program(blob, opts, budget):
             yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved)
     for item, blob, path, saved in files:
-        if is_program(blob):
-            yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved,
-                          start=Start.archive_member(blob, path, disk))
+        yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved,
+                      start=Start.archive_member(blob, path, disk))
 
 
 def folder_size(folder):
@@ -1569,7 +1572,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         found += resource_payloads(pe_res.get("rcdata") or (), stage)
         archives = [kind for kind in ("asar", "pyinstaller") if kind in wrappers]
         for kind in archives:
-            found += member_payloads(wrappers[kind], kind, stage, opts.libarchive)
+            found += member_payloads(wrappers[kind], kind, stage, opts)
         if appended and not archives:
             found += overlay_payloads(appended, wrappers["overlay"].get("path", ""), budget)
         found += [Payload(Path(item["path"]).name, "Costura resource", (stage / item["path"]).read_bytes(), saved=item["path"])
@@ -2151,13 +2154,19 @@ class LayerWalker:
             entry.update(status="partial", reason="Depth or decoded-byte limit reached")
             return
 
+        deadline = self.clock.deadline + READING_GRACE
+        if time.monotonic() > deadline:
+            self.lose(layer_id)
+            entry.update(status="extracted", reason=NOT_ANALYZED)
+            return
+
         warnings_before = len(self.warnings)
         before = len(self.layers)
         try:
             if kind in ARCHIVE_FORMATS:
                 lost, locks = [], set()
                 outputs = archive_members(data, kind, limit, self.password, self.warnings,
-                                          self.opts.libarchive, lost, locks)
+                                          self.opts.libarchive, lost, locks, deadline=deadline)
                 try:
                     self.archive_children(outputs, layer_id, depth + 1, kind, lost)
                 finally:
@@ -2222,13 +2231,13 @@ class LayerWalker:
             return sorted(choices.values(), key=lambda item: item["id"])
 
         def contains_program(item):
-            """The outermost programs in it."""
+            """The outermost programs in it, by digest. Copies next to other files are analyzed on their own."""
             pending, checked, programs = [item], set(), set()
             while pending:
                 child = pending.pop()
                 key = original(child)["id"]
                 if runs(child):
-                    programs.add(key)
+                    programs.add(original(child)["sha256"])
                 elif key not in checked:
                     checked.add(key)
                     pending.extend(children.get(key, ()))
@@ -2315,7 +2324,8 @@ class LayerWalker:
                             uncertainty["uncertain_run"] = following["run"]
                 if selected.get("origin") == REPACKED or layer.get("unpacked"):
                     archives = []
-                if following is None and len(archives) == 1:
+                programs = set().union(*map(contains_program, archives))
+                if following is None and archives and (len(archives) == 1 or len(programs) == 1):
                     following = archives[0]
                 if following is None and not inside and selected.get("origin") != REPACKED:
                     # A loader that only writes an archive still carries the programs in it.
@@ -2324,7 +2334,7 @@ class LayerWalker:
                                     and contains_program(item))
                     following = stored[0] if len(stored) == 1 else None
                 if following is None and archives:
-                    several = undecided(layer, set().union(*map(contains_program, archives)))
+                    several = undecided(layer, programs)
             path.add(layer["sha256"])
             # Where nothing was chosen, a program that was seen on its way to run is missed, and any part of an archive.
             bar = evidence(following) if following else (RUN_RANK["released"], False)
@@ -2369,7 +2379,7 @@ class LayerWalker:
         status = main["status"]
         waiting = sum(layer.get("reason") == NOT_ANALYZED for layer in self.layers)
         if waiting:
-            self.warnings.append(f"Programs saved without analysis because a time or output limit was reached: {waiting}")
+            self.warnings.append(f"Files saved without analysis because a time or output limit was reached: {waiting}")
             status = "partial" if status == "decoded" else status
         if status == "decoded" and any(
             layer["status"] in incomplete - {"unsupported"} for layer in self.layers[1:]

@@ -131,7 +131,7 @@ def diff_reports(old_path, new_path):
 def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
     old_in = old_rep.get("input") or {}
     new_in = new_rep.get("input") or {}
-    if any(item.get("sha256") and not re.fullmatch("[0-9a-f]{64}", item["sha256"]) for item in (old_in, new_in)):
+    if any(item.get("sha256") is not None and not re.fullmatch("[0-9a-fA-F]{64}", item["sha256"]) for item in (old_in, new_in)):
         raise ValueError("sha256 is not a SHA-256 value")
 
     old_secs, new_secs = _sections(old_rep), _sections(new_rep)
@@ -176,7 +176,7 @@ def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
             "size": new_in.get("size"),
             "status": new_rep.get("status"),
         },
-        "identical_sha256": bool(old_in.get("sha256") and old_in.get("sha256") == new_in.get("sha256")),
+        "identical_sha256": bool(old_in.get("sha256") and new_in.get("sha256") and old_in["sha256"].lower() == new_in["sha256"].lower()),
         "imphash_changed": old_rep.get("imphash") != new_rep.get("imphash"),
         "old_imphash": old_rep.get("imphash"),
         "new_imphash": new_rep.get("imphash"),

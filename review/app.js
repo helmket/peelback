@@ -992,6 +992,7 @@ function networkView() {
   return panel(line(title('Recorded events'),input),
     text(fmt(summary.events) + (summary.events === 1 ? ' event, ' : ' events, ') + size(summary.capturedBytes) + ' captured, ' +
       summary.dropped + ' dropped, ' + summary.truncated + (summary.truncated === 1 ? ' truncated buffer' : ' truncated buffers')),
+    ...sources.filter(r => differs.has(r.path) && !r.doc.events.length).map(r => text(r.path + ' differs from what its report recorded.')),
     button('Export counts only', () => download('network-counts.json',{...summary,
       changed_after_the_run:sources.filter(r => differs.has(r.path)).map(r => r.path)}),'link'), content);
 }

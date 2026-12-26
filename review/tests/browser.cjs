@@ -373,11 +373,12 @@ function serve() {
     await page.locator('nav button').filter({hasText:'Network'}).click();
     await page.getByText('This log differs from what its report recorded.').waitFor();
     await page.getByText(/1 event, .* 0 truncated buffers/).waitFor();
+    const emptied = page.getByText('two/b/network.json differs from what its report recorded.');
+    await emptied.waitFor();
     // Added again, the folder replaces what it held before.
     await fs.unlink(path.join(out,'b','network.json'));
     await page.setInputFiles('#folder',out);
-    await page.getByText(/0 events, /).waitFor({state:'detached'});
-    assert.equal(await page.locator('#view').getByText('two/b/network.json').count(),0);
+    await emptied.waitFor({state:'detached'});
     // An exported session still says that the log differs.
     const [exported] = await Promise.all([page.waitForEvent('download'), page.click('#save')]);
     await exported.saveAs(saved);

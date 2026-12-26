@@ -239,6 +239,13 @@ class CliTest(unittest.TestCase):
                  other, "may not be the final", ("--max-output", "1")),
                 ("stream that does not fit", archive_of(small_exe=other, big_gz=gzip.compress(big)),
                  other, "may not be the final", ("--max-output", "1")),
+                ("one program in two archives", host + pyinstaller([(b"one.zip", inner), (b"two.zip", archive_of(copy_exe=program))]),
+                 program, None, ()),
+                ("TAR and ZIP that begin like something else", host + pyinstaller([
+                    (b"first.exe", other), (b"a.bin", tape.getvalue()), (b"b.bin", b"settings" + inner)]), None, "holds 2 programs", ()),
+                ("damaged stream in PyInstaller", host + pyinstaller([(b"first.zip", archive_of(small_exe=other)),
+                                                                      (b"big.gz", gzip.compress(program)[:-9])]),
+                 other, "may not be the final", ()),
                 ("damaged stream beside the program", archive_of(small_exe=other, big_gz=gzip.compress(program)[:-9]),
                  other, "may not be the final", ()),
                 ("loss in PyInstaller", host + pyinstaller([(b"one.zip", archive_of(small_exe=other)), (b"two.zip", archive_of(big_exe=big))]),
@@ -271,6 +278,14 @@ class CliTest(unittest.TestCase):
             guest = Win32IO(None, 8, start, 0, {})
             self.assertEqual(guest.created("input.dat")["data"], b"payload")
             self.assertTrue(guest.cwd.endswith(r"\app"))
+
+    def test_no_container_is_opened_long_after_the_time_limit(self):
+        walker = LayerWalker(self.root / "late", SimpleNamespace(max_output=1, time_limit=-60, recursive=True, max_depth=2, libarchive=None), None)
+        walker.visit(gzip.compress(bytes(pe_fixture())), "late.gz")
+        report = walker.report()
+        self.assertEqual((len(report["layers"]), report["status"]), (1, "extracted"))
+        self.assertIn("time or output limit", report["warnings"][0])
+        self.assertIn("may be missing", report["final_result_note"])
 
     def test_summary_explains_which_layer_had_competing_launches(self):
         layers = [dict(id=i, parent=None if i == 0 else i - 1, format="pe", status="inspected", size=1,

@@ -348,8 +348,23 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual(lost, [])
         empty = b"PK\5\6" + bytes(18)
         self.assertEqual(list(archive_members(empty + much, "zip", 1 << 20, None, [])), [("data-behind-the-archive.bin", much)])
+        for comment in (b"PK\5\6", b"PK\5\6" + bytes(range(1, 19))):
+            data = empty[:-2] + struct.pack("<H", len(comment)) + comment + much + b"PK\5\6" + much
+            self.assertEqual(list(archive_members(data, "zip", 1 << 20, None, [])),
+                             [("data-behind-the-archive.bin", much + b"PK\5\6" + much)])
         joined = b"settings" + packed.getvalue() + program
         self.assertEqual((find_archive(joined), find_archive(bytes(1 << 17) + joined), detect_format(b"\x7fELF" + joined)), (8, 0, "elf"))
+
+    def test_members_that_only_cost_time_end_at_the_deadline(self):
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.writestr("good", b"1")
+            archive.writestr("bad", b"some text")
+            archive.writestr("later", b"2")
+        members = archive_members(packed.getvalue().replace(b"some text", b"SOME TEXT"), "zip", 100, None, [], deadline=0)
+        self.assertEqual(next(members), ("good", b"1"))
+        with self.assertRaisesRegex(FormatError, "took too long"):
+            next(members)
 
     def test_zstandard_streams(self):
         one, two = bytes.fromhex("28b52ffd045829000068656c6c6fa36d9f88"), bytes.fromhex("28b52ffd045821000020796f756df6e117")

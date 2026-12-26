@@ -337,6 +337,7 @@ function reviewEngine() {
 
   // The sign in the loader scan that is about what the program can do, not about packing.
   const injectionSign = 'Imports the calls that start code in another process';
+  const reopened = 'unpacked executable, opened again';
   const rebuildLimit = 'The unpacked program did not fit in the output limit';
 
   function describeResult(doc, item) {
@@ -353,7 +354,7 @@ function reviewEngine() {
     // A program that only lay in archives, or that another program carries without unpacking it, was never packed.
     const above = [];
     for (let up = list(doc.layers)[own?.parent]; up && !above.includes(up); up = list(doc.layers)[up.parent]) above.push(up);
-    const unpacked = !!analyzed?.result || !!analyzed?.unpacked || doc.status === 'payload-extracted' ||
+    const unpacked = !!analyzed?.result || !!analyzed?.unpacked || own?.origin === reopened || doc.status === 'payload-extracted' ||
       above.some(up => ['upx','gzexe'].includes(up.format) || up.status === 'payload-extracted');
     const plain = !!own && !unpacked && !above.some(up => up.format === 'pe');
     const candidates = [
@@ -399,7 +400,7 @@ function reviewEngine() {
       messages.push('This index checks the files saved during the run. Select the main report for unpacking results.');
     } else if (output?.[0] === 'Innermost program') {
       const count = own?.depth ?? 1;
-      const run = own?.origin === 'unpacked executable, opened again' ? undefined : own?.run;
+      const run = own?.origin === reopened ? undefined : own?.run;
       if (final.not_emulated) {
         heading = 'Time limit reached';
         messages.push('Peelback reached a program inside this file, then ran out of time before it could run it in the emulator. ' +
@@ -605,9 +606,9 @@ function reviewEngine() {
           scripts.length + ' scripts, such as ' + scripts[0].name + ', were') + ' not checked.');
       }
     }
-    // A password or a full output already says why something is missing.
+    // A password already says why something is missing, and so does a full output where no program is on offer.
     if (typeof doc.final_result_note === 'string' &&
-        !((locked || unreadable || full) && doc.final_result_note.startsWith('Part of the contents was left out'))) {
+        !((locked || unreadable || full && !final) && doc.final_result_note.startsWith('Part of the contents was left out'))) {
       messages.push(doc.final_result_note);
     }
     // Layers that were not opened elsewhere on the way to the program on offer.
@@ -680,7 +681,7 @@ function reviewEngine() {
         name:String(layer.name ?? 'Unnamed'), depth:Math.min(validSize(layer.depth) ? layer.depth : 1,8),
         inside:String(layers[layer.parent]?.name ?? ''),
         origin:[layer.origin,...(launches.length ? [] : [
-          layer.run === 'started' && layer.origin !== 'unpacked executable, opened again' && 'started by the loader',
+          layer.run === 'started' && layer.origin !== reopened && 'started by the loader',
           layer.run === 'scheduled' && 'set to run later',layer.launch_uncertain && 'may be started by the loader'])]
           .filter(Boolean).map(String).join(', '),
         launches,
