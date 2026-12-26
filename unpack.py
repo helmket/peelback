@@ -35,7 +35,7 @@ import unpack_child
 from unpack_formats import (
     ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
     FormatError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
-    detect_format, find_archive, upx_decode,
+    detect_format, find_archive, has_zip_directory, upx_decode,
 )
 from unpack_start import RUN_RANK, Start, WRITTEN_TO
 import unpack_triage
@@ -1607,6 +1607,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     payloads_omitted = any(item.get("retained") is False for item in uni_dumped_payloads) or bool(
         uni_record and uni_record.get("lost_payloads"))
     incomplete = (interrupted or cut_short or report.get("rebuild_omitted") or
+                  (report.get("dotnet") or {}).get("resources_omitted") or
                   uni_record and uni_record.get("reason") == NOT_EMULATED or
                   (report.get("rebuilt_pe") or {}).get("appended_omitted") or
                   any(wrapper.get("limit_reached") or wrapper.get("members_lost") for wrapper in wrappers.values()))
@@ -1641,6 +1642,8 @@ def managed_entry(data):
 def identify(data, opts):
     """The format to unpack data as. A program with an archive behind it is a program, which opens the archive too."""
     kind = detect_format(data)
+    if kind == "unknown" and has_zip_directory(data):
+        return "zip"
     return "pe" if kind == "zip" and opts.recursive and data.startswith(b"MZ") and valid_pe(data) else kind
 
 
@@ -1687,7 +1690,7 @@ class LayerWalker:
                     self.lose(entry["id"], item["sha256"], run, item.get("launch_uncertain"))
             for digest in output.dropped:
                 self.lose(entry["id"], digest)
-            if (report.get("resources") or {}).get("left_out") or any(
+            if (report.get("resources") or {}).get("left_out") or (report.get("dotnet") or {}).get("resources_omitted") or any(
                     item.get("limit_reached") or item.get("members_lost") for item in report.get("wrappers", {}).values()):
                 self.lose(entry["id"])
         # A clean program that the emulator cannot run is still a complete result.
@@ -1712,18 +1715,25 @@ class LayerWalker:
         self.files_left -= len(sizes)
         if entry.get("origin") == REPACKED:
             payloads = [item for item in payloads or () if not self.is_known(item, entry)]
+        changed = False
         if payloads and not deepest:
             self.follow(payloads, entry)
+            if report["status"] == "inspected" and any(
+                    child["parent"] == entry["id"] and child["format"] in ARCHIVE_FORMATS
+                    and child["status"] in ("blocked", "partial") for child in self.layers):
+                entry["status"] = report["status"] = "partial"
+                changed = True
         elif payloads and any(item.has_launch() or identify(item.data, self.opts) not in FINAL_FORMATS
                               for item in payloads):
             entry["depth_limit"] = True
             self.warnings.append(f"Nesting depth limit reached inside {name}")
         if later := self.seen_later.pop(entry["id"], None):
             report["actions"] = list({tuple(item.values()): item for item in (*report.get("actions", ()), *later)}.values())
-            if nested:
-                before = (folder / "report.json").stat().st_size, (folder / "summary.md").stat().st_size
-                write_report(folder, report)
-                self.output_left -= sum((folder / name).stat().st_size for name in REPORT_FILES) - sum(before)
+            changed = True
+        if changed and nested:
+            before = sum((folder / name).stat().st_size for name in REPORT_FILES)
+            write_report(folder, report)
+            self.output_left -= sum((folder / name).stat().st_size for name in REPORT_FILES) - before
         return report
 
     def is_known(self, payload, layer):
@@ -2304,9 +2314,10 @@ class LayerWalker:
         return result
 
 
-def analyze(data, path, kind, forced, opts, stage, password):
+def analyze(data, path, kind, forced, opts, stage, password, *, used=0):
     """Unpack one input and everything inside it. A PE keeps its own report at the top of the output."""
     walker = LayerWalker(stage, opts, password)
+    walker.output_left = max(0, walker.output_left - used)
     if kind != "pe":
         walker.visit(data, path.name, forced=forced)
         if walker.layers[0]["format"] != "pe":
@@ -2571,7 +2582,7 @@ def main():
     if not host_allowed():
         parser.exit(2, HOST_BLOCKED + "\n")
     if opts.verify is not None:
-        if opts.input or opts.output or opts.diff or opts.diff_bytes or opts.replay or opts.backend or opts.dump:
+        if vars(opts) != {**vars(parser.parse_args([])), "verify": opts.verify}:
             parser.error("--verify takes only a saved report or output directory")
         try:
             result = unpack_integrity.verify(opts.verify)
@@ -2643,6 +2654,10 @@ def main():
             if len(password) > 4096 or b"\0" in password:
                 raise FormatError("Archive password file must contain at most 4096 bytes without NUL")
             password = password.rstrip(b"\r\n")
+            if not password:
+                raise FormatError("Archive password file is empty")
+            if opts.input and opts.input.samefile(opts.password_file):
+                raise FormatError("The input cannot also be the archive password file")
         forced = ("xor" if opts.decode_xor is not None else
                   opts.format if opts.format != "auto" else None)
         settings = {"format": forced or "auto", "max_depth": opts.max_depth,
@@ -2680,6 +2695,7 @@ def main():
             files = sorted(
                 p for p in opts.input.rglob("*")
                 if p.is_file() and not p.is_symlink() and ".git" not in p.parts
+                and not (opts.password_file and p.samefile(opts.password_file))
             )
             if not files:
                 raise FormatError("Input directory contains no regular files")
@@ -2697,6 +2713,7 @@ def main():
                 stage.mkdir()
                 items = []
                 inputs = []
+                used = 0
                 started = time.monotonic()
                 for idx, item_path in enumerate(files):
                     rel_name = item_path.relative_to(opts.input).as_posix()
@@ -2710,13 +2727,14 @@ def main():
                         blob = read_input(item_path)
                         identity["sha256"] = sha256(blob).hexdigest()
                         item_kind = forced or identify(blob, opts)
-                        sub_rep = analyze(blob, item_path, item_kind, forced, opts, sub_dir, password)
+                        sub_rep = analyze(blob, item_path, item_kind, forced, opts, sub_dir, password, used=used)
                     except Exception as exc:  # One file of a folder must not cost the reports of the others.
                         sub_rep = {
                             "format": "error", "input": {"name": rel_name, "size": 0, "sha256": ""},
                             "status": "failed", "error": str(exc), "warnings": [],
                         }
                     write_report(sub_dir, sub_rep)
+                    used += folder_size(sub_dir)
                     byovd_flags = [
                         d["known_byovd"]["family"] for d in sub_rep.get("drivers", ())
                         if d.get("known_byovd")
@@ -2789,7 +2807,7 @@ def main():
     print(output / "summary.md")
     if report.get("extraction", {}).get("status") in {"blocked", "partial"}:
         return 1
-    if report["status"] == "invalid" or any(backend["status"] == "failed" for backend in report.get("backends", ())):
+    if report["status"] in {"invalid", "blocked"} or any(backend["status"] == "failed" for backend in report.get("backends", ())):
         return 1
     return 0
 

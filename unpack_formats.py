@@ -238,6 +238,14 @@ def detect_format(data):
         return "asar"
     if len(data) >= 512 and data[257:262] == b"ustar":
         return "tar"
+    if len(data) >= 512 and data[257:265] == bytes(8) and data[148:149] in b" 01234567":
+        # V7 TAR has no magic. Require a valid header checksum.
+        try:
+            tarfile.TarInfo.frombuf(data[:512], "utf-8", "surrogateescape")
+        except tarfile.HeaderError:
+            pass
+        else:
+            return "tar"
     if len(data) > 5 and data[0] == 0x78 and int.from_bytes(data[:2], "big") % 31 == 0:
         return "zlib"
     return "unknown"
@@ -405,19 +413,24 @@ def dotnet_members(data, limit, notes=None):
         read("<B")  # file type
         name = string()
         stored = compressed or size
-        if offset + stored > header:
-            raise FormatError(f"Invalid .NET member range: {name}")
-        if size > limit:
+        if offset + stored > header or size > limit:
+            problem = "Invalid .NET member range" if offset + stored > header else ".NET member over output limit"
             if notes is None:
-                raise FormatError(f".NET member over output limit: {name}")
-            notes.skip(f"Skipped .NET member over output limit: {name}")
+                raise FormatError(f"{problem}: {name}")
+            notes.skip(f"Skipped {name}: {problem}")
             continue
         blob = memoryview(data)[offset:offset + stored]
         if compressed:
             decoder = zlib.decompressobj(-zlib.MAX_WBITS)
-            blob = decoder.decompress(blob, size + 1)
+            try:
+                blob = decoder.decompress(blob, size + 1)
+            except zlib.error:
+                blob = b""
             if len(blob) != size or not decoder.eof or decoder.unused_data:
-                raise FormatError(f"Invalid .NET compressed member: {name}")
+                if notes is None:
+                    raise FormatError(f"Invalid .NET compressed member: {name}")
+                notes.skip(f"Skipped invalid .NET compressed member: {name}")
+                continue
         yield name, bytes(blob)
 
 
@@ -449,10 +462,13 @@ def asar_files(data, *, external=None):
     if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
         raise FormatError("ASAR header is missing root 'files' object")
     waiting = [("", tree["files"], False)]
+    reported_external = False
     while waiting:
         prefix, folder, unpacked = waiting.pop()
         for name, meta in folder.items():
             if not isinstance(meta, dict):
+                if external is not None:
+                    external(f"Skipped ASAR member with invalid metadata: {prefix}{name}")
                 continue
             if isinstance(meta.get("files"), dict):
                 waiting.append((f"{prefix}{name}/", meta["files"], unpacked or bool(meta.get("unpacked"))))
@@ -460,9 +476,9 @@ def asar_files(data, *, external=None):
             if "link" in meta:
                 continue
             if unpacked or meta.get("unpacked"):
-                if external is not None:
+                if external is not None and not reported_external:
                     external("Some ASAR members are stored in the adjacent .asar.unpacked directory.")
-                    external = None
+                    reported_external = True
                 continue
             try:
                 start, size = base + int(meta["offset"]), int(meta["size"])
@@ -533,16 +549,23 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
         except ZIP_ERRORS as exc:
             raise FormatError(f"Damaged ZIP directory: {exc}") from exc
         with archive:
+            end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+            if end >= 0 and end + 22 + int.from_bytes(data[end + 20:end + 22], "little") > len(data):
+                warnings.append("The ZIP archive comment is truncated.")
             aes = {}
             for member in archive.infolist():
                 file_type = stat.S_IFMT(member.external_attr >> 16)
-                if not member.filename or member.is_dir() or file_type not in (0, stat.S_IFREG):
+                name = member.orig_filename
+                if name.endswith("/") or file_type not in (0, stat.S_IFREG):
                     continue
+                if not name or "\0" in name:
+                    warnings.append(f"ZIP member has an invalid name: {name!r}")
+                    name = name.replace("\0", "_") or "member"
                 if member.file_size > limit:
-                    warnings.skip(f"Skipped ZIP member over output limit: {member.filename}")
+                    warnings.skip(f"Skipped ZIP member over output limit: {name}")
                     continue
                 if member.compress_type == 99:
-                    aes[member.orig_filename.encode("utf-8" if member.flag_bits & 0x800 else "cp437")] = member.filename
+                    aes[name.encode("utf-8" if member.flag_bits & 0x800 else "cp437")] = name
                     continue
                 for guess in (password,) if password or not member.flag_bits & 1 else SAMPLE_PASSWORDS:
                     try:
@@ -552,14 +575,14 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                     except ZIP_ERRORS as exc:
                         problem = exc
                 else:
-                    warnings.skip(f"Skipped ZIP member {member.filename}: {problem}")
+                    warnings.skip(f"Skipped ZIP member {name[:200]}: {problem}")
                     continue
-                yield member.filename, contents
+                yield name, contents
             if aes:  # Python does not read AES encryption.
                 yield from libarchive_members(data, kind, limit, password, warnings, archive_library, aes)
     elif kind == "asar":
         outside = 0
-        for name, start, size in asar_files(data, external=warnings.append):
+        for name, start, size in asar_files(data, external=warnings.skip):
             if start is None:
                 outside += 1
                 continue
@@ -568,7 +591,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                 continue
             blob = data[start:start + size]
             if len(blob) < size:
-                warnings.append(f"ASAR member is incomplete, only {len(blob)} of {size} bytes are in the archive: {name}")
+                warnings.skip(f"ASAR member is incomplete, only {len(blob)} of {size} bytes are in the archive: {name}")
                 name += ".incomplete"
             yield name, blob
         if outside:
@@ -586,6 +609,12 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
             yield from libarchive_members(data[start:end], kind, limit, password, warnings, archive_library)
             start = end
     else:
+        if kind == "7z" and data.startswith(b"7z\xbc\xaf\x27\x1c"):
+            # Some libarchive versions accept an unfinished start header as an empty archive.
+            if len(data) < 32 or 32 + sum(struct.unpack_from("<QQ", data, 12)) > len(data):
+                raise FormatError("Truncated 7-Zip archive")
+            if zlib.crc32(data[12:32]) != struct.unpack_from("<I", data, 8)[0]:
+                raise FormatError("Damaged 7-Zip start header")
         yield from libarchive_members(data, kind, limit, password, warnings, archive_library)
 
 
@@ -614,17 +643,19 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, o
         raise FormatError(f"Could not load libarchive from {library}: {exc}") from exc
 
     def bind(name, result, *args):
-        function = getattr(lib, name)
+        function = getattr(lib, name, None)
+        if function is None:
+            raise FormatError(f"Installed libarchive lacks {name}")
         function.restype = result
         function.argtypes = args
         return function
 
     pointer = c.c_void_p
+    release = bind("archive_read_free", c.c_int, pointer)
+    error = bind("archive_error_string", c.c_char_p, pointer)
     reader = bind("archive_read_new", pointer)()
     if not reader:
         raise FormatError("Could not create libarchive reader")
-    release = bind("archive_read_free", c.c_int, pointer)
-    error = bind("archive_error_string", c.c_char_p, pointer)
 
     def require_ok(status):
         if status != 0:

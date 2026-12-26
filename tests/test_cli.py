@@ -166,6 +166,18 @@ class CliTest(unittest.TestCase):
         output, report = self.run_unpack(archive, "archive result")
         self.assertEqual([layer["format"] for layer in report["layers"]], ["zip", "gzip", "unknown"])
         self.assertEqual((output / report["layers"][-1]["path"]).read_bytes(), b"fixture text")
+        archive.write_bytes(b"preamble\n" + archive.read_bytes())
+        _, report = self.run_unpack(archive, "with prefix")
+        self.assertEqual(report["format"], "zip")
+
+    def test_blocked_archive_and_self_extractor(self):
+        damaged = b"7z\xbc\xaf\x27\x1c\0\4" + bytes(24)
+        self.source.write_bytes(damaged)
+        _, report = self.run_unpack(self.source, "blocked", code=1)
+        self.assertEqual(report["status"], "blocked")
+        self.source.write_bytes(pe_fixture() + damaged)
+        _, report = self.run_unpack(self.source, "sfx", "--recursive", "--no-backends")
+        self.assertEqual((report["status"], report["layers"][1]["status"]), ("partial", "blocked"))
 
     def test_archive_overlay_selects_the_only_program_among_data_files(self):
         archive = self.root / "contents.zip"
@@ -266,6 +278,9 @@ class CliTest(unittest.TestCase):
     def test_summary_gives_the_reservations_of_the_report(self):
         rebuilt = {"path": "images/rebuilt.exe", "entry_unknown": True}
         cases = [
+            ({"status": "partial", "warnings": ["Skipped ZIP member a: Bad password for file 'a'"]}, "correct password"),
+            ({"warnings": ["Skipped zip member a: Incorrect passphrase"]}, "correct password"),
+            ({"warnings": ["The archive header is encrypted, but currently not supported"]}, "password protection"),
             ({"still_packed": True}, "signs of packing"),
             ({"rebuild_omitted": True}, "did not fit in the output limit"),
             ({"rebuild_incomplete": True}, "did not finish rebuilding"),
@@ -517,6 +532,16 @@ class CliTest(unittest.TestCase):
         self.assertEqual(report["layers"][2]["status"], "extracted")
         self.assertEqual(report["final_result"]["layer"], 1)
 
+    def test_dotnet_resource_limit_is_reported(self):
+        from tests.test_recovery import DotNetTests
+        self.source.write_bytes(DotNetTests.assembly(self, {str(i): b"x" for i in range(129)}))
+        _, report = self.run_unpack(self.source, "resources", "--no-backends")
+        self.assertEqual((report["status"], report["dotnet"]["resources_omitted"]), ("partial", 1))
+        self.assertIn("128 of 129", " ".join(report["warnings"]))
+        self.source.write_bytes(DotNetTests.assembly(self, {"costura.a.dll.compressed": b"broken"}))
+        _, report = self.run_unpack(self.source, "bad costura", "--no-backends")
+        self.assertEqual((report["status"], report["dotnet"]["resources_omitted"]), ("partial", 1))
+
     def test_triage_iocs_byovd_and_annotations(self):
         # Build a minimal embedded native kernel driver (subsystem=1) with gdrv markers
         drv = pe_fixture()
@@ -554,6 +579,20 @@ class CliTest(unittest.TestCase):
         self.assertEqual(report["total_files"], 2)
         self.assertEqual(report["status"], "completed")
         self.assertTrue((out / "summary.md").is_file())
+
+    def test_batch_shares_output_limit(self):
+        batch = self.root / "batch"
+        batch.mkdir()
+        for name in ("one.gz", "two.gz"):
+            (batch / name).write_bytes(gzip.compress(bytes(600000)))
+        out, report = self.run_unpack(batch, "limited batch", "--max-output", 1)
+        self.assertEqual(report["status"], "partial")
+        self.assertLessEqual(sum(p.stat().st_size for p in out.rglob("*") if p.is_file()), 1 << 20)
+
+    def test_batch_summary_mentions_files_left_out(self):
+        report = {"format": "batch", "input": {"path": "samples"}, "total_files": 128,
+                  "warnings": ["Batch input limit reached (128 files)"]}
+        self.assertIn("Batch input limit reached", render_summary_markdown(report))
 
     def test_unicorn_self_unpacking_pe(self):
         import unpack_unicorn

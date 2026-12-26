@@ -24,6 +24,10 @@ class _Shell(BatchFiles, PowerShell, Shell):
         """What a program that a script starts runs in turn."""
         return command_contexts(command, self.world, folder, self.level + 1, doubtful or self.doubtful)
 
+    def ps_hosted(self, engine, code):
+        reader = _Shell(self.world, cwd=self.cwd)
+        return _commands(run_script(engine, code, reader), self.world)
+
 
 def command_steps(command, *world):
     """Yield commands and whether their execution is uncertain."""
@@ -159,9 +163,10 @@ def _command_contexts(command, world, cwd, depth, doubtful):
             target = ""
         if target:
             remote = any(option.startswith("/node:") for option in options)
-            runs = _forfiles_runs(target, args, world, cwd) if tool == "forfiles" else ((target, cwd),)
-            for line, folder in runs:
-                yield from command_contexts(line, world, folder, depth + 1, doubtful or remote or tool == "forfiles")
+            runs = _forfiles_runs(target, args, world, cwd) if tool == "forfiles" else ((target, cwd, remote),)
+            for line, folder, uncertain in runs:
+                for part, guard, current in command_contexts(line, world, folder, depth + 1, doubtful or uncertain):
+                    yield part, guard or tool == "forfiles", current
         elif created:
             yield _unknown_start(command), True, cwd
         return
@@ -174,8 +179,9 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         # SCHTASKS reads quotes inside the quotes of /tr as quotes around the program.
         command = re.sub(r"""(/tr\s+")(?:'([^'"]*)'|\\"([^"\\]*(?:\\(?!")[^"\\]*)*)\\")""",
                          lambda m: m[1] + (m[2] or m[3] or ""), command, flags=re.I)
+    caller, cuts = world.waiting_for(tool), world.cuts
     yield command, doubtful or tool == "at", cwd
-    if not observed:
+    if not observed and not (caller and caller.returned and cuts == world.cuts):
         world.unknown_command(inner, shell_path(folder, cwd) if folder else cwd)
     if tool in ("mshta", "rundll32", "regsvr32", "wscript", "cscript"):
         reader = _Shell(world, cwd=cwd, doubtful=doubtful)

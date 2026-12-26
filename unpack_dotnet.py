@@ -238,11 +238,18 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
                 result["pinvokes"].append(f"{dll}!{fn}")
 
     # ManifestResource (0x28) + Costura.Fody decompression
+    def omitted(message, count=1):
+        result["resources_omitted"] = result.get("resources_omitted", 0) + count
+        if warnings is not None:
+            warnings.append(message)
+
     res_base_off = pe.file_offset(res_rva, min(res_size, 4)) if res_rva and res_size else None
     extracted_bytes = 0
     if 0x28 in toffs:
         rsz = row_sizes[0x28]
         imp_sz = coded(2, (0x26, 0x23, 0x27))
+        if rc[0x28] > MAX_RESOURCES:
+            omitted(f"Only the first {MAX_RESOURCES} of {rc[0x28]} .NET resources were inspected.", rc[0x28] - MAX_RESOURCES)
         for i in range(min(rc[0x28], MAX_RESOURCES)):
             row_off = toffs[0x28] + i * rsz
             r_offset, r_flags = struct.unpack_from("<II", image, row_off)
@@ -283,9 +290,9 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
                                     "size": len(plain),
                                     "sha256": sha256(plain).hexdigest(),
                                 })
-                            elif warnings is not None:
-                                warnings.append(f"Could not save Costura resource {rname}: " +
-                                                ("Deflate stream could not be decoded" if plain is None else "output limit reached"))
+                            else:
+                                reason = "Deflate stream could not be decoded" if plain is None else "output limit reached"
+                                omitted(f"Could not save Costura resource {rname}: {reason}")
                             continue
                         if low.startswith("costura."):
                             continue
@@ -309,8 +316,7 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
                         if stage is None:
                             continue
                         if extracted_bytes + len(plain) > limit:
-                            if warnings is not None:
-                                warnings.append(f".NET resource {rname} exceeds the remaining output limit.")
+                            omitted(f".NET resource {rname} exceeds the remaining output limit.")
                             continue
                         bucket = "inflated" if method == "deflate" else "embedded_images"
                         rel = f"dotnet/{bucket}/{i:03d}-{_sanitize_name(rname)}"

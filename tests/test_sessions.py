@@ -79,6 +79,31 @@ class SessionTests(unittest.TestCase):
         (source / "added").write_bytes(b"new")
         self.cli(source, "--replay", self.first, "-o", self.root / "third", code=2)
 
+    def test_batch_does_not_index_its_password_file(self):
+        batch = self.root / "batch"
+        batch.mkdir()
+        self.input.rename(batch / "file.gz")
+        password = batch / "secret.txt"
+        password.write_bytes(b"private")
+        self.cli(batch, "--password-file", password, "-o", self.first)
+        self.assertEqual(json.loads((self.first / "report.json").read_bytes())["total_files"], 1)
+        self.assertNotIn(sha256(b"private").hexdigest().encode(), (self.first / "session.json").read_bytes())
+        self.cli(password, "--password-file", password, "-o", self.second, code=2)
+
+    def test_empty_password_file_is_an_error(self):
+        password = self.root / "pass"
+        password.write_bytes(b"\r\n")
+        self.assertIn("empty", self.cli(self.input, "--password-file", password, "-o", self.first, code=2).stderr)
+
+    def test_older_session_defaults_missing_limits(self):
+        self.cli(self.input, "-o", self.first)
+        path = self.first / "session.json"
+        session = json.loads(path.read_bytes())
+        for key in ("time_limit", "max_output"):
+            del session["options"][key]
+        path.write_text(json.dumps(session))
+        self.cli(self.input, "--replay", self.first, "-o", self.second)
+
     def test_corruption_between_index_and_publish_aborts(self):
         write = unpack_integrity.write_index
 

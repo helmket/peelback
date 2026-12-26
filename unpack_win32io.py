@@ -5,7 +5,7 @@ from dataclasses import replace
 import datetime
 from fnmatch import fnmatchcase
 from hashlib import sha256
-from itertools import islice
+from itertools import count as counter, islice
 import ntpath
 import re
 import struct
@@ -185,6 +185,7 @@ class Win32IO:
         self.restarts = {}  # Launches of the sample's own file and their contents.
         self.registrations = {}
         self.registration_count = 0
+        self.script_source = counter(1)  # For what the scripts of all processes leave to chance.
         self.uncertain_registrations = set()
         self.conditional_registrations = {}
         self.scheduled_actions_at_end = {}
@@ -693,6 +694,10 @@ class Win32IO:
         verb, *tail = part.split(None, 1)
         verb, rest = PS_REGISTRY.get(verb.casefold(), verb.casefold()), tail[0] if tail else ""
         switches = ("force", "passthru")
+        if verb == "register-wmiconsumer":
+            _, options, _, _ = _ps_parameters(rest, ("name", "command"), ())
+            return self.registration_actions(("wmi", options.get("name", "").casefold()), "create",
+                                             ((options.get("command", ""), ""),), certain, force=True)
         if verb.endswith("-scheduledtask"):
             action = {"register": "create", "set": "update", "unregister": "delete", "disable": "update",
                       "enable": "update", "start": "start"}.get(verb.split("-")[0])
@@ -1003,6 +1008,7 @@ class Win32IO:
                 yield from actions_for(part, current, uncertain, current, parent_registration=registration)
 
         world = World(expand, exists, glob, directory, read, write, tree, may_write, self.note_script)
+        world.source = self.script_source
         world.files.update(self.script_unknown)
         world.active = run != "scheduled"
         if final:
@@ -1102,7 +1108,7 @@ class Win32IO:
             empty = tuple(islice((file["path"] for file in reversed(self.disk.values())
                                   if not file["data"] and world.state(file["path"]) is True), MAX_EMPTY_FILES))
             mechanism = {"task": "Scheduled task", "service": "Service", "startup": "Startup folder",
-                         "task-file": "Task file"}
+                         "task-file": "Task file", "wmi": "WMI subscription"}
             source = ((f"Registry {registration[1]} ({registration[2] or 'Default'})" if registration[0] == "run"
                        else mechanism.get(registration[0], registration[0])) if registration else how or ("Service" if service else ""))
             if sources:

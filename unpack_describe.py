@@ -219,6 +219,7 @@ CHECKS = tuple((kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
 # What scripts and command lines do besides starting programs. The model reads them and runs none of it.
 SCRIPT_ACTIONS = {"download-url": ("A script downloads from", "A script may download from"),
                   "request-url": ("A script sends a request to", "A script may send a request to"),
+                  "network-drive": ("A script requests a network drive mapping", "A script may request a network drive mapping"),
                   "windows-tool": ("A script or command line runs a Windows tool", "A script or command line may run a Windows tool"),
                   "add-type-source": ("A script compiles this code", "A script may compile this code")}
 

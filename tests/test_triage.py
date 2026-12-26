@@ -14,7 +14,7 @@ from unpack import PE, Region, gzip_resources, pe_candidates
 from unpack_carve import load_image, pe_at
 from unpack_decode import MAX_SCAN, Budget, find_encoded
 from unpack_triage import (clean_urls, compute_imphash, encoded_managed_resource, exports_to_run, extract_iocs, fingerprint_pe,
-                           loader_signs, packer_evidence, parse_pe_imports, parse_pe_resources, rich_tool)
+                           loader_signs, packer_evidence, parse_pe_imports, parse_pe_resources, parse_tls_callbacks, rich_tool)
 
 
 class UrlCleanupTests(unittest.TestCase):
@@ -47,7 +47,9 @@ class AppendedDataTests(unittest.TestCase):
             archive.writestr("photo.dat", noise)
         start = struct.pack("<QQI", len(noise), 0, 0)
         seven_zip = b"7z\xbc\xaf\x27\x1c\0\4" + struct.pack("<I", zlib.crc32(start)) + start + noise
+        signature = struct.pack("<IHH", len(noise) + 10, 0x200, 2) + b"\x30\x82" + noise
         cases = [(settings + stream.getvalue(), False), (settings + seven_zip, False), (noise, True),
+                 (bytes(8) + signature + bytes(24), False), (signature + noise, True),
                  (noise + stream.getvalue(), True), (settings + seven_zip + noise, True), (seven_zip + noise, True)]
         for overlay, unknown in cases:
             pe = SimpleNamespace(cli_rva=0, sections=[], appended=lambda data, part=overlay: (0, part))
@@ -91,6 +93,13 @@ def import_section(descriptors):
 
 
 class StaticPartsTests(unittest.TestCase):
+    def test_arm64_tls_uses_pe32_plus_addresses(self):
+        base = 0x140000000
+        tls = struct.pack("<24xQ8xQQ", base + 0x1028, base + 0x1100, 0)
+        data = bytearray(build_pe([(b".text", 0x1000, tls, CODE)], wide=True, base=base, directories={9: (0x1000, 40)}))
+        struct.pack_into("<H", data, 0x44, 0xAA64)
+        self.assertEqual(parse_tls_callbacks(data, PE.parse(data)), [0x1100])
+
     def test_imphash_follows_pefile_for_ordinals_and_repeated_descriptors(self):
         data = build_pe([(b".rdata", 0x1000, import_section([
             ("WS2_32.dll", [115, 4]), ("kernel32.dll", ["Sleep", "Sleep"]), ("kernel32.dll", ["Sleep"]),
@@ -99,6 +108,7 @@ class StaticPartsTests(unittest.TestCase):
         self.assertEqual(imports["kernel32.dll"], ["Sleep"])
         expected = "ws2_32.wsastartup,ws2_32.connect," + "kernel32.sleep," * 3 + "comctl32.ord17"
         self.assertEqual(compute_imphash(imports), hashlib.md5(expected.encode()).hexdigest())
+        self.assertIsNone(compute_imphash({"library.dll": ["Ordinal#Helper"]}))
 
     def test_the_limit_for_imports_counts_entries_without_a_name(self):
         # 1,024 descriptors that share 8,192 entries without a name.

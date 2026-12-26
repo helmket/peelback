@@ -6,8 +6,10 @@ import json
 import lzma
 import os
 import struct
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 import zlib
 from pathlib import Path
@@ -20,6 +22,24 @@ from unpack_wrappers import extract_asar, extract_pyinstaller
 
 
 class ContainerTests(unittest.TestCase):
+    def test_legacy_tar_without_magic(self):
+        header = bytearray(tarfile.TarInfo("hello").tobuf())
+        header[257:] = bytes(255)
+        header[148:156] = b" " * 8
+        header[148:156] = b"%06o\0 " % sum(header)
+        self.assertEqual(detect_format(bytes(header)), "tar")
+
+    def test_unfinished_seven_zip_header_is_not_an_empty_archive(self):
+        magic = b"7z\xbc\xaf\x27\x1c\0\4"
+        start = struct.pack("<QQI", 5, 20, 0)
+        for blob in (magic + bytes(24), magic + struct.pack("<I", zlib.crc32(start)) + start + b"hello"):
+            with self.assertRaisesRegex(FormatError, "7-Zip"):
+                list(archive_members(blob, "7z", 1024, None, []))
+
+    def test_incompatible_libarchive(self):
+        with patch("unpack_formats.c.CDLL", return_value=object()), self.assertRaisesRegex(FormatError, "libarchive"):
+            list(archive_members(b"!<arch>\n", "ar", 1024, None, [], Path("other")))
+
     def test_managed_resource_images_preserve_original_bytes(self):
         from tests.test_recovery import DotNetTests, PROGRAM
         from unpack import PE
@@ -60,6 +80,12 @@ class ContainerTests(unittest.TestCase):
         warnings = []
         self.assertEqual(list(archive_members(blob, "zip", 1024, None, warnings)), [("ok", b"two")])
         self.assertIn("bad", warnings[0])
+        odd = stream.getvalue().replace(b"bad", b"\0ad")
+        self.assertEqual(list(archive_members(odd, "zip", 1024, None, [])), [("_ad", b"one"), ("ok", b"two")])
+        cut = stream.getvalue()[:-2] + b"\x08\0short"
+        warnings = []
+        self.assertEqual(len(list(archive_members(cut, "zip", 1024, None, warnings))), 2)
+        self.assertIn("comment is truncated", warnings[0])
         self.assertEqual(detect_format(b"MZ" + b"PK\x05\x06" + bytes(40)), "pe")
         # A directory so large that it would start before the file.
         damaged = stream.getvalue()[:-10] + b"\xff\xff\xff\x7f" + stream.getvalue()[-6:]
@@ -179,9 +205,17 @@ class ContainerTests(unittest.TestCase):
     def test_asar_reports_members_in_adjacent_directory(self):
         header = b'{"files":{"a":{"unpacked":true,"files":{"native.node":{"size":9}}}}}'
         asar = struct.pack("<4I", 4, len(header) + 8, len(header) + 4, len(header)) + header
-        warnings = []
-        self.assertEqual(list(archive_members(asar, "asar", 1024, None, warnings)), [])
+        warnings, lost = [], []
+        self.assertEqual(list(archive_members(asar, "asar", 1024, None, warnings, lost=lost)), [])
         self.assertRegex(warnings[0], r"\.asar\.unpacked")
+        self.assertEqual(lost, ["asar"])
+
+    def test_invalid_asar_member_does_not_hide_a_sibling(self):
+        from tests.test_cli import asar
+        blob = asar({"files": {"bad": None, "ok": {"offset": "0", "size": 2}}}, b"ok")
+        warnings = []
+        self.assertEqual(list(archive_members(blob, "asar", 1024, None, warnings)), [("ok", b"ok")])
+        self.assertIn("invalid metadata: bad", warnings[0])
 
 
 class TextAndNoteTests(unittest.TestCase):

@@ -3,7 +3,8 @@
 import base64
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
-from itertools import chain, islice
+from hashlib import shake_128
+from itertools import chain, count, islice
 import ntpath
 import re
 
@@ -26,6 +27,12 @@ SCRIPT_LEX = {
     ".ps1": re.compile(r"""(<#.*?(?:#>|\Z)|(?<![^\s;{}()|&])\#[^\n]*)"""
                        r"""|""" + SCRIPT_STRINGS[".ps1"] + "|`.", re.S),
 }
+# The quotes and dashes that PowerShell takes like the plain ones, outside of a string that begins with a plain quote.
+PS_TYPOGRAPHY = re.compile(
+    r"(?P<kept>" + PS_HERE + r"""|'(?:''|[^'])*'|"(?:\x60.|""|[^"\x60])*"|<#.*?(?:#>|\Z)|(?<![^\s;{}()|&])\#[^\n]*|`.)"""
+    r"""|[\u2018-\u201b](?P<single>[^'\u2018-\u201b\r\n]*)['\u2018-\u201b]"""
+    r"""|[\u201c-\u201e](?P<double>[^"\u201c-\u201e\r\n]*)["\u201c-\u201e]"""
+    r"""|(?<![^\s(|;{])(?P<dash>[\u2013-\u2015])(?=[A-Za-z])""", re.S)
 # A list of numbers written out, as shellcode and small programs stand in a script.
 PS_NUMBERS = re.compile(r"(?:\s*(?:0[xX][\da-fA-F]{1,2}|\d{1,3})\s*,)+\s*(?:0[xX][\da-fA-F]{1,2}|\d{1,3})(?![\w.,])")
 BATCH_DUP = r"[<>]&[0-9]+"
@@ -116,6 +123,10 @@ def _branches(text, left, right, kind=".ps1"):
     return inside, (tail[1] or tail[2]).strip() if tail else ""
 
 
+class _Drawn(int):
+    """A number that a script leaves to chance. A comparison with it stays open."""
+
+
 class World:
     """What scripts and command lines find around them. Each answer may be None for not known."""
 
@@ -138,6 +149,7 @@ class World:
         self.pending_jobs = []
         self.observe = observe
         self.observations = []
+        self.source, self.drawn = count(1), set()  # For what scripts leave to chance, and the texts made from it.
 
     @contextmanager
     def started_by(self, shell):
@@ -178,6 +190,13 @@ class World:
         """The variables that the shells on the way have changed."""
         return {name: value for shell in self.shells for key in shell.names if (name := shell.environment_name(key))
                 if isinstance(value := shell.variable(name), str)}
+
+    def draw(self, size):
+        """Bytes that look random: others at each call, the same in every run."""
+        return shake_128(b"peelback script %d" % next(self.source)).digest(size)
+
+    def chance(self, value):
+        return isinstance(value, _Drawn) or isinstance(value, str) and value in self.drawn
 
     def observation(self, kind, value, doubtful):
         entry = kind, value, doubtful or not self.active
@@ -368,9 +387,11 @@ class World:
         match = PS_TOKEN.match(command)
         head = match[0] if match else ""
         name = _stem(_ps_value(head))
-        if name in READ_COMMANDS | RUNNERS | SHELLS | {"reg"} or PS_READS.fullmatch(name):
+        tail = command[len(head):]
+        if (name in READ_COMMANDS | RUNNERS | SHELLS | {"reg"} or PS_READS.fullmatch(name)
+                or name == "fsutil" and re.match(r"\s+dirty\s+query(?:\s|$)", tail, re.I)):
             return
-        text = command[len(head):] + " " + pipeline
+        text = tail + " " + pipeline
         self.doubt_paths((_ps_value(re.sub(r"^[-/][\w-]+[:=]", "", token)) for token in PS_TOKEN.findall(text)
                           if not re.fullmatch(r"[-/][\w-]+", token)), cwd)
 
@@ -421,6 +442,13 @@ def _replaced(value, old, new, flags=0, count=0):
     if len(value) + hits * (len(new) - len(old)) > MAX_SCRIPT:
         return None
     return pattern.sub(lambda _: new, value, count)
+
+
+def _shaped(value, shape):
+    """A number in one of the plain formats, such as x2 or D4."""
+    if not isinstance(value, int) or not re.fullmatch(r"[xXdD]\d?", shape):
+        raise _Unknown
+    return format(value, f"0{shape[1:] or 1}{'d' if shape[0] in 'dD' else shape[0]}")
 
 
 class _Value:
@@ -487,15 +515,19 @@ class _Value:
                     raise _Unknown
                 continue
             new = _text(self.concatenation()) if self.accept(",") else ""
-            if "$" in new or not re.fullmatch(r"[\w #@!~,;:=%&'-]+", old):
+            shape = re.fullmatch(r"((?:[\w #@!~,;:=%&'/-]|\\[.\[\]()+*?{}|^$\\])+)(\.\*\$?)?", old)
+            if "$" in new or not shape or shape[2] and new:
                 raise _Unknown
-            value = _replaced(_text(value), old, new, flags)
+            plain = re.sub(r"\\(.)", r"\1", shape[1])
+            value = (re.sub(re.escape(plain) + shape[2], "", _text(value), flags=flags) if shape[2]
+                     else _replaced(_text(value), plain, new, flags))
         compare = {"-eq": lambda a, b: a == b, "-ne": lambda a, b: a != b, "-lt": lambda a, b: a < b,
                    "-le": lambda a, b: a <= b, "-gt": lambda a, b: a > b, "-ge": lambda a, b: a >= b}
         if (op := self.peek().casefold()) in compare:
             self.take()
             other = self.concatenation()
-            if type(value) is not type(other) or not isinstance(value, (str, int)):
+            chance = self.shell.world.chance(value) or self.shell.world.chance(other)
+            if chance or type(value) is not type(other) or not isinstance(value, (str, int)):
                 raise _Unknown
             if isinstance(value, str):
                 value, other = value.casefold(), other.casefold()
@@ -560,10 +592,14 @@ class _Value:
 
     @staticmethod
     def format(template, items):
-        parts = re.split(r"(\{\{|\}\}|\{\d{1,3}\})", _text(template))
+        parts = re.split(r"(\{\{|\}\}|\{\d{1,3}(?::[xXdD]\d?)?\})", _text(template))
         if any("{" in part or "}" in part for part in parts[::2]):
             raise _Unknown
-        parts[1::2] = [part[0] if part in ("{{", "}}") else items[int(part[1:-1])] for part in parts[1::2]]
+
+        def item(part):
+            number, _, shape = part[1:-1].partition(":")
+            return _shaped(items[int(number)], shape) if shape else items[int(number)]
+        parts[1::2] = [part[0] if part in ("{{", "}}") else item(part) for part in parts[1::2]]
         return _joined(parts)
 
     def term(self):
@@ -654,7 +690,7 @@ class _Value:
         word = re.compile(r"\s*([\w-]+|%)(?=\s|$|\))").match(self.text, start)
         word = word[1].casefold() if word else ""
         command = word in ("get-content", "gc", "new-object", "get-command", "gcm", "convertto-securestring", "get-variable",
-                           "gv", "split-path")
+                           "gv", "split-path", "new-guid", "get-random", "new-temporaryfile", "get-item", "gi")
         numbers = PS_NUMBERS.match(self.text, start)
         if not (command or numbers or word in self.shell.functions or "|" in self.text):
             return None
@@ -751,9 +787,33 @@ class _Value:
         end = self.tokens[self.at - 1].end() + len(rest)
         while self.at < len(self.tokens) and self.tokens[self.at].start() < end:
             self.at += 1
-        words = [_ps_value(word) for word in PS_TOKEN.findall(self.shell.ps_expand(rest))
-                 if word.casefold() not in ("-path", "-childpath")]
-        if len(words) < 2 or any("$" in word or word.startswith("(") for word in words):
+        words, left = [], rest.strip()
+        while left:
+            if left.startswith(("(", "$(")):
+                group, left = _group(left.lstrip("$"), "(", ")")
+                value = _value(f"({group})", ".ps1", self.shell)
+                if value is None:
+                    raise _Unknown
+                words.append(_text(value))
+            elif member := re.match(r"\$\w+(?:\.\w+)+(?=[\s,]|$)", left):
+                value = _value(member[0], ".ps1", self.shell)
+                if value is None:
+                    raise _Unknown
+                words.append(_text(value))
+                left = left[member.end():]
+            elif token := PS_TOKEN.match(left):
+                left = left[token.end():]
+                word = self.shell.ps_expand(token[0])
+                if word.casefold() in ("-path", "-childpath"):
+                    pass
+                elif "$" in (word := _ps_value(word)):
+                    raise _Unknown
+                else:
+                    words.append(word)
+            else:
+                raise _Unknown
+            left = left.lstrip(", \t\r\n")
+        if len(words) < 2:
             raise _Unknown
         return _path(words)
 
@@ -846,7 +906,7 @@ class _Value:
     def character(value):
         if isinstance(value, str) and len(value) == 1 and ord(value) <= 0xffff:
             return value
-        if type(value) is int and 0 <= value <= 0xffff:
+        if isinstance(value, int) and type(value) is not bool and 0 <= value <= 0xffff:
             return chr(value)
         raise _Unknown
 
@@ -855,6 +915,8 @@ class _Value:
         if word == "currentdirectory" and self.shell.cwd:
             return self.shell.cwd
         if word in ("path", "fullname") and isinstance(value, str):
+            return value
+        if word == "guid" and self.shell.world.chance(value):
             return value
         return self.known(self.shell.ps_member(value, chain, word))
 
@@ -900,6 +962,8 @@ class _Value:
                 return arguments[0].encode(value[1], "replace")
         if isinstance(value, list) and name in ("join", "reverse"):
             return value[::-1] if name == "reverse" else _joined(value, _text(arguments[0]) if arguments else ",")
+        if name == "tostring" and isinstance(value, int) and not isinstance(value, bool) and len(arguments) <= 1:
+            return _shaped(value, _text(arguments[0]) if arguments else "d")
         if isinstance(value, str):
             if name == "replace":
                 old, new = map(_text, arguments)
@@ -914,6 +978,12 @@ class _Value:
                 return parts
             if name in ("tolower", "tolowercase", "toupper", "touppercase"):
                 return value.upper() if "upper" in name else value.lower()
+            if name == "tostring" and len(arguments) == 1 and self.shell.world.chance(value):
+                shape = _text(arguments[0]).casefold()
+                if shape in ("n", "d", "b", "p") and len(value) == 36:
+                    value = {"n": value.replace("-", ""), "d": value, "b": "{" + value + "}", "p": "(" + value + ")"}[shape]
+                    self.shell.world.drawn.add(value)
+                    return value
             if name in ("tostring", "trim"):
                 return value.strip() if name == "trim" else value
         return self.known(self.shell.ps_method(value, chain, name, arguments))
@@ -1016,6 +1086,16 @@ def _script_string(data):
 
 def _script_code(text, kind, mask_strings=False):
     """Blank comments and optionally literals without moving positions or line breaks."""
+    if kind == ".ps1" and not text.isascii():  # Each character gets one in its place, so positions stay.
+        def plain(match):
+            if match["kept"]:
+                return match[0]
+            if match["dash"]:
+                return "-"
+            quote = "'" if match["single"] is not None else '"'
+            return quote + (match["single"] if quote == "'" else match["double"]) + quote
+        text = PS_TYPOGRAPHY.sub(plain, text)
+
     def mask(match):
         return re.sub(r"[^\r\n]", " ", match[0]) if mask_strings or match.lastindex else match[0]
     return SCRIPT_LEX[kind].sub(mask, text)

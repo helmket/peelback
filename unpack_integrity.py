@@ -83,12 +83,19 @@ def _references(report):
     overlay = (report.get("wrappers") or {}).get("overlay") or {}
     if overlay.get("path"):
         yield overlay
+    for kind in ("asar", "pyinstaller"):
+        for item in ((report.get("wrappers") or {}).get(kind) or {}).get("items", ()):
+            if item.get("path") and item.get("sha256"):
+                yield {**item, "path": f"wrappers/{kind}/{item['path']}"}
     managed = report.get("dotnet") or {}
     for key in ("costura_extracted", "inflated", "embedded_images"):
         for item in managed.get(key, ()):
             if item.get("path"):
                 yield item
     for backend in report.get("backends", ()):
+        for item in backend.get("artifacts", ()):
+            if item.get("sha256") and (item.get("path") or item.get("name")):
+                yield {**item, "path": item.get("path") or f"backends/{backend['backend']}/{item['name']}"}
         if backend.get("backend") == "unicorn":
             for item in backend.get("dumped_payloads", ()):
                 if item.get("path") and item.get("sha256"):

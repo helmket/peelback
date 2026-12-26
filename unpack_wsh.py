@@ -35,6 +35,7 @@ MAX_BUILT = 64 << 20  # Text, bytes and elements that one script may hold at a t
 MAX_COPIED = 1 << 31  # What its operators may copy while they build them.
 MAX_CALLS = 24  # Nested calls.
 MAX_EVALS = 12  # Code that code executes.
+MAX_LOOP_EXITS = 12  # Possible early exits kept for one loop.
 MAX_WARPS = 3
 MAX_STARTS = 256  # Commands of one script.
 MAX_MATCHING = 3  # Seconds for all regular expressions of one script.
@@ -82,6 +83,7 @@ class _Value:
 
 
 UNKNOWN = _Value()
+MAY_BREAK = object()
 
 
 class Signal(Exception):
@@ -98,6 +100,9 @@ class Obj:
     def __init__(self, kind, name="", **props):
         self.kind, self.name, self.props = kind, name, props
         self.prototype = None
+
+    def member_key(self, name):
+        return name if self.kind == "any" and self.name in ("object", "prototype", "global") else name.casefold()
 
 
 class Func:
@@ -460,19 +465,18 @@ class Runner:
             elif kind == "block":
                 yield from self.block(node[2], scope)
             elif kind == "function":
-                self.put(scope.vars, node[2], Func(node[2], *node[3], scope, False))
+                function = Func(node[2], *node[3], scope, False)
+                self.put(scope.vars, node[2], function)
+                if scope is self.scopes["js"] and not self.doubt:
+                    self.functions["js"][node[2]] = function
             elif kind == "if":
                 test = self.truth((yield from self.value(node[2], scope)), scope.vbs)
                 if test is None:
                     yield from self.either(scope, self.block(node[3], scope), self.block(node[4], scope))
                 else:
                     yield from self.block(node[3] if test else node[4], scope)
-            elif kind == "loop":
-                yield from self.loop(node, scope)
-            elif kind == "count":
-                yield from self.count(node, scope)
-            elif kind == "each":
-                yield from self.each(node, scope)
+            elif kind in ("loop", "count", "each"):
+                yield from self.repeat(node, scope)
             elif kind == "switch":
                 yield from self.switch(node, scope)
             elif kind == "with":
@@ -522,7 +526,7 @@ class Runner:
             return [build(at + 1) for _ in range(max(lengths[at], 0))]
         return build(0)
 
-    def body(self, statements, scope):
+    def body(self, statements, scope, repeat=False):
         """One turn of a loop. False when the loop is left."""
         try:
             yield from self.block(statements, scope)
@@ -533,9 +537,41 @@ class Runner:
                 raise
         finally:
             self.maybe.discard("continue")
-        if "break" in self.maybe:
-            return False
+        if repeat and "break" in self.maybe:
+            self.maybe.discard("break")
+            yield MAY_BREAK
         return True
+
+    def repeat(self, node, scope):
+        turns = getattr(self, node[0])(node, scope)
+
+        def ways(depth):
+            for effect in turns:
+                if effect is not MAY_BREAK:
+                    yield effect
+                    continue
+                if self.world.within(depth < MAX_LOOP_EXITS):
+                    # Merge stopping here with all later turns that may run.
+                    yield from self.either(scope, ways(depth + 1), iter(()))
+                else:
+                    self.forget(node, scope)
+                    if node[0] == "count":
+                        self.assign_name(node[2], UNKNOWN, scope)
+                    elif node[0] == "each":
+                        yield from self.store(node[2], UNKNOWN, scope)
+                return
+
+        outer = "break" in self.maybe
+        self.maybe.discard("break")
+        self.doubt += outer
+        try:
+            yield from ways(0)
+        finally:
+            turns.close()
+            self.maybe.discard("break")
+            self.doubt -= outer
+            if outer:
+                self.maybe.add("break")
 
     def too_long(self, node, scope, started):
         if started - self.left < max(3 * self.left, MAX_STEPS // 8):
@@ -551,45 +587,41 @@ class Runner:
             yield from self.execute(first, scope)
         endless = (not test or test[0] == "lit" and bool(test[1])) and (not last or last[0] == "lit" and bool(last[1]))
         started, idle, turns = self.left, 0, 0
-        try:
-            while True:
-                self.step()
-                before, slept = self.activity, self.sleeps
-                if test:
-                    truth = self.truth((yield from self.value(test, scope)), scope.vbs)
-                    if truth is False:
-                        return
+        while True:
+            self.step()
+            before, slept = self.activity, self.sleeps
+            if test:
+                truth = self.truth((yield from self.value(test, scope)), scope.vbs)
+                if truth is False:
+                    return
+                if truth is None:
+                    def once():
+                        if (yield from self.body(statements, scope)) and step:
+                            yield from self.execute(step, scope)
+                    yield from self.either(scope, once(), iter(()))
+                    return
+            if not (yield from self.body(statements, scope, repeat=True)):
+                return
+            if step:
+                yield from self.execute(step, scope)
+            if last:
+                truth = self.truth((yield from self.value(last, scope)), scope.vbs)
+                if truth is not True:
                     if truth is None:
-                        def once():
-                            yield from self.body(statements, scope)
-                            if step:
-                                yield from self.execute(step, scope)
-                        yield from self.either(scope, once(), iter(()))
-                        return
-                if not (yield from self.body(statements, scope)):
+                        self.forget(node, scope)
                     return
-                if step:
-                    yield from self.execute(step, scope)
-                if last:
-                    truth = self.truth((yield from self.value(last, scope)), scope.vbs)
-                    if truth is not True:
-                        if truth is None:
-                            self.forget(node, scope)
-                        return
-                if self.sleeps != slept:
-                    # A loop that waits, or that repeats its work for ever. One that only its own exits leave
-                    # does not let the script go on from here for certain.
-                    idle = idle + 1 if self.activity - before <= 1 else 0
-                    turns += 1
-                    if endless and turns > MAX_WARPS:
-                        self.maybe.add("quit")
-                        return
-                    if idle > MAX_WARPS:
-                        return
-                if self.too_long(node, scope, started):
+            if self.sleeps != slept:
+                # A loop that waits, or that repeats its work for ever. One that only its own exits leave
+                # does not let the script go on from here for certain.
+                idle = idle + 1 if self.activity - before <= 1 else 0
+                turns += 1
+                if endless and turns > MAX_WARPS:
+                    self.maybe.add("quit")
                     return
-        finally:
-            self.maybe.discard("break")
+                if idle > MAX_WARPS:
+                    return
+            if self.too_long(node, scope, started):
+                return
 
     def count(self, node, scope):
         _, _, name, first, last, step, statements = node
@@ -601,24 +633,20 @@ class Runner:
         except _Unknown:
             self.assign_name(name, UNKNOWN, scope)
             yield from self.either(scope, self.body(statements, scope), iter(()))
-            self.maybe.discard("break")
             return
         started = self.left
-        try:
-            if not statements and all(type(bound) is int for bound in (value, end, stride)) and stride:
-                value += max(0, (end - value) // stride + 1) * stride
-            while value <= end if stride >= 0 else value >= end:
-                self.step()
-                self.assign_name(name, value, scope)
-                if not (yield from self.body(statements, scope)):
-                    return
-                current = self.lookup(name, scope)
-                if not isinstance(current, (int, float)) or self.too_long(node, scope, started):
-                    return
-                value = whole(current + stride)
+        if not statements and all(type(bound) is int for bound in (value, end, stride)) and stride:
+            value += max(0, (end - value) // stride + 1) * stride
+        while value <= end if stride >= 0 else value >= end:
+            self.step()
             self.assign_name(name, value, scope)
-        finally:
-            self.maybe.discard("break")
+            if not (yield from self.body(statements, scope, repeat=True)):
+                return
+            current = self.lookup(name, scope)
+            if not isinstance(current, (int, float)) or self.too_long(node, scope, started):
+                return
+            value = whole(current + stride)
+        self.assign_name(name, value, scope)
 
     def each(self, node, scope):
         _, _, target, collection, statements, keys = node
@@ -634,17 +662,13 @@ class Runner:
         if not isinstance(items, (list, bytes)):
             yield from self.store(target, UNKNOWN, scope)
             yield from self.either(scope, self.body(statements, scope), iter(()))
-            self.maybe.discard("break")
             return
         started = self.left
-        try:
-            for item in list(items[:MAX_STEPS]):
-                self.step()
-                yield from self.store(target, item, scope)
-                if not (yield from self.body(statements, scope)) or self.too_long(node, scope, started):
-                    return
-        finally:
-            self.maybe.discard("break")
+        for item in list(items[:MAX_STEPS]):
+            self.step()
+            yield from self.store(target, item, scope)
+            if not (yield from self.body(statements, scope, repeat=True)) or self.too_long(node, scope, started):
+                return
 
     def switch(self, node, scope):
         _, _, subject, cases, falls = node
@@ -822,7 +846,7 @@ class Runner:
         if kind == "object":
             made = Obj("any", "object")
             for key, item in node[1]:
-                made.props[key.casefold()] = self.keep((yield from self.value(item, scope)))
+                made.props[key] = self.keep((yield from self.value(item, scope)))
             return made
         if kind == "lambda":
             own = Scope(scope.vbs, scope)
@@ -1040,10 +1064,12 @@ class Runner:
                 keys.append((yield from self.value(argument, scope)))
             if target[1][0] == "member":
                 owner = yield from self.value(target[1][1], scope)
-                if isinstance(owner, Obj) and owner.kind != "any":
+                if isinstance(owner, Obj) and owner.kind == "dictionary" and target[1][2].casefold() == "item":
+                    holder = owner
+                elif isinstance(owner, Obj) and owner.kind != "any":
                     holder = yield from self.get(owner, target[1][2], scope, target[1][1])
                 else:
-                    holder = owner.props.get(target[1][2].casefold(), UNKNOWN) if isinstance(owner, Obj) else UNKNOWN
+                    holder = owner.props.get(owner.member_key(target[1][2]), UNKNOWN) if isinstance(owner, Obj) else UNKNOWN
             else:
                 holder = yield from self.value(target[1], scope)
             self.set_element(holder, keys, value)
@@ -1072,7 +1098,7 @@ class Runner:
                 self.put(self.shell.names, keys[0].casefold(), value if isinstance(value, str) else UNKNOWN)
         elif isinstance(owner, Obj) and keys and keys[0] is not UNKNOWN:
             try:
-                self.put(owner.props, text_of(keys[0], False).casefold(), value)
+                self.put(owner.props, owner.member_key(text_of(keys[0], False)), value)
             except _Unknown:
                 pass
 
@@ -1081,19 +1107,29 @@ class Runner:
         if len(items) >= 10000:
             return
         plain = isinstance(key, (str, int, float))
-        if not plain or key not in values:
+        identity = self.dictionary_key(owner, key)
+        if identity is UNKNOWN or not plain or identity not in values:
             self.reshape(items)
-            items.append(key if plain else UNKNOWN)
-        if plain:
-            self.put(values, key, value)
+            items.append(key if plain and identity is not UNKNOWN else UNKNOWN)
+        if plain and identity is not UNKNOWN:
+            self.put(values, identity, value)
 
     @staticmethod
-    def dictionary_get(owner, key):
+    def dictionary_key(owner, key):
+        if not isinstance(key, str):
+            return key
+        mode = owner.props.get("comparemode", 0)
+        if mode is UNKNOWN:
+            return UNKNOWN
+        return key.casefold() if mode == 1 else key
+
+    def dictionary_get(self, owner, key):
         """The value of a key. MISSING when there is none, UNKNOWN when that cannot be told."""
         items, values = owner.props["items"], owner.props["values"]
         if not isinstance(key, (str, int, float)):
             return UNKNOWN
-        return values.get(key, UNKNOWN if UNKNOWN in items or len(items) >= 10000 else MISSING)
+        key = self.dictionary_key(owner, key)
+        return UNKNOWN if key is UNKNOWN else values.get(key, UNKNOWN if UNKNOWN in items or len(items) >= 10000 else MISSING)
 
     def element(self, owner, key, scope):
         if isinstance(owner, Obj):
@@ -1147,7 +1183,7 @@ class Runner:
             owner = yield from self.value(callee[1], scope)
             name = callee[2]
             if isinstance(owner, Obj):
-                target = self.property_of(owner, name.casefold())
+                target = self.property_of(owner, name)
                 if isinstance(target, Func):
                     return (yield from self.call(target, nodes, scope, owner))
             values = yield from self.arguments(nodes, scope)
@@ -1302,15 +1338,18 @@ class Runner:
         if not values or not all(isinstance(value, str) for value in values):
             return UNKNOWN
         names = [name.strip() for value in values[:-1] for name in value.split(",") if name.strip()]
-        statements = self.parse(values[-1], "js")[0]
+        statements = self.parse(values[-1], "js", hoist=False)[0]
         return Func("", [(name, False) for name in names], statements, self.scopes["js"], False)
 
-    def parse(self, code, kind, scope=None):
+    def parse(self, code, kind, scope=None, hoist=True):
         self.step(1 + len(code) // 64)
         statements, parser = parse(code, kind)
         self.declared[kind] |= parser.declared
         if parser.tokens.cut:
             self.world.within(False)
+        if not hoist:
+            declarations = [("function", "", name, function) for name, function in parser.functions.items()]
+            return declarations + [statement for statement in statements if statement[0] != "function"], parser
         if scope is None:
             scope = self.scopes[kind]
         for name, function in parser.functions.items():
@@ -1710,8 +1749,9 @@ class Runner:
         for _ in range(MAX_CALLS):
             if not isinstance(owner, Obj):
                 break
-            if name in owner.props:
-                return owner.props[name]
+            key = owner.member_key(name)
+            if key in owner.props:
+                return owner.props[key]
             owner = owner.prototype
         return MISSING
 
@@ -1741,9 +1781,11 @@ class Runner:
             method = props["methods"].get(low)
             return (yield from self.call(method, [], scope, owner)) if method else UNKNOWN
         if kind == "any":
-            found = self.property_of(owner, low)
+            found = self.property_of(owner, name)
             if found is not MISSING:
                 return found
+            if owner.name in ("object", "prototype", "global"):
+                return None
         if kind == "err":
             return props["state"].get({"number": "number", "description": "description"}.get(low, low),
                                       0 if low == "number" else "")
@@ -1819,7 +1861,7 @@ class Runner:
             if low == "keys":
                 return list(props["items"])
             if low == "items":
-                return [props["values"].get(key, UNKNOWN) for key in props["items"]]
+                return [self.dictionary_get(owner, key) for key in props["items"]]
         if kind in ("arraylist", "arguments", "namedarguments") and low in ("count", "length"):
             return len(props["list"])
         if kind == "namespace" and low in ("self", "path", "title"):
@@ -1845,8 +1887,6 @@ class Runner:
         if low in props:
             return props[low]
         if kind in ("any", "task", "regexp", "http", "window"):
-            if kind == "any" and owner.name in ("object", "prototype", "global"):
-                return None
             return UNKNOWN
         if kind == "match":
             return UNKNOWN
@@ -1892,7 +1932,7 @@ class Runner:
                 value = value if isinstance(value, int) else UNKNOWN
             elif low == "charset":
                 value = value.casefold() if isinstance(value, str) else UNKNOWN
-        self.put(props, low, value)
+        self.put(props, owner.member_key(name), value)
 
     def start(self, method, values, scope, directory=None):
         """What Run, Exec, ShellExecute and Create start."""
@@ -2128,7 +2168,8 @@ class Runner:
         def index(at, default):
             if at >= len(values) or values[at] is None:
                 return default
-            return integer(known(values[at]), False)
+            value = number(known(values[at]), False)
+            return 0 if math.isnan(value) else int(max(-MAX_TEXT, min(MAX_TEXT, value)))
 
         if name == "charAt":
             at = index(0, 0)
@@ -2322,6 +2363,15 @@ class Runner:
             if name in ("item", ""):
                 return owner.props["list"].get(key, UNKNOWN)
         return UNKNOWN
+        yield
+
+    def on_network(self, owner, name, values, scope):
+        if name == "mapnetworkdrive" and len(values) >= 2 and all(isinstance(item, str) for item in values[:2]):
+            self.world.observation("network-drive", list2cmdline(values[:2]), self.doubtful())
+            if scope.vbs:
+                self.put(self.scopes["vbs"].state, "number", UNKNOWN)
+            return None
+        return MISSING
         yield
 
     def on_err(self, owner, name, values, scope):
@@ -2577,6 +2627,8 @@ class Runner:
         return UNKNOWN
 
     def text_file(self, path, name, values, scope):
+        if isinstance(path, str):
+            path = shell_path(path, self.shell.cwd)
         opening = name == "opentextfile"
         mode = values[1] if opening and len(values) > 1 and values[1] is not None else 1 if opening else 2
         unicode = values[3 if opening else 2] if len(values) > (3 if opening else 2) else False
@@ -2620,7 +2672,7 @@ class Runner:
         props["saved"] = True
         path = props["path"]
         if isinstance(path, str):
-            self.shell.write_file(path, list(props["parts"]), self.doubtful())
+            self.shell.write_file(path, (None if part is UNKNOWN else part for part in props["parts"]), self.doubtful())
 
     def on_textstream(self, owner, name, values, scope):
         props = owner.props
@@ -2855,15 +2907,19 @@ class Runner:
             return None if found is MISSING else found
         if name == "exists":
             found = self.dictionary_get(owner, first)
-            return False if found is MISSING else True if found is not UNKNOWN or first in list(props["values"]) else UNKNOWN
+            key = self.dictionary_key(owner, first)
+            return False if found is MISSING else True if found is not UNKNOWN or (
+                isinstance(key, (str, int, float)) and key in props["values"]) else UNKNOWN
         if name in ("remove", "removeall"):
             self.reshape(props["items"])
             if name == "removeall":
                 del props["items"][:]
                 self.put(props, "values", {})
-            elif first in props["items"]:
-                props["items"].remove(first)
-                self.put(props, "values", {key: value for key, value in props["values"].items() if key != first})
+            else:
+                key = self.dictionary_key(owner, first)
+                if isinstance(key, (str, int, float)) and key in props["values"]:
+                    props["items"][:] = [item for item in props["items"] if self.dictionary_key(owner, item) != key]
+                    self.put(props, "values", {item: value for item, value in props["values"].items() if item != key})
             return None
         return MISSING
         yield
@@ -3069,7 +3125,7 @@ class Runner:
         """Run parts of (language, code, how), where how says whether the part runs by itself."""
         parsed = []
         for kind, code, runs in parts:
-            statements, _ = self.parse(code, kind)
+            statements, _ = self.parse(code, kind, hoist=not (self.page and kind == "js"))
             parsed.append((kind, statements, runs))
         try:
             for kind, statements, runs in parsed:

@@ -332,7 +332,11 @@ def has_encoded_run(blob):
 
 def _detached_signature(blob):
     """Whether appended data is an Authenticode signature that the headers no longer mention."""
-    return blob[4:10] == b"\x00\x02\x02\x00\x30\x82" and 0 <= len(blob) - struct.unpack_from("<I", blob)[0] < 16
+    start = blob.find(b"\x00\x02\x02\x00\x30\x82", 4, 4096) - 4
+    if start < 0 or blob[:start].strip(b"\0"):
+        return False
+    size, = struct.unpack_from("<I", blob, start)
+    return 10 <= size <= len(blob) - start and blob.count(0, start + size) == len(blob) - start - size
 
 
 def is_codepage_table(blob):
@@ -628,7 +632,7 @@ IMPHASH_NAME = re.compile(r"[A-Za-z0-9._?@$()<>]+")  # pefile leaves other names
 
 def function_name(dll, function):
     """An imported function as tools name it. Ordinals of a few DLLs have known names."""
-    if not function.startswith("Ordinal#"):
+    if not re.fullmatch(r"Ordinal#[0-9]+", function):
         return function
     number = int(function[8:])
     return ORDINAL_NAMES.get(dll.lower(), {}).get(number) or f"ord{number}"
@@ -838,20 +842,25 @@ def exports_to_run(data, pe):
     return [(name, rva) for rva, name in functions.items()][:MAX_EXPORT_RUNS], len(functions)
 
 
+def _pe32_plus(data):
+    nt, = struct.unpack_from("<I", data, 0x3C)
+    return struct.unpack_from("<H", data, nt + 24)[0] == 0x20B
+
+
 def tls_directory(data, pe):
     """The addresses in the TLS directory: start and end of the template, index, callbacks, size of the zero fill."""
     rva, size = _pe_data_directory(data, pe, 9)
-    is_64 = pe.machine == 0x8664
+    is_64 = _pe32_plus(data)
     offset = pe.file_offset(rva, 40 if is_64 else 24) if rva and size >= 24 else None
     return struct.unpack_from("<4QI" if is_64 else "<5I", data, offset) if offset is not None else (0,) * 5
 
 
 def parse_tls_callbacks(data, pe):
     """Parse IMAGE_DIRECTORY_ENTRY_TLS (index 9) callback RVAs for PE32 and PE32+."""
-    is_64 = pe.machine == 0x8664
     cb_va = tls_directory(data, pe)[3]
     if not cb_va or cb_va < pe.image_base:
         return []
+    is_64 = _pe32_plus(data)
     ptr_sz = 8 if is_64 else 4
     ptr_fmt = "<Q" if is_64 else "<I"
     cb_off = pe.file_offset(cb_va - pe.image_base, ptr_sz)
@@ -1627,6 +1636,13 @@ def reservations(report):
     elif report.get("error") or "blocked" in (report.get("status"), extraction.get("status")):
         reason = report.get("error") or extraction.get("reason") or (layers[0].get("reason") if layers else None)
         said.append(f"Unpacking stopped: {reason or 'Peelback could not finish this file'}")
+    problems = [*(report.get("warnings") or ()), *(layer.get("reason") or "" for layer in layers)]
+    if any(re.search(r"bad password for file|incorrect passphrase|passphrase required|is encrypted, password required",
+                     problem, re.I) for problem in problems):
+        said.append("Peelback could not open some archive members without the correct password.")
+    elif any(re.search(r"(?:header|content) is encrypted|encrypted data is not supported|encryption support",
+                       problem, re.I) for problem in problems):
+        said.append("Peelback cannot read this type of password protection.")
     saved = final.get("retained") is not False
     if not saved:
         said.append("Peelback reached a program inside this file, but it did not fit in the output limit.")
@@ -1752,6 +1768,7 @@ def render_summary_markdown(report, read_report=None):
     lines = ["# Peelback Triage Summary", ""]
     if report.get("format") == "batch":
         lines.append(f"- **Batch root:** {_code(report['input']['path'], 500)} ({report['total_files']} files)")
+        lines += [f"- **Note:** {_text(warning)}" for warning in report.get("warnings", ())]
         lines.append("")
         lines.append("| File | Format | Status | Drivers / BYOVD | Report |")
         lines.append("| --- | --- | --- | --- | --- |")

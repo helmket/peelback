@@ -12,16 +12,17 @@ from itertools import islice
 import ntpath
 import re
 from urllib.parse import urlsplit
+import uuid
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 import zlib
 
 from unpack_shell import MAX_NESTING, MAX_SCRIPT, MAX_SCRIPT_LINES, MAX_SCRIPT_STARTS, MAX_TOKENS, MODELED_TOOLS, PS_NUMBERS
 from unpack_shell import READ_METHODS, WINDOWS_TOOLS
-from unpack_shell import _Unknown, _Value, _branches, _call_values, _commas, _group, _launcher, _method_command
+from unpack_shell import _Drawn, _Unknown, _Value, _branches, _call_values, _commas, _group, _launcher, _method_command
 from unpack_shell import _script_code, _script_string, _statements, _unknown_start, _unread_target, _value
 from unpack_start import MAX_MENTIONS, MAX_SHELLS, PS_HERE, PS_REGISTRY, PS_START, PS_TOKEN, RUNNERS, SHELLS
 from unpack_start import _ps_parameters, _ps_quote, _ps_start, _ps_value, _stem, ps_task_options, shell_path
-from unpack_start import shortcut_data, split_command_line
+from unpack_start import shortcut_data, split_command_line, with_program
 from unpack_wincrypt import Aes, MODE_CBC, MODE_ECB
 
 # The parameters of powershell.exe in the order in which it compares them: name, shortest form, another form, takes a value.
@@ -42,6 +43,8 @@ PS_CHANGE = re.compile(r"(?:(?:stop|set|start|restart|suspend|remove|new|disable
                        r"(?:service|process|mppreference|mpthreat|netfirewall\w+|windowsfeature|windowsoptionalfeature|eventlog|computer|"
                        r"computerrestore|localuser|localgroupmember|scheduledtask|itemproperty|bitlocker\w*|smbshare|executionpolicy)"
                        r"|kill|spps|spsv|sasv|sp|rp|clp)(?<!start-process)", re.I)
+PS_REGISTRY_WORDS = ("new-itemproperty", "set-itemproperty", "remove-itemproperty", "clear-itemproperty", "new-item", "ni",
+                     "set-item", "si")
 PS_REGISTRY_PATH = re.compile(r"(?:\bregistry::|\bhk(?:lm|cu|cr|u|cc|ey_\w+):?\\)", re.I)
 PS_CHANGE_METHOD = re.compile(r"\[(?:microsoft\.)?win32\.registry\]\s*::\s*setvalue", re.I)
 PS_SET_ENVIRONMENT = re.compile(r"\[(?:system\.)?environment\]\s*::\s*setenvironmentvariable\s*(?=\()", re.I)
@@ -56,7 +59,7 @@ PS_ALIASES = {"iex": "invoke-expression", "icm": "invoke-command", "sal": "set-a
 PS_COMMANDS = tuple(sorted(set(PS_ALIASES.values()) | set(PS_FILES) | set(PS_REGISTRY) | {
     "start-process", "invoke-item", "start-job", "add-type", "new-object", "get-content", "get-item",
     "get-childitem", "write-output", "out-null", "test-path", "convertto-securestring", "start-bitstransfer"}))
-PS_SIDE_METHOD = re.compile(r"(?:\.\s*(copyto|downloadfile|downloaddata|downloadstring)|"
+PS_SIDE_METHOD = re.compile(r"(?:\.\s*(copyto|downloadfile|downloaddata|downloadstring|openread)|"
                             r"\[(?:system\.)?(array|io\.compression\.zipfile|runtime\.interopservices\.marshal)\]\s*::"
                             r"(reverse|extracttodirectory|copy)|\.\s*(save))\s*(?=\()", re.I)
 # A method that starts a program: of WScript.Shell, Shell.Application, WMI and .NET.
@@ -93,6 +96,11 @@ PS_WEB_ALIAS = re.compile(r"(?i)(?:curl|wget)(?=\s)(?!.*\s-(?!(?:uri|outf|useb|m
 # An attribute of a parameter or of a script, such as [Parameter(Mandatory=$true)] or [CmdletBinding()].
 PS_ATTRIBUTE = r"""\[\s*[\w.]+\s*\((?:'[^']*'|"[^"]*"|\((?:[^()]|\([^()]*\))*\)|[^()'"])*\)\s*\]"""
 PS_JUMPS = {"exit", "return", "throw", "break", "continue"}
+PS_STREAM_METHOD = re.compile(r"(?i)\.\s*(write|writeline|writeasync|flush|close|dispose|seek)\s*(?=\()")
+# Cmdlets whose answer a script leaves to chance.
+PS_CHANCE = ("get-random", "new-guid", "new-temporaryfile")
+# A wildcard or a simple pattern, which cannot take long to match.
+PS_PLAIN_PATTERN = re.compile(r"\^?(?:[\w #@!~,;:=%&'/-]|\\[\W dws]|\.|(?<=[\w.\]])[*+?])*\$?")
 PS_LOOP_LIMIT = 1024
 PS_TEXT_ENCODINGS = {"unicode": ("utf-16le", b"\xff\xfe"), "bigendianunicode": ("utf-16be", b"\xfe\xff"),
                      "utf8": ("utf-8", b"\xef\xbb\xbf"), "utf8nobom": ("utf-8", b""), "utf8bom": ("utf-8", b"\xef\xbb\xbf"),
@@ -105,6 +113,7 @@ PS_CIPHERS = {"aes": "aes", "aescryptoserviceprovider": "aes", "rijndaelmanaged"
 class _PSStream:
     data: bytes
     position: int = 0
+    codec = ""  # Only a stream that writes text has one.
 
     def read(self):
         if self.data is None:
@@ -112,6 +121,17 @@ class _PSStream:
         result = self.data[self.position:]
         self.position = len(self.data)
         return result
+
+
+@dataclass
+class _PSFile:
+    """A file that a stream writes."""
+    path: str
+    data: object  # Its bytes, or None when they cannot be told.
+    position: int = 0
+    codec: str = ""  # Of a StreamWriter.
+    charged: int = 0  # What its last write took of the room for writing.
+    written: bool = False
 
 
 def _ps_bytes(value):
@@ -264,6 +284,8 @@ class PowerShell:
     ps_guard = False
     ps_results = None
     ps_expression_depth = 0
+    ps_doubted = None  # What an uncertain block has assigned, to be forgotten when it ends.
+    ps_key, ps_keys = None, ()  # The registry key that Set-Location went to, and those that Push-Location left.
 
     def ps_construct(self, kind, args):
         kind = kind.removeprefix("system.")
@@ -274,6 +296,20 @@ class PowerShell:
         if codec := {"utf8encoding": "utf-8", "unicodeencoding": "utf-16le", "asciiencoding": "ascii"}.get(
                 kind.removeprefix("text.")):
             return ("encoding", codec)
+        if kind == "io.filestream" and len(args) >= 2:
+            return self.ps_open(args[0], args[1])
+        if kind == "io.binarywriter" and args and isinstance(args[0], _PSFile):
+            return args[0]
+        if kind == "io.streamwriter" and args:
+            append = len(args) > 1 and args[1] is True
+            encoding = next((item for item in args[1:] if isinstance(item, tuple) and item[0] == "encoding"), None)
+            stream = args[0] if isinstance(args[0], _PSFile) else self.ps_open(args[0], "append" if append else "create")
+            if stream is not None:
+                stream.codec = encoding[1] if encoding else "utf-8"
+                if encoding and not stream.data:
+                    mark = {"utf-8": b"\xef\xbb\xbf", "utf-16le": b"\xff\xfe"}.get(encoding[1], b"")
+                    stream.data, stream.position = None if stream.data is None else bytearray(mark), len(mark)
+            return stream
         if kind == "io.memorystream":
             try:
                 data = _ps_bytes(args[0]) if len(args) == 1 else b"" if not args else None
@@ -301,6 +337,40 @@ class PowerShell:
         if arguments is not None and (member == "new" or member == "create"
                                       and kind.removeprefix("security.cryptography.") in ("aes", "tripledes")):
             return self.ps_construct(kind, arguments)
+        if kind == "convert" and member == "tobase64string" and len(arguments or []) == 1:
+            try:
+                data = _ps_bytes(arguments[0])
+            except (TypeError, ValueError):
+                return None
+            if data is None or not self.world.spend(len(data)) or not self.world.within(len(data) <= MAX_SCRIPT // 4 * 3):
+                return None
+            return base64.b64encode(data).decode()
+        if kind in ("io.filemode", "io.fileaccess", "io.fileshare") and arguments is None:
+            return member
+        if kind == "io.file" and member in ("create", "openwrite", "open", "createtext", "appendtext") and arguments:
+            mode = {"create": "create", "openwrite": "openorcreate", "createtext": "create", "appendtext": "append",
+                    "open": arguments[1] if len(arguments) > 1 else "open"}[member]
+            stream = self.ps_open(arguments[0], mode)
+            if stream is not None and member.endswith("text"):
+                stream.codec = "utf-8"
+            return stream
+        if kind == "io.file" and member == "openread" and len(arguments or []) == 1 and isinstance(arguments[0], str):
+            data = self.ps_read(arguments[0])
+            return _PSStream(data) if data is not None else None
+        if kind == "guid" and member == "newguid" and arguments == []:
+            return self.ps_guid()
+        if kind == "io.path" and member == "getrandomfilename" and arguments == []:
+            letters = "abcdefghijklmnopqrstuvwxyz012345"
+            name = "".join(letters[byte % 32] for byte in self.world.draw(11))
+            return self.ps_drawn(name[:8] + "." + name[8:])
+        if kind == "io.path" and member == "gettempfilename" and arguments == []:
+            return self.ps_temporary()
+        if kind == "io.path" and member == "changeextension" and len(arguments or []) == 2:
+            if all(isinstance(item, str) for item in arguments):
+                return ntpath.splitext(arguments[0])[0] + ("." + arguments[1].lstrip(".") if arguments[1] else "")
+            return None
+        if kind in ("win32.registry", "microsoft.win32.registry") and member in ("currentuser", "localmachine"):
+            return ("regkey", "HKCU" if member == "currentuser" else "HKLM") if arguments is None else None
         if kind == "io.compression.compressionmode" and member == "decompress" and arguments is None:
             return "Decompress"
         if kind == "security.cryptography.ciphermode" and member in ("ecb", "cbc") and arguments is None:
@@ -404,6 +474,8 @@ class PowerShell:
             return None
         if value == ("wscript.shell",) and name == "createshortcut" and len(args) == 1 and isinstance(args[0], str):
             return ("shortcut", args[0], {})
+        if value[0] == "regkey" and name in ("opensubkey", "createsubkey") and args and isinstance(args[0], str):
+            return ("regkey", ntpath.join(value[1], args[0]))
         if value[0] == "assembly" and name == "gettype" and len(args) == 1 and isinstance(args[0], str):
             return ("assembly-type",)
         if value[0] == "assembly-type" and name == "getmethod" and len(args) == 1 and isinstance(args[0], str):
@@ -544,6 +616,195 @@ class PowerShell:
             pass
         self.world.affect(root, tree=True)
 
+    def ps_drawn(self, value):
+        self.world.drawn.add(value)
+        return value
+
+    def ps_guid(self):
+        return self.ps_drawn(str(uuid.UUID(bytes=self.world.draw(16), version=4)))
+
+    def ps_temporary(self):
+        """GetTempFileName and New-TemporaryFile make the empty file that they name."""
+        folder = self.expand("%TEMP%")
+        if folder == "%TEMP%":
+            return None
+        path = ntpath.join(folder, "tmp" + self.world.draw(2).hex().upper() + ".tmp")
+        self.write_file(path, (b"",), self.ps_guard)
+        return self.ps_drawn(path)
+
+    def ps_random(self, rest, incoming=None):
+        """What Get-Random gives: a number, or some of the items that it is given."""
+        position, options, switches, unknown = _ps_parameters(
+            self.ps_literals(rest, unknown_values=True, arrays=True, binary=True),
+            ("maximum", "minimum", "count", "inputobject", "setseed"), ("shuffle",), arrays=True)
+        items = options.get("inputobject", incoming)
+        maximum = options.get("maximum", position[0] if position else None)
+        if isinstance(maximum, tuple):
+            items, maximum = maximum, None
+        count, minimum = options.get("count"), options.get("minimum", "0")
+        try:
+            count = None if count is None else int(count, 0)
+            minimum, maximum = int(minimum, 0), int(maximum, 0) if maximum is not None else 2**31 - 1
+        except (TypeError, ValueError):
+            return None
+        if unknown or count is not None and not self.world.within(0 <= count <= MAX_MAPPED):
+            return None
+
+        def number(limit):
+            return int.from_bytes(self.world.draw(8), "little") % limit
+
+        if items is None:
+            if maximum <= minimum or not self.world.spend(count or 1):
+                return None
+            values = [_Drawn(minimum + number(maximum - minimum)) for _ in range(1 if count is None else count)]
+        else:
+            items = [items] if isinstance(items, str) else list(items) if isinstance(items, PS_SEQUENCE + (tuple,)) else []
+            if not items or not self.world.spend(len(items)):
+                return None
+            values = []
+            for _ in range(len(items) if "shuffle" in switches else min(count or 1, len(items))):
+                value = items.pop(number(len(items)))
+                if isinstance(value, str) and re.fullmatch(r"-?\d{1,9}", value):
+                    value = _Drawn(value)
+                values.append(_Drawn(value) if type(value) is int else self.ps_drawn(value) if isinstance(value, str) else value)
+        return values[0] if len(values) == 1 else values
+
+    def ps_open(self, path, mode):
+        """A stream that writes this file. The file gets its bytes with each write, or when it is closed."""
+        if not isinstance(path, str) or not isinstance(mode, str):
+            return None
+        path, mode = shell_path(path, self.cwd) or path, mode.casefold()
+        data = bytearray()
+        if mode in ("open", "openorcreate", "append") and self.exists(path) is not False:
+            old = self.read_file(path)
+            data = None if old is None else bytearray(old)
+        return _PSFile(path, data, len(data) if mode == "append" and data is not None else 0)
+
+    def ps_file_write(self, stream, chunk, guard):
+        if chunk is None or guard or stream.data is None or not self.world.spend(len(chunk)):
+            stream.data = None
+        else:
+            stream.data[stream.position:stream.position + len(chunk)] = chunk
+            stream.position += len(chunk)
+        self.ps_file_flush(stream, guard)
+
+    def ps_file_flush(self, stream, guard):
+        stream.written = True
+        if stream.data is None:
+            self.write_file(stream.path, (None,), True)
+            return
+        self.world.write_room += stream.charged  # The file holds these bytes once, however often it is written.
+        room = self.world.write_room
+        if self.world.spend(len(stream.data) >> 6):
+            self.write_file(stream.path, (bytes(stream.data),), guard)
+        stream.charged = room - self.world.write_room
+
+    def ps_stream_call(self, part, guard):
+        """Write, WriteLine, Flush, Close or Dispose of a stream that writes a file. True when the statement was one."""
+        method = PS_STREAM_METHOD.search(_script_code(part, ".ps1", mask_strings=True))
+        stream = method and self.ps_assigned(re.sub(r"(?i)^\s*\[void\]\s*", "", part[:method.start()]))
+        if not isinstance(stream, (_PSFile, _PSStream)):
+            return False
+        name = method[1].casefold()
+        if isinstance(stream, _PSStream):
+            if name == "seek":  # Back to where the reading starts, after the stream was filled.
+                args = _call_values(part[method.end():], ".ps1", self)
+                stream.position = args[0] if args and type(args[0]) is int and args[0] >= 0 else stream.position
+                return True
+            if name != "write":
+                return False
+        if name in ("flush", "close", "dispose"):
+            if not stream.written:
+                self.ps_file_flush(stream, guard)
+            return True
+        inside, tail = _group(part[method.end():], "(", ")")
+        args = _call_values(part[method.end():len(part) - len(tail)], ".ps1", self) if inside.strip() else []
+        chunk = None
+        if stream.codec and len(args) <= 1:
+            value = args[0] if args else ""
+            if isinstance(value, (str, int)):
+                chunk = (str(value) + ("\r\n" if name == "writeline" else "")).encode(stream.codec, "replace")
+        elif args:
+            try:
+                chunk = _ps_bytes(args[0])
+                if chunk is not None and len(args) >= 3:
+                    offset, size = args[1], args[2]
+                    known = isinstance(offset, int) and isinstance(size, int) and 0 <= offset <= offset + size <= len(chunk)
+                    chunk = chunk[offset:offset + size] if known else None
+            except (TypeError, ValueError):
+                chunk = None
+        if isinstance(stream, _PSFile):
+            self.ps_file_write(stream, chunk, guard)
+        elif chunk is None or guard or stream.data is None or not self.world.spend(len(stream.data) + len(chunk)):
+            stream.data = None
+        else:
+            stream.data = stream.data[:stream.position] + bytes(chunk) + stream.data[stream.position + len(chunk):]
+            stream.position += len(chunk)
+        return True
+
+    def ps_registry_value(self, part, guard):
+        """SetValue on a key that was opened as an object, or RegWrite of WScript.Shell, as the cmdlet that does the same."""
+        method = re.search(r"(?i)\.\s*(setvalue|regwrite)\s*(?=\()", _script_code(part, ".ps1", mask_strings=True))
+        if not method:
+            return None
+        owner = self.ps_assigned(part[:method.start()])
+        writes = method[1].casefold() == "regwrite"
+        if owner != ("wscript.shell",) if writes else not (isinstance(owner, tuple) and owner[0] == "regkey"):
+            return None
+        values = _call_values(part[method.end():], ".ps1", self)
+        if len(values) < 2 or not all(isinstance(item, str) for item in values[:2]):
+            return None
+        # RegWrite takes the key and the name of the value in one path.
+        key, _, name = values[0].rpartition("\\") if writes else (owner[1], "", values[0])
+        if writes:
+            key = re.sub(r"(?i)^(HKCU|HKLM|HKEY_CURRENT_USER|HKEY_LOCAL_MACHINE)\\", r"\1:\\", key)
+        path, name, value = map(_ps_quote, (key, name or "(default)", values[1]))
+        return f"powershell set-itemproperty -path {path} -name {name} -value {value}"
+
+    def ps_wmi(self, part, guard):
+        """A consumer of a permanent WMI subscription: Windows runs its command or script whenever its filter fires."""
+        statement = self.ps_literals(part)
+        table = {}
+        for splat in re.findall(r"(?<!\S)@(\w+)", part):
+            if isinstance(value := self.names.get("$" + splat.casefold()), dict):
+                table.update(value)
+        given = table.get("arguments", table.get("property"))
+        if option := re.search(r"(?i)-(?:arg\w*|prop\w*)\s+\(?\s*(?:\[ordered\]\s*)?(?=@\{|\$\w)",
+                               _script_code(part, ".ps1", mask_strings=True)):
+            operand = part[option.end():]
+            if operand.startswith("@"):
+                inside, tail = _group(operand[1:], "{", "}")
+                given = self.ps_assigned("@{" + inside + "}")
+            else:
+                given = self.names.get(re.match(r"\$\w+", operand)[0].casefold())
+        kind = re.search(r"(?i)\b(commandline|activescript)eventconsumer\b", f'{statement} {table.get("class")} {table.get("classname")}')
+        if not kind:
+            return
+        given = given if isinstance(given, dict) else {}
+        name = given.get("name") if isinstance(given.get("name"), str) else "consumer"
+        lines = []
+        if kind[1].casefold() == "activescript":
+            code, engine = given.get("scripttext"), str(given.get("scriptingengine", "vbscript")).casefold()
+            if isinstance(code, str):
+                with self.world.forecasting(True):
+                    lines = [line for line, _, _ in self.ps_hosted("js" if engine.startswith(("j", "ecma")) else "vbs", code)]
+                if not lines:
+                    return
+        else:
+            line, program = given.get("commandlinetemplate"), given.get("executablepath")
+            if isinstance(line, str) and line:
+                lines = [with_program(program, line) if isinstance(program, str) else line]
+            elif isinstance(program, str) and program:
+                lines = [f'"{program}"']
+        if not lines:
+            yield _unknown_start(statement), True, self.cwd
+        for line in self.world.limit(lines, MAX_SCRIPT_STARTS):
+            yield f"powershell register-wmiconsumer -name {_ps_quote(name)} -command {_ps_quote(line)}", guard, self.cwd
+
+    def ps_hosted(self, engine, code):
+        """The starts of a script for Windows Script Host. The reader of every kind of script knows how."""
+        return ()
+
     def ps_side_method(self, part, guard):
         method = PS_SIDE_METHOD.search(_script_code(part, ".ps1", mask_strings=True))
         if not method:
@@ -577,6 +838,12 @@ class PowerShell:
             if len(args) == (2 if name == "downloadfile" else 1):
                 self.ps_request(args[0], args[1] if name == "downloadfile" else None, guard)
                 return True
+        if owner == ("net.webclient",) and name == "openread" and len(args) == 1:
+            self.ps_request(args[0], None, guard)
+            return False
+        if name == "copyto" and args and isinstance(args[0], _PSFile):
+            self.ps_file_write(args[0], self.ps_stream(owner), guard)
+            return True
         if name == "copyto" and len(args) == 1 and isinstance(args[0], _PSStream):
             dest = args[0]
             data = self.ps_stream(owner)
@@ -738,6 +1005,19 @@ class PowerShell:
             if unknown or "$" in path:
                 return None
             return (ntpath.basename if "leaf" in switches else ntpath.dirname)(path)
+        if expression.casefold() == "new-guid":
+            return self.ps_guid()
+        if expression.casefold() == "new-temporaryfile":
+            return self.ps_temporary()
+        if match := re.fullmatch(r"(?i)get-random(?![\w-])(.*)", expression, re.S):
+            return self.ps_random(match[1])
+        if match := re.fullmatch(r"(?i)(?:get-item|gi)\s+(?:-(?:path|literalpath)\s+)?('[^']*'|\"[^\"]*\"|[^\s'\"]+)(?:\s+-force)?",
+                                 expression):
+            path = self.ps_literals(match[1])
+            path = _ps_value(path)
+            if PS_REGISTRY_PATH.match(path):
+                return ("regkey", path)
+            return shell_path(path, self.cwd) if self.exists(shell_path(path, self.cwd)) is True else None
         if expression.casefold().startswith(("new-scheduledtaskaction ", "new-scheduledtask ")):
             return self.ps_task_action(expression)
         if expression.casefold().startswith("convertto-securestring "):
@@ -1067,11 +1347,19 @@ class PowerShell:
             self.ps_names("$env:")["$env:" + name.casefold()] = None if guard or value == "$unknown" else value
         return True
 
-    def ps_store(self, assignment, value, guard):
+    def ps_store(self, assignment, value, guard, block=False):
         cast, raw, index, op = assignment.groups()[:4]
         key = raw.casefold().replace("{", "").replace("}", "")
         names = self.ps_names(key)
         key = re.sub(r"^\$(?:script|global|local):", "$", key)
+        if block and not guard:
+            # Inside an uncertain block the block itself can rely on a plain variable.
+            if index or "." in key or key.startswith("$env:"):
+                guard = True
+            else:
+                if self.ps_doubted is None:
+                    self.ps_doubted = {}
+                self.ps_doubted[id(names), key] = names, key
         old = names.get(key)
         if key.startswith("$env:") and key not in names:
             reference = f"%{key[5:]}%"
@@ -1141,7 +1429,7 @@ class PowerShell:
                 return bytearray(value) if cast == "[byte[]]" else [_Value.character(item) for item in value]
             if cast == "[char[]]" and isinstance(value, str):
                 return list(value)
-            if type(value) in (int, str):
+            if isinstance(value, (int, str)) and type(value) is not bool:
                 return _value(cast + (_ps_quote(value) if isinstance(value, str) else str(value)), ".ps1", self)
         except (_Unknown, TypeError, ValueError, OverflowError):
             pass
@@ -1219,7 +1507,10 @@ class PowerShell:
 
     def ps_switch(self, head, body, guard, depth):
         flags, _, operand = head[6:].partition("(")
-        value = self.ps_assigned(operand.removesuffix(")")) if not flags.strip() else None
+        flags = {flag.casefold() for flag in flags.split()}
+        known = flags <= {"-exact", "-casesensitive", "-wildcard", "-regex"} and "-casesensitive" not in flags
+        value = self.ps_assigned(operand.strip().removesuffix(")")) if known else None
+        value = None if self.world.chance(value) else value
         matched, possible, default = False, False, None
         for _ in self.world.limit(range(MAX_MENTIONS + 1), MAX_MENTIONS):
             arm = re.match(r"""\s*(default|\$[\w:]+|-?\d+|'(?:''|[^'])*'|"(?:`.|[^"])*")\s*(?=\{)""", body, re.I)
@@ -1232,7 +1523,7 @@ class PowerShell:
                 default = block
                 continue
             key = self.ps_assigned(arm[1])
-            equal = str(key).casefold() == str(value).casefold() if type(value) in (str, int) and type(key) in (str, int) else None
+            equal = self.ps_case(flags, str(key), str(value)) if type(value) in (str, int) and type(key) in (str, int) else None
             matched |= equal is True
             possible |= equal is None
             if equal is not False:
@@ -1250,6 +1541,18 @@ class PowerShell:
             ended = yield from self.powershell(default, guard or possible, depth)
             if ended not in ("break", "maybe break"):
                 return ended
+
+    def ps_case(self, flags, key, value):
+        """Whether an arm of switch takes this value. None when that cannot be told."""
+        if not flags & {"-wildcard", "-regex"}:
+            return key.casefold() == value.casefold()
+        if len(key) > 64 or len(value) > 256:
+            return None
+        if "-wildcard" in flags:
+            return fnmatchcase(value.casefold(), key.casefold())
+        if len(re.findall(r"[*+]", key)) > 3 or not PS_PLAIN_PATTERN.fullmatch(key):
+            return None
+        return bool(re.search(key, value, re.I))
 
     def ps_hex_loop(self, variable, count, body, guard):
         """A loop that turns two digits into a byte on each round. True when applied."""
@@ -1344,7 +1647,7 @@ class PowerShell:
                     value = reader.expression()
                     end = reader.tokens[reader.at - 1].end()
                     plain = reader.at == start + 1 and token[0] in "'\"" and "$(" not in token and "`" not in token
-                    if type(value) in (str, int) and not plain and part[end:end + 1] in ("", " ", "\t", "\n", "\r", ")", ",", ";"):
+                    if isinstance(value, (str, int)) and type(value) is not bool and not plain and part[end:end + 1] in ("", " ", "\t", "\n", "\r", ")", ",", ";"):
                         written = _ps_quote(str(value))
                     elif arrays and (isinstance(value, list) and all(isinstance(item, str) for item in value)
                                      or binary and isinstance(value, PS_SEQUENCE) and all(type(item) is int for item in value)):
@@ -1444,10 +1747,41 @@ class PowerShell:
         """A program that PowerShell starts, also through the shells that it starts it in."""
         yield from self.follow(command, doubtful, folder)
 
+    def ps_registry_location(self, path, guard, push, pop):
+        """Follow Set-Location into the registry, where the file location stays as it was. True when this was such a step."""
+        if pop:
+            if not self.ps_keys:
+                return False
+            self.ps_key, self.ps_keys = self.ps_keys[-1], self.ps_keys[:-1]
+            return True
+        inside = self.ps_key and not re.match(r"[a-z]+:|[\\/$]", path, re.I)
+        if not (PS_REGISTRY_PATH.match(path) or inside):
+            self.ps_key = None
+            return False
+        if push:
+            self.ps_keys = (*self.ps_keys, self.ps_key)[-MAX_NESTING:]
+        self.ps_key = None if guard else ntpath.normpath(ntpath.join(self.ps_key, path) if inside else path)
+        return True
+
+    def ps_in_key(self, part, start):
+        """The statement with the current key written where it says "." for it."""
+        def key(match):
+            return _ps_quote(self.ps_key + (match[2] or ""))
+
+        rest = re.sub(r"""(?<=\s)(["']?)\.(\\[^\s'"]*)?\1(?=\s|$)""", key, part[start:], count=1)
+        return part[:start] + rest
+
     def ps_output(self, text):
         text = re.sub(r"^(?:write-output|echo|write)\s+(?:-inputobject\s+)?", "", text, flags=re.I)
-        value = _value(text, ".ps1", self) if text else None
+        value = self.ps_lines(_value(text, ".ps1", self) if text else None)
         return value if isinstance(value, str) else None
+
+    def ps_lines(self, value):
+        """A list of texts and numbers as the file cmdlets write it: one to a line. Anything else stays as it is."""
+        if not isinstance(value, list) or not all(isinstance(item, (str, int)) for item in value):
+            return value
+        fits = self.world.spend(len(value)) and self.world.within(sum(len(str(item)) + 2 for item in value) <= MAX_SCRIPT)
+        return "\r\n".join(map(str, value)) if fits else None
 
     def ps_content(self, text):
         """Read the text or bytes of a known file."""
@@ -1554,6 +1888,20 @@ class PowerShell:
         if not self.world.within(depth <= MAX_NESTING):
             return None
         text = text.strip()
+        # -and and -or rank alike and are read from the left.
+        depth_at, cuts = 0, []
+        for found in re.finditer(r"(?i)[(\[{]|[)\]}]|(?<=[\s)])-(and|or)(?=[\s(!$])", _script_code(text, ".ps1", mask_strings=True)):
+            if not found[1]:
+                depth_at += 1 if found[0] in "([{" else -1
+            elif not depth_at:
+                cuts.append(found)
+        if cuts:
+            last = cuts[-1]
+            left, right = self.ps_test(text[:last.start()], depth + 1), self.ps_test(text[last.end():], depth + 1)
+            decides = last[1].casefold() == "or"  # The answer of one side that settles it.
+            if decides in (left, right):
+                return decides
+            return None if None in (left, right) else not decides
         if match := re.match(r"(-not\b|!)\s*(.+)", text, re.I | re.S):
             result = self.ps_test(match[2], depth + 1)
             return None if result is None else not result
@@ -1562,7 +1910,7 @@ class PowerShell:
             if body and not tail.strip():
                 return self.ps_test(body, depth + 1)
         value = _value(text, ".ps1", self)
-        if isinstance(value, (str, bool, int)):
+        if isinstance(value, (str, bool, int)) and not isinstance(value, _Drawn):
             return bool(value)
         return self.condition(self.ps_expand(text))
 
@@ -1606,6 +1954,18 @@ class PowerShell:
         return value if isinstance(value, tuple) and value[0] == "task-action" else None
 
     def powershell(self, code, doubtful=False, depth=0):
+        outer = self.ps_doubted
+        if outer is None and doubtful:
+            self.ps_doubted = {}
+        try:
+            return (yield from self.ps_statements(code, doubtful, depth))
+        finally:
+            if outer is None and self.ps_doubted is not None:
+                for names, key in self.ps_doubted.values():
+                    names[key] = None
+                self.ps_doubted = None
+
+    def ps_statements(self, code, doubtful, depth):
         """Follow conditions, blocks and functions. Returns how the code may have ended early."""
         if not self.world.within(depth <= MAX_SHELLS * 2) or not self.world.spend(len(code)):
             return
@@ -1641,6 +2001,9 @@ class PowerShell:
             self.ps_guard = guard or self.doubtful
             if before != "&" or normalized != "& " + part:
                 part = normalized
+            if ".read" in part.casefold():  # What a stream reads into a buffer is not known.
+                for name in re.findall(r"(?i)\.read(?:async)?\s*\(\s*(\$\w+)\s*,", _script_code(part, ".ps1", mask_strings=True)):
+                    self.names[name.casefold()] = None
             if self.ps_default_encoding == "cp1252" and (alias := PS_WEB_ALIAS.match(part)):
                 part = "invoke-webrequest" + part[alias.end():]
             self.ps_nested_requests(part, guard)
@@ -1651,14 +2014,16 @@ class PowerShell:
                                  content=self.ps_output(part))
             assignment = PS_ASSIGN.fullmatch(part)
             if assignment:
+                chancy = before in ("&&", "||") or bool(uncertainty)
                 uncertainty = []
                 part = self.ps_head(assignment[5], uncertainty)
+                chancy = chancy or bool(uncertainty)
                 guard = guard or bool(uncertainty)
                 self.ps_guard = guard or self.doubtful
                 value = self.ps_assigned(part)
                 if value is not None or assignment[4] in ("++", "--"):
                     if not pipes:
-                        self.ps_store(assignment, value, guard)
+                        self.ps_store(assignment, value, chancy, doubtful)
                     previous, prev_value, prev_assignment = part, None if guard else value, assignment
                     continue
                 if not part:
@@ -1707,9 +2072,28 @@ class PowerShell:
                     names = self.ps_names(scope + ":") if scope else self.names
                     names["$" + name.casefold()] = None if guard or unknown or value == "$unknown" else value
                 continue
-            if word in ("set-wmiinstance", "swmi", "new-ciminstance", "set-ciminstance") and re.search(
-                    r"(?i)__eventfilter|eventconsumer|__filtertoconsumerbinding", part):
-                self.world.note_tool(self.ps_literals(part), guard, tool=True)
+            if word in ("set-wmiinstance", "swmi", "new-ciminstance", "set-ciminstance"):
+                if re.search(r"(?i)__eventfilter|eventconsumer|__filtertoconsumerbinding", self.ps_literals(part)):
+                    self.world.note_tool(self.ps_literals(part), guard, tool=True)
+                yield from self.ps_wmi(part, guard)
+                continue
+            if word in PS_CHANCE or word == "select-string":
+                value = None
+                if word == "get-random":
+                    value = self.ps_random(part[len(word):], pipe_value)
+                elif word != "select-string":
+                    value = self.ps_assigned(word)
+                previous, prev_value, prev_assignment = part, value, pipe_assignment or assignment
+                if prev_assignment and not pipes:
+                    self.ps_store(prev_assignment, value, guard)
+                else:
+                    self.ps_emitted(value, guard, pipes)
+                continue
+            if self.ps_key and (word in PS_REGISTRY or word in PS_REGISTRY_WORDS):
+                part = self.ps_in_key(part, len(word))
+            if registry := self.ps_registry_value(part, guard):
+                yield registry, guard, self.cwd
+                continue
             if word in ("new-item", "ni", "set-item", "si") and PS_REGISTRY_PATH.search(self.ps_literals(part)):
                 yield "powershell " + self.ps_literals(part), guard, self.cwd
                 continue
@@ -1807,7 +2191,7 @@ class PowerShell:
                 if "outputassembly" in options:
                     self.write_file(options["outputassembly"], (None,), True)
                 continue
-            if self.ps_side_method(part, guard):
+            if self.ps_stream_call(part, guard) or self.ps_side_method(part, guard):
                 continue
             if PS_NATIVE_THREAD.search(_script_code(part, ".ps1", mask_strings=True)):
                 yield _unknown_start(part), True, self.cwd
@@ -1883,6 +2267,7 @@ class PowerShell:
                 operands = self.ps_literals(rest, unknown_values=writes_text, arrays=True, binary=binary)
                 if piped and writes_text:
                     content = pipe_value if pipe_value is not None else self.ps_output(piped)
+                    content = content if binary else self.ps_lines(content)
                 items = self.ps_items(piped) if piped and content is None else None
                 if items is None:
                     if not self.ps_item(verb, operands, guard, content=content) and piped:
@@ -1898,7 +2283,9 @@ class PowerShell:
                 value = options.get("literalpath", options.get("path", positional[0] if positional else "$unknown"))
                 if unknown or "stackname" in options:
                     value = "$unknown"
-                self.location(value, guard, push=word in ("push-location", "pushd"), pop=word in ("pop-location", "popd"))
+                push, pop = word in ("push-location", "pushd"), word in ("pop-location", "popd")
+                if not self.ps_registry_location(value, guard, push, pop):
+                    self.location(value, guard, push=push, pop=pop)
                 continue
             # A group that stands for a value, such as a decoding pipeline in parentheses, is read before its blocks.
             if part.startswith("(") and before != "&" and "{" in part and (value := self.ps_assigned(part)) is not None:

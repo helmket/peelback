@@ -17,7 +17,7 @@ from tests.test_recovery import build_pe
 from unpack import PE
 from unpack_carve import load_image, pe_at, relocations
 from unpack_decode import find_packed
-from unpack_formats import BUNDLE_SIGNATURE, FormatError, decode_stream, detect_format, dotnet_members
+from unpack_formats import BUNDLE_SIGNATURE, FormatError, archive_members, decode_stream, detect_format, dotnet_members
 from unpack_iat import rebuild_with_imports
 from unpack_resources import Resources
 from unpack_triage import parse_delay_imports, parse_tls_callbacks
@@ -211,6 +211,17 @@ class ExecutableTests(unittest.TestCase):
         for data in (bundle()[:-1], bundle(major=10), bundle(size=4), bundle(size=6)):
             with self.assertRaises(FormatError):
                 list(dotnet_members(data, 5))
+
+    def test_bad_bundle_member_does_not_cost_the_next_one(self):
+        blob = bundle()
+        header = struct.unpack_from("<Q", blob, 64)[0]
+        entry = blob[header + 55:]
+        for offset in (len(blob), 0):
+            bad = struct.pack("<Q", offset) + entry[8:-5] + b"b.txt"
+            data = blob[:header + 8] + struct.pack("<I", 2) + blob[header + 12:header + 55] + bad + entry
+            warnings = []
+            self.assertEqual(list(archive_members(data, "dotnet-bundle", 5, None, warnings)), [("a.txt", b"hello")])
+            self.assertIn("b.txt", warnings[0])
 
     def test_gzexe_output_and_bounds(self):
         payload = b"plain bytes"

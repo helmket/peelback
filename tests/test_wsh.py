@@ -11,6 +11,7 @@ import zipfile
 
 from tests.test_batch import followed, started
 from tests.test_cli import pe_fixture
+from unpack_describe import actions
 from unpack_script import World, command_contexts, script_contexts
 from unpack_wsh_syntax import ENCODED, ENCODED_ORDER, decode_script
 
@@ -113,6 +114,13 @@ class WindowsScriptHostTests(unittest.TestCase):
             "Tool.prototype.path = function() { return this.name + '.exe' }; s.Run(new Tool('a').path());": ["a.exe"],
             f"var s = {JSHELL}; function p() {{ var name = 'a'; "
             '''eval("function path(){return name+'.exe'}"); return path() } s.Run(p());''': ["a.exe"],
+            f'var s = {JSHELL}, text = "xaudit"; '
+            's.Run(String.fromCharCode(text.charCodeAt(1.75)) + text.substring(2.75));': ["audit"],
+            f"""var s = {JSHELL}; function label() {{ return 'global'; }}
+var make = new Function("function label() {{ return 'local'; }} return function() {{ return label(); }};");
+s.Run(make()() + '/' + label());""": ["local/global"],
+            f'var s = {JSHELL}, obj = {{ Mode: "Audit", mode: "audit" }}; s.Run(obj.Mode + "/" + obj["mode"]);':
+                ["Audit/audit"],
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -186,6 +194,9 @@ class WindowsScriptHostTests(unittest.TestCase):
                          [r"C:\T\a.exe"])
         self.assertEqual(starts("wsf", '<job><script><![CDATA[var endTag = "</script>"; ' + jrun % "a.exe" +
                                 "]]></script></job>"), ["a.exe"])
+        self.assertEqual(starts("hta", f"<script>function label() {{ return 'old.exe'; }} {JSHELL}.Run(label());</script>"
+                                f"<script>function label() {{ return 'new.exe'; }} {JSHELL}.Run(label());</script>"),
+                         ["old.exe", "new.exe"])
 
     def test_script_errors_and_arguments(self):
         for source, command, expected in (
@@ -220,6 +231,12 @@ class WindowsScriptHostTests(unittest.TestCase):
                   'If Err.Number = 58 Then s.Run "fallback.exe"\nt.Write "new"')
         self.assertEqual(scan(r"C:\T\go.vbs", source.encode(), files={path: b"old"})[:2],
                          (["fallback.exe"], {path.casefold(): b"old"}))
+        source = fso + ('Set log = f.CreateTextFile("relative.txt", True)\nlog.Write "old folder"\n'
+                        f'Set s = {SHELL}\ns.CurrentDirectory = "C:\\T\\other"\nlog.Close')
+        self.assertEqual(scan(r"C:\T\go.vbs", source.encode())[1], {r"c:\t\relative.txt": b"old folder"})
+        source = fso + ('Set log = f.CreateTextFile("relative.txt", True)\nIf Rnd Then log.Write "possibly"\n'
+                        f'log.Close\n{SHELL}.Run "after.exe"')
+        self.assertEqual(scan(r"C:\T\go.vbs", source.encode()), (["after.exe"], {}, False))
 
     def test_script_code_on_a_command_line(self):
         jrun = "new ActiveXObject('WScript.Shell').Run('a.exe')"
@@ -273,6 +290,34 @@ class WindowsScriptHostTests(unittest.TestCase):
                                               ("request-url", "https://example.invalid/b", True),
                                               ("download-url", "https://example.invalid/c", True),
                                               ("download-url", "https://example.invalid/d", True)])
+        for kind, source, expected in (
+                ("vbs", 'Set x = CreateObject("WinHttp.WinHttpRequest.5.1")\n'
+                 'For Each url In Array("https://example.invalid/a", "https://example.invalid/b")\n'
+                 ' x.Open "HEAD", url, False\n x.Send\n If x.Status = 200 Then Exit For\nNext\n'
+                 f'{SHELL}.Run "after.exe"', [("after.exe", False, r"C:\T")]),
+                ("vbs", 'Set x = CreateObject("WinHttp.WinHttpRequest.5.1")\n'
+                 'urls = Array("https://example.invalid/a", "https://example.invalid/b")\n'
+                 'For i = 0 To 1\n x.Open "HEAD", urls(i), False\n x.Send\n If x.Status = 200 Then Exit For\nNext', []),
+                ("js", 'var x = new ActiveXObject("MSXML2.XMLHTTP");'
+                 'var urls = ["https://example.invalid/a", "https://example.invalid/b"];'
+                 'for (var i = 0; i < urls.length; i++) { x.open("HEAD", urls[i], false); x.send(); if (x.status === 200) break; }'
+                 f'{JSHELL}.Run("after.exe");', [("after.exe", False, r"C:\T")])):
+            with self.subTest(source=source):
+                world = World()
+                self.assertEqual(list(script_contexts(f"C:\\T\\go.{kind}", source.encode(), world, cwd=r"C:\T")), expected)
+                self.assertEqual(world.observations, [("request-url", "https://example.invalid/a", False),
+                                                      ("request-url", "https://example.invalid/b", True)])
+                self.assertFalse(world.cut)
+
+    def test_drive_mapping_is_a_request(self):
+        world = World()
+        source = (r'Set n = CreateObject("WScript.Network")' + "\n"
+                  r'n.MapNetworkDrive "T:", "\\files.example.invalid\dept", False, "example-user", "placeholder"')
+        self.assertEqual(list(script_contexts(r"C:\T\go.vbs", source.encode(), world, cwd=r"C:\T")), [])
+        self.assertEqual(world.observations, [("network-drive", r"T: \\files.example.invalid\dept", False)])
+        action = dict(zip(("kind", "value", "doubtful"), world.observations[0]))
+        self.assertEqual(actions({"backends": [{"behavior": {"script_actions": [action]}}]}),
+                         [{"what": "A script requests a network drive mapping", "detail": r"T: \\files.example.invalid\dept"}])
 
     def test_loops_and_recursion_stay_bounded_and_keep_what_follows(self):
         worm = (f'Set w = {SHELL}\nDo While True\n w.Run "tick.exe"\n WScript.Sleep 5000\nLoop\nw.Run "never.exe"')
@@ -367,6 +412,12 @@ class WindowsScriptHostTests(unittest.TestCase):
         source = (f'Set d = CreateObject("Scripting.Dictionary")\nd.Add "a", 1\nIf d.Exists("b") Then {SHELL}.Run "never.exe"\n'
                   f'If d.Exists("a") Then {SHELL}.Run "a.exe"\nd.Add Rnd, 2\nIf d.Exists("b") Then {SHELL}.Run "b.exe"')
         self.assertEqual(starts("vbs", source), ["a.exe", "?b.exe"])
+        prefix = 'Set d = CreateObject("Scripting.Dictionary")\n'
+        for code, expected in (
+                ('d.CompareMode = vbTextCompare\nd.Add "DEFAULT", "a.exe"\n' + f'{SHELL}.Run d.Item("default")', ["a.exe"]),
+                ('d.Add "default", "old.exe"\nd.Item("default") = "new.exe"\n' + f'{SHELL}.Run d.Item("default")', ["new.exe"])):
+            with self.subTest(code=code):
+                self.assertEqual(starts("vbs", prefix + code), expected)
 
 
 class FollowedScriptHostTests(unittest.TestCase):

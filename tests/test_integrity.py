@@ -30,6 +30,7 @@ class IntegrityTests(unittest.TestCase):
                    "--verify", str(self.result)]
         output = json.loads(subprocess.check_output(command))
         self.assertEqual(output["matched"], 2)
+        self.assertEqual(subprocess.run([*command, "--recursive"], capture_output=True).returncode, 2)
         self.content.write_bytes(b"hello earth")
         other.unlink()
         proc = subprocess.run(command, capture_output=True)
@@ -68,3 +69,12 @@ class IntegrityTests(unittest.TestCase):
         child = next(p for p in output.rglob("report.json") if p.parent != output)
         child.write_bytes(b"")
         self.assertEqual(len(verify(output)["errors"]), 1)
+
+    def test_report_verifies_wrapper_members_and_backend_artifacts(self):
+        item = {"path": "app.py", "sha256": hashlib.sha256(b"expected").hexdigest()}
+        report = self.result / "report.json"
+        report.write_text(json.dumps({"wrappers": {"pyinstaller": {"items": [item]}},
+                                      "backends": [{"backend": "ilspy", "artifacts": [
+                                          {"name": "app.cs", "sha256": item["sha256"]}]}]}))
+        self.assertEqual([error["path"] for error in verify(report)["errors"]],
+                         ["wrappers/pyinstaller/app.py", "backends/ilspy/app.cs"])

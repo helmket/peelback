@@ -137,7 +137,7 @@ def _forfiles_runs(command, args, world, cwd):
     given = {flag.casefold(): value for flag, value in zip(args, args[1:]) if flag.casefold() in ("/p", "/m")}
     folder = shell_path(world.expand(given.get("/p", ".")), cwd or None)
     mask = given.get("/m", "*")
-    variable = r"(?i)@(file|fname|ext|path)\b"
+    variable = r"(?i)@(file|fname|ext|path|fsize)\b"
     paths = None
     if folder and re.search(variable, command):
         if any(arg.casefold() == "/s" for arg in args):
@@ -145,19 +145,34 @@ def _forfiles_runs(command, args, world, cwd):
                      and (mask in ("*", "*.*") or fnmatchcase(ntpath.basename(path).casefold(), mask.casefold()))]
         else:
             paths = world.glob(ntpath.join(folder, mask))
-    if not paths:
-        return ((command, cwd),)  # As it stands, which is reported where it cannot be followed.
+    if paths is None:
+        return ((command, cwd, True),)  # As it stands, which is reported where it cannot be followed.
+    uncertain = any(arg.casefold() == "/d" for arg in args) or bool(re.search(r"@(?:relpath|isdir|fdate|ftime)\b", command, re.I))
 
     def run(path):
         path = path.strip('"')
         name = ntpath.basename(path)
         stem, extension = ntpath.splitext(name)
         values = {"file": name, "fname": stem, "ext": extension[1:], "path": path}
-        # FORFILES puts each value in quotes.
-        line = re.sub(variable, lambda match: f'"{values[match[1].casefold()]}"', command)
-        return line.replace('"."', "."), ntpath.dirname(path)  # "name"."ext" is one word to CMD.
+        known = world.state(path) is True
+        if re.search(r"@fsize\b", command, re.I):
+            data = world.read(path) if known else None
+            if data is not None:
+                values["fsize"] = str(len(data))
+            else:
+                known = False
 
-    return tuple(map(run, world.limit(paths, MAX_MENTIONS)))
+        def replace(match):
+            name = match[1].casefold()
+            if name == "fsize":
+                return values.get(name, match[0])
+            return f'"{values[name]}"'
+
+        line = re.sub(variable, replace, command)
+        # "name"."ext" is one word to CMD.
+        return line.replace('"."', "."), ntpath.dirname(path), not known or uncertain
+
+    return tuple(run(path) for path in world.limit(paths, MAX_MENTIONS) if world.state(path.strip('"')) is not False)
 
 
 class BatchFiles:
@@ -165,6 +180,7 @@ class BatchFiles:
 
     extensions = True
     argument_tail = ""
+    error_output = None
 
     def _batch_expand(self, text, pattern=BATCH_PERCENT):
         """Replace %names% or !names! in one pass. What is not known stays as written."""
@@ -212,7 +228,7 @@ class BatchFiles:
         else:
             value = self.expand(f"%{found['name']}%")
             if value.casefold() == reference:
-                if name == "errorlevel" and self.status is not None:
+                if name == "errorlevel" and isinstance(self.status, int):
                     value = str(self.status)
                 elif name == "cd" and self.cwd:
                     value = self.cwd
@@ -468,8 +484,13 @@ class BatchFiles:
                 if len(children) > 1:
                     flow = yield from self._batch_list(children, labels, guard, depth + 1, root=source)
                 else:
+                    # An assignment after a possible exit has its value on every path that reaches it.
+                    assignment_guard = guard
+                    if not (gated or before_jump or depth or root is not None) and jumps and jumps <= {":eof", ":exit"}:
+                        assignment_guard = False
                     flow = yield from self._batch_statement(part, guard, depth, source, labels,
-                                                            pipe=pipe if before == "|" else None)
+                                                            pipe=pipe if before == "|" else None,
+                                                            assignment_guard=assignment_guard)
                 pipe = self.output.data if outgoing else None
             finally:
                 self.output = outer
@@ -497,15 +518,18 @@ class BatchFiles:
                     end = 0
         return "?" + (jumps.pop() if len(jumps) == 1 else "") if jumps else None
 
-    def _batch_statement(self, line, doubtful, depth, parts, labels, pipe=None):
+    def _batch_statement(self, line, doubtful, depth, parts, labels, pipe=None, assignment_guard=None):
         if not self.world.within(depth <= MAX_SHELLS * 2) or not self.world.spend(len(line)):
             return
         line = line.lstrip("@ ")
         if not line:
             return
         verb, _ = cmd_head(line, CMD_BUILTINS)
-        if self.output is not None and self.output.target and verb != "echo":
-            self._flush_output()  # A later command can read the redirected output before the group closes.
+        if verb != "echo":
+            # A later command can read the redirected output before the group closes.
+            self._flush_output(self.output)
+            if self.error_output is not self.output:
+                self._flush_output(self.error_output)
         if verb in ("if", "for", "call"):
             if verb == "call":
                 line = self._delayed(line)
@@ -530,58 +554,61 @@ class BatchFiles:
             body = None
             line = BATCH_CARET.sub(lambda m: m[1] or m[2] or "", BATCH_REDIRECT.sub(strip_redirect, line)).lstrip("@ ")
             line = self._delayed(line)
-        outer = self.output
-        stdout = next((index for index in range(len(redirects) - 1, -1, -1)
-                       if redirects[index][0] in (None, "1") and redirects[index][1].startswith(">")), -1)
-        failed, target, append = False, None, False
-        for index, (channel, _, mode, name) in enumerate(redirects):
-            if not mode or not mode.startswith(">"):
-                continue
-            name = self._delayed(name)
-            if name.strip('"').casefold() in ("nul", "con", "prn", "aux"):
-                continue
-            if index == stdout:
-                target, append = shell_path(name, self.cwd), mode == ">>"
-                if target:
-                    failed |= (self.exists(ntpath.dirname(target) or ".", directory=True) is False
-                               or self.exists(target, directory=True) is True or not self.world.may_write(target))
-                else:
-                    self.write_file(name, (), doubtful)
-            elif channel in (None, "1"):
-                failed |= self.write_file(name, (b"",), doubtful, mode == ">>") is False
-            else:
-                failed |= self.write_file(name, (None,), doubtful, mode == ">>") is False
+        outer, outer_error = self.output, self.error_output
+        streams, opened = {"1": outer, "2": outer_error}, []
+        failed, source = False, None
+        for channel, redirect, mode, name in redirects:
+            if redirect.startswith(">&"):
+                streams[channel or "1"] = streams.get(redirect[2:])
+            elif mode == "<":
+                source = self._delayed(name)
+                if source.strip('"').casefold() != "nul" and self.exists(source) is False:
+                    failed = True
+                    break
+            elif mode and mode.startswith(">"):
+                name = self._delayed(name)
+                target = None
+                if name.strip('"').casefold() not in ("nul", "con", "prn", "aux"):
+                    target = shell_path(name, self.cwd)
+                    if target:
+                        if (self.exists(ntpath.dirname(target) or ".", directory=True) is False
+                                or self.exists(target, directory=True) is True or not self.world.may_write(target)):
+                            failed = True
+                            break
+                    else:
+                        self.write_file(name, (), doubtful)
+                output = _Output(min(MAX_FILE, self.world.write_room), target, mode == ">>", doubtful) if target else None
+                streams[channel or "1"] = output
+                if output:
+                    opened.append(output)
         if failed:
-            self.result(False, doubtful)
-            return
-        source = next((self._delayed(target) for _, _, mode, target in reversed(redirects) if mode == "<"), None)
-        if source and source.strip('"').casefold() != "nul" and self.exists(source) is False:
+            for output in opened:
+                self._flush_output(output)
             self.result(False, doubtful)
             return
         stdin = (b"" if source.strip('"').casefold() == "nul" else self.read_file(source)) if source else pipe
-        if stdout >= 0:
-            self.output = _Output(min(MAX_FILE, self.world.write_room), target, append, doubtful) if target else None
-        files, cuts = self.world.files, self.world.cuts
-        key = (target.casefold(), False) if target and self.world.active and not append else None
-        if key:
-            files[key] = None if doubtful or self.doubtful else "changed"
+        self.output, self.error_output = streams["1"], streams["2"]
+        cuts = self.world.cuts
+        for output in opened:
+            if self.world.active and not output.append:
+                self.world.files[output.target.casefold(), False] = None if doubtful or self.doubtful else "changed"
         finished = False
         try:
             if body is not None:
                 group = list(self.world.limit(_statements(body, ".bat"), MAX_SCRIPT_LINES))
                 flow = yield from self._batch_list(group, labels, doubtful, depth + 1, root=parts)
             else:
-                flow = (yield from self._batch_command(line, doubtful, depth, parts, labels, stdin)) if line else None
+                flow = (yield from self._batch_command(line, doubtful, depth, parts, labels, stdin, assignment_guard)) if line else None
             finished = True
             return flow
         finally:
-            if target and self.output is not None:
+            for output in opened:
                 if not finished or cuts != self.world.cuts:
-                    self.output.data = None
-                self._flush_output()
-            self.output = outer
+                    output.data = None
+                self._flush_output(output)
+            self.output, self.error_output = outer, outer_error
 
-    def _batch_command(self, line, doubtful, depth, parts, labels, stdin):
+    def _batch_command(self, line, doubtful, depth, parts, labels, stdin, assignment_guard=None):
         verb, rest = cmd_head(line, CMD_BUILTINS)
         if verb == "if":
             head = re.match(r"(?:(/i)\s+)?(?:(not)\s+)?", rest, re.I)
@@ -608,8 +635,13 @@ class BatchFiles:
                 elif key == "defined":
                     value = self._batch_name(value)
                     known = None if value is None else bool(value)
-                elif key == "errorlevel" and self.status is not None and re.fullmatch(r"-?[0-9]{1,10}", value):
-                    known = self.status >= int(value)
+                elif key == "errorlevel" and re.fullmatch(r"-?[0-9]{1,10}", value):
+                    threshold = int(value)
+                    if isinstance(self.status, range):
+                        if threshold <= self.status.start or threshold >= self.status.stop:
+                            known = threshold <= self.status.start
+                    elif self.status is not None:
+                        known = self.status >= threshold
                 elif key == "cmdextversion" and re.fullmatch(r"[0-9]{1,10}", value):
                     known = False if self.extensions is False else (
                         CMD_EXTENSION_VERSION >= int(value) if self.extensions is True else None)
@@ -644,6 +676,10 @@ class BatchFiles:
         if verb == "for":
             return (yield from self._batch_for(rest, doubtful, depth, parts, labels))
         if verb == "goto":
+            if not rest and self.path:
+                self.result(False, doubtful)
+                self.left = self.left or (None if doubtful else True)
+                return
             label = rest.casefold().lstrip(":")
             return ":eof" if rest.casefold() == ":eof" and self.extensions is True else label
         if verb == "rem":
@@ -688,7 +724,7 @@ class BatchFiles:
         if verb == "set":
             if prompt := re.fullmatch(r'/p\s+"?=([^"]*)"?\s*', rest, re.I):
                 self._batch_output(prompt[1], doubtful or stdin != b"")
-            self._batch_set(rest, doubtful, stdin)
+            self._batch_set(rest, doubtful, stdin, assignment_guard)
             return
         if verb in ("setlocal", "endlocal"):
             if not self.path:
@@ -797,6 +833,8 @@ class BatchFiles:
         if stdin:
             self.world.unknown_command(line, self.cwd, stdin[:MAX_COMMAND_LINE].decode("cp1252", "replace"))
         self._batch_output(None, doubtful)
+        if self.error_output is not None:
+            self.error_output.add(None)
         unresolved = BATCH_UNRESOLVED.search(line)
         flow = yield from self._batch_start(line.rstrip(), verb, doubtful or bool(unresolved) or self.delayed is None and "!" in line)
         if flow:
@@ -822,11 +860,12 @@ class BatchFiles:
         doubtful = doubtful or other is not None and other.doubtful
         if tool == "cmd":
             if other is not None and not doubtful:
-                self.status, self.ok = other.status, None if other.status is None else not other.status
+                self.status = other.status
+                self.ok = other.ok if isinstance(other.status, range) else None if other.status is None else not other.status
             return
         found = other is not None or tool and program.casefold().endswith((".bat", ".cmd")) and self.exists(program)
         if other is not None:
-            self.batch_inherit(other, doubtful)
+            self.batch_inherit(other, doubtful or bool(other.ended and other.ended.startswith("?")))
             if other.ended in (":exit", "?:exit"):
                 return "?:exit" if doubtful else other.ended
         elif found is not False and tool or called and not program.casefold().endswith(".exe"):
@@ -860,7 +899,8 @@ class BatchFiles:
             self.batch_encoding = getattr(other, "batch_encoding", "cp1252")
         self.names_known = self.names_known and other.names_known
 
-    def _batch_set(self, rest, doubtful, stdin):
+    def _batch_set(self, rest, doubtful, stdin, assignment_guard=None):
+        conditional = doubtful if assignment_guard is None else assignment_guard
         flag = re.match(r"/([ap])\s*", rest, re.I)
         body = rest[flag.end():] if flag else rest
         if quoted := re.fullmatch(r'"(.*)"[^"]*', body):
@@ -879,7 +919,7 @@ class BatchFiles:
                 number = _arithmetic(f"{name}{sign}({value})" if sign else value, names)
                 if name:
                     name = name.casefold()
-                    self.names[name] = f"%{name}%" if doubtful or number is None else str(number)
+                    self.names[name] = f"%{name}%" if conditional or number is None else str(number)
                 if number is None:
                     result = None
             self.result(result, doubtful)
@@ -901,7 +941,7 @@ class BatchFiles:
                 except UnicodeError:
                     value = None
             self.result(None if value is None else True, doubtful)
-        self.names[name] = f"%{name}%" if doubtful or value is None else value
+        self.names[name] = f"%{name}%" if conditional or value is None else value
         if not doubtful and flag != "p":
             self.ok = True
 
@@ -918,8 +958,7 @@ class BatchFiles:
             data = text.encode(encoding, "replace") if isinstance(text, str) else text
             self.output.add(None if doubtful else data)
 
-    def _flush_output(self):
-        output = self.output
+    def _flush_output(self, output):
         if output is None or output.target is None or output.flushed and output.data == b"":
             return
         self.write_file(output.target, (output.data,), output.doubtful, output.append or output.flushed)
@@ -1266,20 +1305,22 @@ class BatchFiles:
         src, dst = shell_path(source, self.cwd), shell_path(target, self.cwd)
         if not src or not dst or src.casefold() == dst.casefold():
             return False
-        if self.mkdir(dst, doubtful, force=True) is False:
-            self.result(False, doubtful)
+        created = self.mkdir(dst, doubtful, force=True)
+        if created is False:
+            self.status, self.ok = (range(8, 17), False) if not doubtful else (None, None)
             return True
-        copied = False
+        copied, succeeded = False, created is True and not doubtful
+        cuts = self.world.cuts
         for item, directory in self.entries(src):
             relative = ntpath.relpath(item, src)
             if not flags & {"/s", "/e"} and "\\" in relative:
                 continue
             target = ntpath.join(dst, relative)
             if directory and "/e" in flags:
-                self.mkdir(target, doubtful, force=True)
+                succeeded &= self.mkdir(target, doubtful, force=True) is True
             elif not directory and any(mask in ("*", "*.*") or fnmatchcase(ntpath.basename(item).casefold(), mask.casefold())
                                        for mask in masks or ("*",)):
-                self.mkdir(ntpath.dirname(target), doubtful, force=True)
+                succeeded &= self.mkdir(ntpath.dirname(target), doubtful, force=True) is True
                 exists = self.exists(target)
                 data, old = self.read_file(item), self.read_file(target)
                 if data is not None and data == old:
@@ -1287,7 +1328,9 @@ class BatchFiles:
                 ambiguous = exists is None or exists and (data is None or old is None or len(data) == len(old))
                 wrote = self.write_file(target, (data,), doubtful or ambiguous)
                 copied |= wrote is True
-        self.status, self.ok = None, False if copied and not doubtful else None
+                succeeded &= wrote is True
+        self.status = range(int(copied), 8) if succeeded and self.world.cuts == cuts else None
+        self.ok = False if copied and not doubtful else None
         return True
 
     def _batch_files(self, verb, rest, doubtful):

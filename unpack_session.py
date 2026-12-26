@@ -109,7 +109,8 @@ def load(path, parser, opts):
         raise FormatError(f"Invalid session JSON: {exc}") from exc
     if not isinstance(session, dict) or session.get("schema") != SCHEMA:
         raise FormatError("Unknown Peelback session schema")
-    if options(opts) != options(parser.parse_args([])):
+    defaults = options(parser.parse_args([]))
+    if options(opts) != defaults:
         raise FormatError("Replay uses saved analysis settings. Supply only input, output and external paths.")
     if session.get("sources") != fingerprints(sources()):
         raise FormatError("Peelback scripts or bundled rules differ from the saved session")
@@ -119,7 +120,7 @@ def load(path, parser, opts):
     if session.get("external") != external_inputs(opts):
         raise FormatError("External inputs differ. Supply the same file and tool options as the saved run.")
     saved = parser.parse_args(arguments(session.get("options")))
-    if options(saved) != session["options"]:
+    if options(saved) != {**defaults, **session["options"]}:
         raise FormatError("Invalid saved analysis settings")
     vars(opts).update(options(saved))
     return session

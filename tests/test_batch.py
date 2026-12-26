@@ -86,6 +86,33 @@ class FollowedBatchTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(followed(command, files)[0], set())
 
+    def test_fsutil_dirty_query_keeps_current_directory_known(self):
+        files = {"go.bat": "fsutil dirty query C: >nul 2>&1\nif not errorlevel 1 a.exe\necho ready>log.txt",
+                 "a.exe": bytes(pe_fixture())}
+        launches, _, disk = followed("go.bat", files)
+        self.assertEqual(launches, {(None, r'"C:\Work\a.exe"', True)})
+        self.assertEqual(disk[r"c:\work\log.txt"], b"ready\r\n")
+
+    def test_call_moving_files_keeps_the_changes(self):
+        files = {"go.bat": 'call swap.cmd new.txt live.txt',
+                 "swap.cmd": 'move /y "%~1" "%~2" >nul', "new.txt": b"new", "live.txt": b"old"}
+        _, _, disk = followed("go.bat", files)
+        self.assertEqual(disk[r"c:\work\live.txt"], b"new")
+        self.assertNotIn(r"c:\work\new.txt", disk)
+
+    def test_forfiles_inventory_uses_the_size_of_the_matching_file(self):
+        code = (r'forfiles /p C:\Work\reports /m *.txt /c "cmd /c echo @file @fsize >>C:\Work\inventory.txt"' '\n'
+                r'forfiles /p C:\Work\reports /m *.csv /c "cmd /c echo @file >>C:\Work\csv.txt"')
+        _, _, disk = followed("go.bat", {"go.bat": code, r"reports\spring.txt": b"Report"})
+        self.assertEqual(disk[r"c:\work\inventory.txt"], b'"spring.txt" 6 \r\n')
+        self.assertNotIn(r"c:\work\csv.txt", disk)
+
+    def test_bare_goto_finishes_the_line_before_leaving_the_script(self):
+        code = 'echo ready>log.txt\n(goto) 2>nul & del "%~f0"\necho late>>log.txt'
+        _, _, disk = followed("go.bat", {"go.bat": code})
+        self.assertEqual(disk[r"c:\work\log.txt"], b"ready\r\n")
+        self.assertNotIn(r"c:\work\go.bat", disk)
+
     def test_common_dropper_batch_files(self):
         program = bytes(pe_fixture())
         text = base64.b64encode(program).decode()
@@ -342,6 +369,18 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(launches, [("a.exe", "", True, ROOT, b"a")])
         self.assertIsNone(world.state(ROOT + r"\Backup\a.exe"))
 
+    def test_stdout_and_stderr_aliases_are_bound_in_order(self):
+        code = '(echo one&echo two 1>&2) >both.txt 2>&1\n(echo one&echo two 1>&2) 2>&1 >stdout.txt'
+        _, disk, _ = self.run_batch(code)
+        self.assertEqual(disk[ntpath.join(ROOT, "both.txt").casefold()], b"one\r\ntwo \r\n")
+        self.assertEqual(disk[ntpath.join(ROOT, "stdout.txt").casefold()], b"one\r\n")
+
+    def test_menu_exit_leaves_known_arguments_on_the_remaining_path(self):
+        code = ('choice /c yn /t 1 /d n\nif errorlevel 2 exit /b\n'
+                'set /p "profile="<profile.txt\na.exe "%profile%"')
+        launches, _, _ = self.run_batch(code, [("a.exe", b"a"), ("profile.txt", b"sample\r\n")])
+        self.assertEqual(launches, [("a.exe", '"sample"', True, ROOT, b"a")])
+
     def test_cmd_odd_quoting_and_start_directory(self):
         code = r'cmd /c "start /wait /b "fixture" /d Bin a.exe "two words""'
         self.assertEqual(self.run_batch(code, [(r"Bin\a.exe", b"a")], direct=True)[0],
@@ -388,7 +427,7 @@ class BatchTests(unittest.TestCase):
 
     def test_robocopy_retry_flags_and_nonzero_copy_status(self):
         code = ('robocopy Bin Copy *.* /S /R:1 /W:0 && a.exe unexpected\n'
-                'Copy\\a.exe copied\n')
+                'if errorlevel 8 exit /b\nCopy\\a.exe copied\n')
         launches, disk, _ = self.run_batch(code, [("a.exe", b"a"), (r"Bin\a.exe", b"bin"), (r"Bin\README", b"text")])
         self.assertEqual(launches, [(r"copy\a.exe", "copied", False, ROOT, b"bin")])
         self.assertEqual(disk[(ROOT + r"\copy\readme").casefold()], b"text")

@@ -490,6 +490,10 @@ def dll_invocation(command):
 
 def started_as(part, path, cwd=None, allow_relative=False):
     """The command line and run kind for one shell command, if it runs this file."""
+    if consumer := re.match(r"powershell\s+register-wmiconsumer\s+", part, re.I):
+        _, options, _, _ = _ps_parameters(part[consumer.end():], ("name", "command"), ())
+        match = started_as(options.get("command", ""), path, cwd, allow_relative)
+        return (match[0], "scheduled") if match else None
     if task := re.match(r"powershell\s+(?:register|set)-scheduledtask\s+", part, re.I):
         if action := ps_task_invocation(part[task.end():]):
             line, working = action
