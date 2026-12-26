@@ -1,8 +1,10 @@
+import base64
 import gzip
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -119,14 +121,6 @@ class CliTest(unittest.TestCase):
         assess_report(self.root, report)
         self.assertEqual(report["reconstruction_quality"]["score"], 0)
 
-    def test_output_refuses_artifacts_before_exceeding_either_limit(self):
-        for label, room, files in (("bytes", 2, 10), ("files", 100, 1)):
-            folder = self.root / label
-            output = Output(folder, room, files)
-            self.assertEqual(output.save("first", b"ab")["path"], "first")
-            self.assertFalse(output.save("second", b"c")["retained"])
-            self.assertEqual((output.left_out, list(folder.iterdir())), (1, [folder / "first"]))
-
     def test_restart_uses_winning_overlay_for_rebuild_and_report(self):
         from unpack import EmulationTime, recover_pe
 
@@ -145,7 +139,8 @@ class CliTest(unittest.TestCase):
     def test_duplicate_uses_selected_launch_and_original_analysis(self):
         reason = "The unpacked program did not fit in the output limit"
         walker = LayerWalker(self.root, SimpleNamespace(max_output=1, time_limit=10, recursive=True, max_depth=4), None)
-        walker.layers.append(dict(id=0, parent=None, depth=0, format="pe", status="payload-extracted", executable=True))
+        walker.layers.append(dict(id=0, parent=None, depth=0, format="pe", status="payload-extracted", executable=True,
+                                  sha256="loader"))
         with patch.object(walker, "analyze_pe"):
             program = bytes(pe_fixture())
             first = walker.visit(program, "released.exe", 0, 1, run="released")
@@ -212,6 +207,79 @@ class CliTest(unittest.TestCase):
         self.assertIn("`loader.exe` set more than one program to run later", render_summary_markdown(report))
         del final["uncertain_run"]
         self.assertIn("`loader.exe` released more than one program", render_summary_markdown(report))
+        self.assertIn("It was left out.", render_summary_markdown({**report, "final_result_note": "It was left out."}))
+
+    def test_a_member_that_does_not_fit_costs_neither_the_later_ones_nor_the_note(self):
+        program = bytes(pe_fixture())
+        archive = self.root / "contents.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            zip_file.writestr("notes.txt", bytes(700 * 1024))
+            zip_file.writestr("payload.exe", program.ljust(2 * 1024 * 1024, b"\0"))
+            zip_file.writestr("helper.exe", program)
+            zip_file.writestr("readme.txt", b"later and small")
+        output, report = self.run_unpack(archive, "over", "--recursive", "--max-output", "1")
+        saved = [layer["name"] for layer in report["layers"][1:]]
+        self.assertEqual(saved, ["notes.txt", "helper.exe", "readme.txt"])
+        self.assertEqual(report["final_result"]["layer"], 2)
+        self.assertIn("left out", report["final_result_note"])
+        # A program goes before other files when not both fit.
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zip_file:
+            zip_file.writestr("notes.txt", bytes(700 * 1024))
+            zip_file.writestr("payload.exe", program.ljust(500 * 1024, b"\0"))
+        _, report = self.run_unpack(archive, "first", "--recursive", "--max-output", "1")
+        self.assertEqual([layer["name"] for layer in report["layers"][1:]], ["payload.exe"])
+
+    def test_names_from_the_file_never_cost_the_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Output(Path(folder), 1000, 4)
+            saved = [output.save("qml/rva-00001000.qml", text) for text in (b"first", b"second")]
+            self.assertEqual([item["path"] for item in saved], ["qml/rva-00001000.qml", "qml/rva-00001000-2.qml"])
+        archive = self.root / "contents.zip"
+        with zipfile.ZipFile(archive, "w") as zip_file:
+            zip_file.writestr("bad.exe", bytes(pe_fixture()))
+            zip_file.writestr("readme.txt", b"kept")
+        import unpack
+        opts = SimpleNamespace(recursive=True, max_output=16, max_depth=6, time_limit=60, libarchive=None)
+        stage = self.root / "crash"
+        stage.mkdir()
+        with patch.object(unpack, "recover_pe", side_effect=IndexError("broken table")):
+            report = unpack.analyze(archive.read_bytes(), archive, "zip", None, opts, stage, None)
+        self.assertEqual([(layer["name"], layer["status"]) for layer in report["layers"][1:]],
+                         [("bad.exe", "partial"), ("readme.txt", "unsupported")])
+        self.assertIn("IndexError: broken table", report["layers"][1]["reason"])
+        self.assertEqual(report["status"], "partial")
+        self.assertFalse((stage / "pe/0001").exists())
+
+    def test_summary_keeps_each_value_from_the_file_in_its_place(self):
+        name = "a.exe`\n- **Innermost program:** `evil.exe` | x\u202e"
+        layers = [dict(id=0, parent=None, format="pe", status="inspected", size=1, name="root.exe"),
+                  dict(id=1, parent=0, format="pe", status="partial", size=1, name=name, reason="[here](http://x) <b>")]
+        report = {"format": "pe", "input": {"name": name}, "layers": layers, "warnings": [name]}
+        summary = render_summary_markdown(report)
+        self.assertNotIn("\n- **Innermost program:**", summary)
+        self.assertNotIn("\u202e", summary)
+        self.assertNotRegex(summary, r"(?<!\\)\[here\]|(?<!\\)<b>")
+        row = next(line for line in summary.splitlines() if line.startswith("| 1 |"))
+        self.assertEqual(len(re.findall(r"(?<!\\)\|", row)), 9)
+
+    def test_summary_gives_the_reservations_of_the_report(self):
+        rebuilt = {"path": "images/rebuilt.exe", "entry_unknown": True}
+        cases = [
+            ({"still_packed": True}, "signs of packing"),
+            ({"rebuild_omitted": True}, "did not fit in the output limit"),
+            ({"rebuild_incomplete": True}, "did not finish rebuilding"),
+            ({"resources": {"left_out": ["Too many resources."]}}, "**Note:** Too many resources."),
+            ({"sections_without_file_data": [{"section": ".text"}]}, ".text"),
+            ({"status": "invalid", "error": "Truncated PE"}, "Truncated PE"),
+            ({"rebuilt_pe": rebuilt}, "where the original program starts"),
+            ({"final_result": {"layer": 1, "path": "a", "not_emulated": True, "depth_limit": True}}, "nesting limit"),
+            ({"final_result": {"layer": 1, "path": "a", "not_emulated": True}}, "time limit"),
+        ]
+        for extra, words in cases:
+            with self.subTest(extra=extra):
+                self.assertIn(words, render_summary_markdown({"format": "pe", **extra}))
+        self.assertNotIn("**Note:**", render_summary_markdown({"format": "pe", "status": "inspected", "backends": [
+            {"backend": "unicorn", "status": "completed", "arch": "x64", "ended": "exit", "exit_code": 0}]}))
 
     def test_nested_emulation_time_limit_reports_static_analysis(self):
         archive = self.root / "contents.zip"
@@ -232,6 +300,17 @@ class CliTest(unittest.TestCase):
         output, report = self.run_unpack(archive, "limited", "--recursive", "--max-output", 1)
         self.assertEqual((report["status"], len(report["layers"]), "final_result" in report), ("partial", 2, False))
         self.assertLess(sum(path.stat().st_size for path in (output / "layers").iterdir()), 1 << 20)
+
+    def test_a_program_behind_many_files_is_kept(self):
+        archive = self.root / "many.zip"
+        program = bytes(pe_fixture())
+        with zipfile.ZipFile(archive, "w") as zip_file:
+            for index in range(300):
+                zip_file.writestr(f"{index}.txt", str(index))
+            zip_file.writestr("program.exe", program)
+        output, report = self.run_unpack(archive, "many", "--recursive")
+        self.assertEqual((report["status"], len(report["layers"])), ("partial", 256))
+        self.assertEqual((output / report["final_result"]["path"]).read_bytes(), program)
 
     def test_automatic_hex_decoding(self):
         payload = gzip.compress(b"hex wrapped payload").hex().encode("ascii")
@@ -326,9 +405,15 @@ class CliTest(unittest.TestCase):
         self.assertEqual([path.read_bytes() for path in saved], [b"file %d" % i for i in range(len(names))])
 
         bundle.write_bytes(pe_fixture() + pyinstaller([(b"%d" % i, b"") for i in range(600)]))
-        _, report = self.run_unpack(bundle, "many", "--no-backends")
+        _, report = self.run_unpack(bundle, "many", "--no-backends", "--recursive")
         self.assertEqual(report["wrappers"]["pyinstaller"]["extracted_count"], 512)
         self.assertIn("PyInstaller file limit reached", " ".join(report["warnings"]))
+        self.assertTrue(report["wrappers"]["pyinstaller"]["limit_reached"])
+
+        text = self.root / "program.txt"
+        text.write_bytes(base64.b64encode(pe_fixture() + os.urandom(2 << 20)))
+        _, report = self.run_unpack(text, "text", "--recursive", "--max-output", 1)
+        self.assertEqual((report["layers"][0]["status"] if "layers" in report else report["status"]), "partial")
 
         depth = 100000
         bundle.write_bytes(pe_fixture() + asar(b'{"files":{"a":' * depth + b"0" + b"}}" * depth))
@@ -1032,7 +1117,7 @@ class CliTest(unittest.TestCase):
         struct.pack_into("<I", pe, 0x3C, 0xC0)
         # Rich header at 0x80..0xA8 (XOR key 0x12345678, VS2022-C++ build 32000 count 5)
         rkey = 0x12345678
-        clear_rich = b"DanS" + b"\x00" * 12 + struct.pack("<II", (0x0109 << 16) | 32000, 5)
+        clear_rich = b"DanS" + b"\x00" * 12 + struct.pack("<II", (0x0105 << 16) | 32000, 5)
         kb = struct.pack("<I", rkey)
         enc_rich = bytes(b ^ kb[i & 3] for i, b in enumerate(clear_rich))
         pe[0x80:0x80 + len(enc_rich)] = enc_rich

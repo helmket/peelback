@@ -6,6 +6,7 @@ the key without guessing and without running the sample.
 
 import base64
 import lzma
+import math
 import re
 import struct
 import time
@@ -15,7 +16,8 @@ from unpack_carve import PAGE, pe_at
 from unpack_unicorn_ext import check_deadline
 
 MAX_KEY = 32
-MAX_SCAN = 64 * 1024 * 1024
+MAX_SCAN = 64 * 1024 * 1024  # The keys are searched in windows of this size.
+OVERLAP = 0x2000  # So that a header across the end of a window is still seen whole.
 MAX_FOUND = 8
 SEARCH_SECONDS = 10
 # Offsets 0x1C to 0x3B of a DOS header are reserved and zero.
@@ -32,13 +34,28 @@ class Budget:
     """Time and bytes that the searches of one file share, so that a crafted file cannot keep them busy."""
 
     def __init__(self, size=4 * MAX_SCAN, seconds=SEARCH_SECONDS):
-        self.left, self.deadline, self.exhausted = size, time.monotonic() + seconds, False
+        self.left, self.seconds, self.exhausted = size, seconds, False
+        self.deadline = math.inf  # Set while a search runs.
 
     def spend(self, size=0):
         """Take size bytes. Returns False once the budget is used up."""
         self.left -= size
         self.exhausted = self.exhausted or self.left < 0 or time.monotonic() > self.deadline
         return not self.exhausted
+
+    def timed(self, search):
+        """Run a search. Its own time counts against the budget, and the time its caller takes between results does not."""
+        while True:
+            started = time.monotonic()
+            self.deadline = started + self.seconds
+            try:
+                item = next(search, None)
+            finally:
+                self.seconds -= time.monotonic() - started
+                self.deadline = math.inf
+            if item is None:
+                return
+            yield item
 
 
 def _distances():
@@ -104,62 +121,73 @@ def _repeating(data, position, distance):
 
 def find_encoded(data, limit=MAX_FOUND, budget=None):
     """Yield (offset, file bytes, method, key) for each PE hidden behind a repeating or counting key."""
-    size = len(data)
     budget = budget or Budget()
-    if not 0x200 <= size <= MAX_SCAN:
-        return
-    value, high = _integers(data)
+    return budget.timed(_find_encoded(data, limit, budget))
+
+
+def _find_encoded(data, limit, budget):
+    size = len(data)
     found = set()
 
     def attempt(position, stream, operation, method, key):
         repeated = stream * (0x1100 // len(stream) + 1)
         if position in found or not _valid_header(data, position, repeated, operation):
             return None
-        if not budget.spend(size - position):
+        if not budget.spend(min(size - position, MAX_SCAN)):
             return None
-        result = pe_at(apply_key(data[position:], stream, operation))
+        result = pe_at(apply_key(data[position:position + MAX_SCAN], stream, operation))
         if result is None:
             return None
         found.add(position)
         return position, result[0], method, key
 
-    for distance in DISTANCES:
-        shifted = value >> (8 * distance)
-        for operation in ("xor", "add"):
-            mixed = value ^ shifted if operation == "xor" else _subtract(value, shifted, high)
-            mixed = mixed.to_bytes(size + 1, "little")[:size]
-            position = mixed.find(b"MZ")
-            while 0 <= position <= size - 0x200 and budget.spend():
-                for key in _repeating(data, position, distance):
-                    result = attempt(position, key, operation, f"repeating {operation.upper()} key", key)
+    def search(base):
+        """Look for the headers that start in the window at base."""
+        window = data[base:base + MAX_SCAN + OVERLAP]
+        length = len(window)
+        value, high = _integers(window)
+        for distance in DISTANCES:
+            shifted = value >> (8 * distance)
+            for operation in ("xor", "add"):
+                mixed = value ^ shifted if operation == "xor" else _subtract(value, shifted, high)
+                mixed = mixed.to_bytes(length + 1, "little")[:length]
+                position = mixed.find(b"MZ")
+                while position >= 0 and base + position <= size - 0x200 and budget.spend():
+                    for key in _repeating(data, base + position, distance):
+                        result = attempt(base + position, key, operation, f"repeating {operation.upper()} key", key)
+                        if result:
+                            yield result
+                            if len(found) >= limit:
+                                return
+                            break
+                    position = mixed.find(b"MZ", position + 1)
+
+        # A key that counts up or down leaves a run whose steps are all equal.
+        steps = _subtract(value >> 8, value, high) & ((1 << 8 * (length - 1)) - 1)
+        flat = _subtract(steps >> 8, steps, high).to_bytes(length + 1, "little")[:length]
+        for match in COUNTER_RUN.finditer(flat):
+            step = (window[match.start() + 1] - window[match.start()]) & 0xFF
+            # The run can start early when the byte before the reserved field happens to be zero as well.
+            for start in range(match.start(), match.end() - 29) if step else ():
+                if not budget.spend():
+                    return
+                position = base + start - ZERO_START
+                if position < 0 or position > size - 0x200:
+                    continue
+                first = window[start] - ZERO_START * step
+                stream = bytes((first + i * step) & 0xFF for i in range(256))
+                for operation in ("xor", "add"):
+                    result = attempt(position, stream, operation, f"{operation.upper()} with a counting key",
+                                     bytes((stream[0], step)))
                     if result:
                         yield result
                         if len(found) >= limit:
                             return
-                        break
-                position = mixed.find(b"MZ", position + 1)
 
-    # A key that counts up or down leaves a run whose steps are all equal.
-    steps = _subtract(value >> 8, value, high) & ((1 << 8 * (size - 1)) - 1)
-    flat = _subtract(steps >> 8, steps, high).to_bytes(size + 1, "little")[:size]
-    for match in COUNTER_RUN.finditer(flat):
-        step = (data[match.start() + 1] - data[match.start()]) & 0xFF
-        # The run can start early when the byte before the reserved field happens to be zero as well.
-        for start in range(match.start(), match.end() - 29) if step else ():
-            if not budget.spend():
-                return
-            position = start - ZERO_START
-            if position < 0 or position > size - 0x200:
-                continue
-            first = data[start] - ZERO_START * step
-            stream = bytes((first + i * step) & 0xFF for i in range(256))
-            for operation in ("xor", "add"):
-                result = attempt(position, stream, operation, f"{operation.upper()} with a counting key",
-                                 bytes((stream[0], step)))
-                if result:
-                    yield result
-                    if len(found) >= limit:
-                        return
+    for base in range(0, size if size >= 0x200 else 0, MAX_SCAN):
+        if len(found) >= limit or not budget.spend():
+            return
+        yield from search(base)
 
 
 def _starts_pe(head):
@@ -193,8 +221,9 @@ def _expanded(data, position, budget):
     first = 2 + (struct.unpack_from("<H", data, position)[0] & 0xFFF) + 1
     if not _starts_pe(lznt1(data[position:position + first], PAGE)):
         return b""
-    return lznt1(memoryview(data)[position:position + budget.left], min(MAX_SCAN, budget.left),
-                 budget.deadline, first_stream=True)
+    limit = min(MAX_SCAN, budget.left)
+    plain = lznt1(memoryview(data)[position:position + budget.left], limit + 1, budget.deadline, first_stream=True)
+    return plain if len(plain) <= limit else b""
 
 
 def _text_run(data, start, wide, letters):
@@ -252,8 +281,12 @@ PACKED_FORMS = (
 
 def find_packed(data, limit=MAX_FOUND, budget=None):
     """Yield (offset, file bytes, method) for each PE stored compressed or as text."""
-    found = 0
     budget = budget or Budget()
+    return budget.timed(_find_packed(data, limit, budget))
+
+
+def _find_packed(data, limit, budget):
+    found = 0
     for method, pattern, decode in PACKED_FORMS:
         for match in pattern.finditer(data):
             if not budget.spend():
@@ -273,10 +306,13 @@ def find_packed(data, limit=MAX_FOUND, budget=None):
 
 
 def lznt1(data, limit, deadline=None, first_stream=False):
-    """Decompress LZNT1, the format of RtlDecompressBuffer. Raises ValueError when the data is damaged."""
+    """Decompress LZNT1, the format of RtlDecompressBuffer. Stops after limit bytes and does not look at what follows.
+
+    Raises ValueError when the data is damaged before that.
+    """
     out = bytearray()
     position = 0
-    while position + 2 <= len(data):
+    while position + 2 <= len(data) and len(out) < limit:
         header = struct.unpack_from("<H", data, position)[0]
         if not header:
             break
@@ -293,7 +329,7 @@ def lznt1(data, limit, deadline=None, first_stream=False):
         if not header & 0x8000:
             out += data[position:end]
             position = end
-        while position < end:
+        while position < end and len(out) < limit:
             flags = data[position]
             position += 1
             if not flags and position + 8 <= end:
@@ -301,7 +337,7 @@ def lznt1(data, limit, deadline=None, first_stream=False):
                 position += 8
                 continue
             for bit in range(8):
-                if position >= end:
+                if position >= end or len(out) >= limit:
                     break
                 if not flags >> bit & 1:
                     out.append(data[position])
@@ -321,13 +357,11 @@ def lznt1(data, limit, deadline=None, first_stream=False):
                 if distance > written:
                     raise ValueError("Invalid LZNT1 match")
                 _repeat(out, distance, length)
-        if len(out) > limit:
-            raise ValueError("LZNT1 output exceeds the limit")
         if len(out) - base > PAGE:
             raise ValueError("LZNT1 chunk exceeds one page")
         if first_stream and len(out) - base < PAGE:
             break
-    return bytes(out)
+    return bytes(out[:limit])
 
 
 def _repeat(out, distance, length):

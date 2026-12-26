@@ -55,16 +55,21 @@ def write_index(root, settings=None, scripts=None, environment=None):
 
 
 def references(report):
+    """Every file that a report says is there."""
+    yield from (item for item in _references(report) if item.get("retained") is not False)
+
+
+def _references(report):
     if report.get("format") == "integrity-v1":
         yield from report["artifacts"]
         return
     for key in ("input", "analysis_image", "rebuilt_pe", "section_map", "final_result"):
         item = report.get(key)
-        if item and item.get("retained") is not False and item.get("path") and (key != "input" or item.get("sha256")):
+        if item and item.get("path") and (key != "input" or item.get("sha256")):
             yield item
     for key in ("recovered_sections", "layers", "embedded_pe", "gzip_resources", "qml", "drivers", "annotations"):
         for item in report.get(key, ()):
-            if (item.get("path") or key == "recovered_sections") and item.get("retained") is not False:
+            if item.get("path") or key == "recovered_sections":
                 yield item
     for item in (report.get("resources") or {}).get("rcdata", ()):
         if item.get("path"):
@@ -73,7 +78,7 @@ def references(report):
     if manifest.get("path") and manifest.get("sha256"):
         yield manifest
     for layer in report.get("layers", ()):
-        if (result := layer.get("result")) and result.get("path") and result.get("retained") is not False:
+        if (result := layer.get("result")) and result.get("path"):
             yield result
     overlay = (report.get("wrappers") or {}).get("overlay") or {}
     if overlay.get("path"):
@@ -81,12 +86,12 @@ def references(report):
     managed = report.get("dotnet") or {}
     for key in ("costura_extracted", "inflated", "embedded_images"):
         for item in managed.get(key, ()):
-            if item.get("path") and item.get("retained") is not False:
+            if item.get("path"):
                 yield item
     for backend in report.get("backends", ()):
         if backend.get("backend") == "unicorn":
             for item in backend.get("dumped_payloads", ()):
-                if item.get("retained") is not False and item.get("path") and item.get("sha256"):
+                if item.get("path") and item.get("sha256"):
                     yield {**item, "path": "backends/unicorn/" + item["path"]}
     if (report.get("network") or {}).get("sha256"):
         yield report["network"]

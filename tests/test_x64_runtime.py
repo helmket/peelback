@@ -66,6 +66,23 @@ class X64UnwindTests(unittest.TestCase):
         self.assertEqual((ctx["rbp"], ctx["rip"], ctx["rsp"]), (0x1111, BASE + 0x1500, sp + 0x30))
 
     @_skip_without_unicorn
+    def test_a_split_function_has_the_handler_of_the_end_of_its_chain(self):
+        seh = unpack_unicorn.unpack_x64seh
+        mu = _machine()
+        _image_with_function(mu)
+        chained = bytes([1 | (seh.UNW_FLAG_CHAININFO << 3), 0, 0, 0]) + struct.pack("<III", 0x1000, 0x1100, 0x3000)
+        mu.mem_write(BASE + 0x3100, chained)
+        mu.mem_write(BASE + 0x2000 + 12, struct.pack("<III", 0x1200, 0x1300, 0x3100))
+        mu.mem_write(BASE + 0x80 + 24 + 112 + 28, struct.pack("<I", 24))
+        sp = STACK + 0x8000
+        mu.mem_write(sp + 0x20, struct.pack("<QQ", 0x1111, BASE + 0x1500))
+        ctx = _context(BASE + 0x1201, sp)
+        handler, data, _, _, function_va = seh.unwind_frame(
+            mu, seh.FunctionTables(mu, BASE, 0x10000), seh.UNW_FLAG_EHANDLER, ctx)
+        self.assertEqual((handler, bytes(mu.mem_read(data, 4))), (BASE + 0x1200, b"DATA"))
+        self.assertEqual((function_va, ctx["rip"]), (BASE + 0x2000 + 12, BASE + 0x1500))
+
+    @_skip_without_unicorn
     def test_unwind_inside_prolog_skips_unexecuted_codes(self):
         seh = unpack_unicorn.unpack_x64seh
         mu = _machine()

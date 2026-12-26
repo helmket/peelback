@@ -12,9 +12,17 @@ import unpack_win32io
 DWORD = 0xFFFFFFFF
 INVALID_CLASS, INVALID_HANDLE, END_OF_FILE = 0xC0000003, 0xC0000008, 0xC0000011
 WRONG_SIZE, ACCESS_DENIED, TOO_SMALL, NOT_FOUND = 0xC0000004, 0xC0000022, 0xC0000023, 0xC0000034
+NOT_SUPPORTED, INVALID_PARAMETER = 0xC00000BB, 0xC000000D
+TYPE_MISMATCH, NAME_EXISTS, NOT_OWNED = 0xC0000024, 0x40000000, 0xC0000046
 FILE_ATTRIBUTE = 0x20
 # FILE_INFORMATION_CLASS
-BASIC, STANDARD, POSITION, END = 4, 5, 14, 20
+BASIC, STANDARD, RENAME, DISPOSITION, POSITION, ALLOCATION, END = 4, 5, 10, 13, 14, 19, 20
+DISPOSITION_EX, RENAME_EX = 64, 65
+NT_HINTS = (BASIC, 30, 41, 43)  # Times, completion ports and priorities change nothing that the model shows.
+# FILE_INFO_BY_HANDLE_CLASS as the Nt class it stands for.
+BY_HANDLE = {3: RENAME, 4: DISPOSITION, 5: ALLOCATION, 6: END, 21: DISPOSITION_EX, 22: RENAME_EX}
+HANDLE_HINTS = (0, 12)
+END_OF_FILE_OFFSET, CURRENT_OFFSET = (1 << 64) - 1, (1 << 64) - 2  # ByteOffset values with a meaning.
 # Address of each driver without its high bits, its size and its path.
 DRIVERS = (
     (0x4A000000, 0x01046000, "\\SystemRoot\\system32\\ntoskrnl.exe"),
@@ -32,6 +40,7 @@ HIDE_FROM_DEBUGGER = 0x11  # THREADINFOCLASS
 
 class NativeCalls:
     hidden = False  # Whether the program told Windows to keep a thread from debuggers.
+    contents_moved = False  # Whether the program moved its own contents into a stream to delete its file.
 
     def api_HeapReAlloc(self, a):
         if a[2] not in self.blocks:
@@ -118,11 +127,10 @@ class NativeCalls:
     def nt_QueryVirtualMemory(self, a):
         if a[2] & DWORD != 2:
             return INVALID_CLASS if a[2] & DWORD else super().nt_QueryVirtualMemory(a)
-        base = self._module_at(a[1])
-        if not base:
+        path = self._mapped_file(a[0], a[1])
+        if not path:
             return 0xC0000141  # STATUS_INVALID_ADDRESS
-        path = "\\Device\\HarddiskVolume3" + self._module_path(base)[2:]
-        return self._answer(a[3], a[4], a[5], self._named(a[3], path))
+        return self._answer(a[3], a[4], a[5], self._named(a[3], "\\Device\\HarddiskVolume3" + path[2:]))
 
     def nt_CreateDebugObject(self, a):
         self._check("NtCreateDebugObject")
@@ -220,20 +228,32 @@ class NativeCalls:
 
     nt_ClearEvent = nt_ResetEvent
 
+    def _create_named(self, result, attributes, kind, **fields):
+        """The Nt forms, which share their names with the documented ones."""
+        name = self._object_name(attributes).rpartition("BaseNamedObjects\\")[2]
+        handle = self._open_object(name, kind, **fields)
+        if not handle:
+            return NOT_FOUND if self.win32.last_error == 2 else TYPE_MISMATCH
+        self._wp(result, handle)
+        return NAME_EXISTS if fields and self.win32.last_error == 183 else 0
+
+    def nt_CreateEvent(self, a):
+        return self._create_named(a[0], a[2], "event", manual=not a[3] & DWORD, signaled=bool(a[4] & 0xFF))
+
     def nt_CreateMutant(self, a):
-        self._wp(a[0], self.api_CreateMutex((0, 0, 0), True))
-        return 0
+        return self._create_named(a[0], a[2], "mutex", **self._new_mutex(a[3] & 0xFF))
+
+    def nt_ReleaseMutant(self, a):
+        return 0 if self.api_ReleaseMutex(a) else NOT_OWNED if self.win32.last_error == 288 else INVALID_HANDLE
 
     def nt_CreateSemaphore(self, a):
-        self._wp(a[0], self.api_CreateSemaphore((0, a[3]), True))
-        return 0
+        return self._create_named(a[0], a[2], "semaphore", count=a[3] & DWORD)
 
     def nt_ReleaseSemaphore(self, a):
         return 0 if self.api_ReleaseSemaphore(a) else INVALID_HANDLE
 
     def nt_CreateTimer(self, a):
-        self._wp(a[0], self.api_CreateWaitableTimer((0, not a[3] & DWORD), True))
-        return 0
+        return self._create_named(a[0], a[2], "timer", manual=not a[3] & DWORD, signaled=False)
 
     def nt_SetTimer(self, a):
         return 0 if self.api_SetWaitableTimer((a[0], a[1], a[5], a[2], a[3])) else INVALID_HANDLE
@@ -243,9 +263,16 @@ class NativeCalls:
         return 0
 
     def nt_OpenEvent(self, a):
-        return NOT_FOUND  # Every named object is new.
+        return self._create_named(a[0], a[2], "event")
 
-    nt_OpenMutant = nt_OpenSemaphore = nt_OpenTimer = nt_OpenEvent
+    def nt_OpenMutant(self, a):
+        return self._create_named(a[0], a[2], "mutex")
+
+    def nt_OpenSemaphore(self, a):
+        return self._create_named(a[0], a[2], "semaphore")
+
+    def nt_OpenTimer(self, a):
+        return self._create_named(a[0], a[2], "timer")
 
     # Time
 
@@ -289,13 +316,21 @@ class NativeCalls:
     def nt_OpenFile(self, a):
         return self.nt_CreateFile((*a[:4], 0, 0, a[4], 1, a[5]))
 
+    def _byte_offset(self, file, pointer):
+        """Where a system call reads or writes: the offset it names, the end, or the file's position."""
+        offset = struct.unpack("<Q", self.mu.mem_read(pointer, 8))[0] if pointer else CURRENT_OFFSET
+        if offset == CURRENT_OFFSET:
+            return file["pos"]
+        return len(file["data"]) if offset == END_OF_FILE_OFFSET else offset & 0x7FFFFFFF
+
     def nt_ReadFile(self, a):
         file, size = self.win32.files.get(a[0]), a[6] & DWORD
         if file is None or file.get("mapping"):
             return INVALID_HANDLE
         self._sync_file(file["data"])
-        if a[7]:
-            file["pos"] = struct.unpack("<Q", self.mu.mem_read(a[7], 8))[0] & 0x7FFFFFFF
+        if a[7] and struct.unpack("<Q", self.mu.mem_read(a[7], 8))[0] == END_OF_FILE_OFFSET:
+            return INVALID_PARAMETER
+        file["pos"] = self._byte_offset(file, a[7])
         data = bytes(file["data"][file["pos"]:file["pos"] + size])
         if size and not data:
             return END_OF_FILE
@@ -304,6 +339,13 @@ class NativeCalls:
         self._wp(a[4], 0, len(data))
         self._set_event(a[1], True)
         return 0
+
+    def nt_WriteFile(self, a):
+        file = self.win32.files.get(a[0])
+        if file is not None and not file.get("mapping"):
+            self._sync_file(file["data"])
+            file["pos"] = self._byte_offset(file, a[7])
+        return super().nt_WriteFile((*a[:7], 0, *a[8:]))
 
     def nt_QueryInformationFile(self, a):
         file, kind = self.win32.files.get(a[0]), a[4] & DWORD
@@ -328,25 +370,90 @@ class NativeCalls:
         file["pos"] = before
         return done
 
-    def nt_SetInformationFile(self, a):
-        file, kind = self.win32.files.get(a[0]), a[4] & DWORD
-        if file is None:
-            return INVALID_HANDLE
-        if kind in (POSITION, END):
-            value = struct.unpack("<Q", self.mu.mem_read(a[2], 8))[0] & 0x7FFFFFFF
-            if kind == POSITION:
-                file["pos"] = value
-            elif not self._set_size(a[0], value):
-                return ACCESS_DENIED
-        self._wp(a[1], 0, 0)
+    def _rename_handle(self, file, info, replace, native):
+        """FILE_RENAME_INFORMATION through the model of MoveFile. An NTSTATUS."""
+        root, length = self._rp(info + self.PTR), self._u32(info + 2 * self.PTR)
+        name = self._bytes(info + 2 * self.PTR + 4, min(length, 0xFFFE)).decode("utf-16le", "replace").split("\0")[0]
+        name = name.removeprefix("\\??\\")
+        own = self.win32.is_program(file.get("name", ""))
+        source = file["name"] if own else next(
+            (item["path"] for item in self.win32.disk.values() if item["data"] is file["data"]), None)
+        if name.startswith(":"):
+            # Programs move their contents into a stream so that Windows lets them delete their running file.
+            self.contents_moved |= own
+            return 0
+        if source is None or root:
+            self.log.append(f"Rename of {file.get('name', 'a file')!r} to {name!r} is not modeled")
+            return NOT_SUPPORTED
+        if native and not ntpath.dirname(name):
+            name = ntpath.join(ntpath.dirname(source), name)
+        share = file.get("share")
+        file["share"] = 7  # The handle that renames does not stand in its own way.
+        done = self._move_file(source, name, replace)
+        file["share"] = 7 if share is None else share
+        return 0 if done else {183: 0xC0000035, 32: 0xC0000043}.get(self.win32.last_error, ACCESS_DENIED)
+
+    def _set_disposition(self, file, delete):
+        """Delete the file when its last handle closes, or take that back. An NTSTATUS."""
+        key = next((key for key, item in self.win32.disk.items() if item["data"] is file["data"]), None)
+        if not delete:
+            self.delete_on_close.pop(id(file["data"]), None)
+            return 0
+        if key is None:
+            return 0 if self.contents_moved and self.win32.is_program(file.get("name", "")) else ACCESS_DENIED
+        if self.win32.disk[key].get("readonly"):
+            return ACCESS_DENIED
+        self.delete_on_close[id(file["data"])] = self.win32.disk[key]["path"]
         return 0
+
+    def _set_file_information(self, handle, kind, info):
+        """Do what a file information class asks for, or say that it was not done."""
+        file = self.win32.files[handle]
+        if kind in NT_HINTS:
+            return 0
+        if kind in (RENAME, RENAME_EX, DISPOSITION, DISPOSITION_EX):
+            if not file.get("modes", 4) & 4:  # Opened without the right to delete.
+                return ACCESS_DENIED
+            if kind in (RENAME, RENAME_EX):
+                return self._rename_handle(file, info, bool(self.mu.mem_read(info, 1)[0] & 1), True)
+            return self._set_disposition(file, self.mu.mem_read(info, 1)[0] & (1 if kind == DISPOSITION_EX else 0xFF))
+        if kind not in (POSITION, ALLOCATION, END):
+            return INVALID_CLASS
+        value = struct.unpack("<Q", self.mu.mem_read(info, 8))[0] & 0x7FFFFFFF
+        if kind == POSITION:
+            file["pos"] = value
+        elif not file.get("writes"):
+            return ACCESS_DENIED
+        elif (kind == END or value < len(file["data"])) and not self._set_size(handle, value):  # Allocation only cuts.
+            return ACCESS_DENIED
+        return 0
+
+    def nt_SetInformationFile(self, a):
+        if a[0] not in self.win32.files:
+            return INVALID_HANDLE
+        status = self._set_file_information(a[0], a[4] & DWORD, a[2])
+        if not status:
+            self._wp(a[1], 0, 0)
+        return status
 
     def api_SetFileInformationByHandle(self, a):
         if a[0] not in self.win32.files:
             return self.win32.fail(6)
-        if a[1] & DWORD == 6:  # FileEndOfFileInfo
-            return self._set_size(a[0], struct.unpack("<Q", self.mu.mem_read(a[2], 8))[0] & 0x7FFFFFFF)
-        return 1
+        kind = a[1] & DWORD
+        if kind in HANDLE_HINTS:
+            return 1
+        kind = BY_HANDLE.get(kind)
+        if kind is None:
+            return self.win32.fail(87)
+        if kind in (RENAME, RENAME_EX):  # A path without a folder is relative to the current one here.
+            file = self.win32.files[a[0]]
+            status = (self._rename_handle(file, a[2], bool(self.mu.mem_read(a[2], 1)[0] & 1), False)
+                      if file.get("modes", 4) & 4 else ACCESS_DENIED)
+        else:
+            status = self._set_file_information(a[0], kind, a[2])
+        if not status:
+            return 1
+        return self.win32.fail({NOT_SUPPORTED: 50, 0xC0000035: 183, 0xC0000043: 32}.get(status, 5))
 
     def nt_QueryAttributesFile(self, a):
         found = self._attributes(self._object_name(a[0]))
@@ -392,8 +499,7 @@ class NativeCalls:
         return 0
 
     def nt_DeleteValueKey(self, a):
-        known = self.registry.get(self.reg_handles.get(a[0]), {}).pop(self._path_text(a[1]).lower(), None)
-        return NOT_FOUND if known is None else 0
+        return 0 if self._delete_value(a[0], self._path_text(a[1])) else NOT_FOUND
 
     # Resources
 

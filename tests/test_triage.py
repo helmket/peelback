@@ -1,3 +1,5 @@
+import gzip
+import hashlib
 import io
 import os
 import struct
@@ -7,8 +9,12 @@ import zlib
 from types import SimpleNamespace
 from unittest import mock
 
-from unpack import Region
-from unpack_triage import clean_urls, encoded_managed_resource, extract_iocs, fingerprint_pe, loader_signs, packer_evidence
+from tests.test_recovery import CODE, DATA, build_pe
+from unpack import PE, Region, gzip_resources, pe_candidates
+from unpack_carve import load_image, pe_at
+from unpack_decode import MAX_SCAN, Budget, find_encoded
+from unpack_triage import (clean_urls, compute_imphash, encoded_managed_resource, exports_to_run, extract_iocs, fingerprint_pe,
+                           loader_signs, packer_evidence, parse_pe_imports, parse_pe_resources, rich_tool, tag_capabilities)
 
 
 class UrlCleanupTests(unittest.TestCase):
@@ -62,6 +68,121 @@ class AppendedDataTests(unittest.TestCase):
         table = bytes(32) + index + name + mapping
         self.assertFalse(encoded_managed_resource(table))
         self.assertTrue(encoded_managed_resource(bytes(32) + index + bytes(32) + mapping))
+
+
+def import_section(descriptors):
+    """A 32-bit import directory at RVA 0x1000. An int stands for an ordinal."""
+    blob, at = bytearray(0x800), 20 * (len(descriptors) + 1)
+    for index, (dll, functions) in enumerate(descriptors):
+        name, at = at, at + len(dll) + 1
+        blob[name:at] = dll.encode() + b"\0"
+        values = []
+        for function in functions:
+            if isinstance(function, int):
+                values.append(0x80000000 | function)
+                continue
+            values.append(0x1000 + at)
+            blob[at + 2:at + 2 + len(function)] = function.encode()
+            at += len(function) + 3
+        struct.pack_into(f"<{len(values) + 1}I", blob, at, *values, 0)
+        struct.pack_into("<5I", blob, 20 * index, 0x1000 + at, 0, 0, 0x1000 + name, 0x1000 + at)
+        at += 4 * len(values) + 4
+    return bytes(blob)
+
+
+class StaticPartsTests(unittest.TestCase):
+    def test_imphash_follows_pefile_for_ordinals_and_repeated_descriptors(self):
+        data = build_pe([(b".rdata", 0x1000, import_section([
+            ("WS2_32.dll", [115, 4]), ("kernel32.dll", ["Sleep", "Sleep"]), ("kernel32.dll", ["Sleep"]),
+            ("comctl32.dll", [17])]), DATA)], directories={1: (0x1000, 100)})
+        imports = parse_pe_imports(data, PE.parse(data))
+        self.assertEqual(imports["kernel32.dll"], ["Sleep"])
+        expected = "ws2_32.wsastartup,ws2_32.connect," + "kernel32.sleep," * 3 + "comctl32.ord17"
+        self.assertEqual(compute_imphash(imports), hashlib.md5(expected.encode()).hexdigest())
+        self.assertEqual(tag_capabilities(imports)[0]["apis"], ["WS2_32.dll!WSAStartup", "WS2_32.dll!connect"])
+
+    def test_the_limit_for_imports_counts_entries_without_a_name(self):
+        # 1,024 descriptors that share 8,192 entries without a name.
+        table = 1024 * struct.pack("<5I", 0x7000, 0, 0, 0x6000, 0x7000)
+        blob = table.ljust(0x5000, b"\0") + b"a.dll".ljust(0x1000, b"\0") + struct.pack("<I", 0x700000) * 0x2000
+        data = build_pe([(b".rdata", 0x1000, blob, DATA)], directories={1: (0x1000, len(table))})
+        with mock.patch.object(PE, "file_offset", autospec=True, side_effect=PE.file_offset) as lookup:
+            self.assertEqual(parse_pe_imports(data, PE.parse(data)), {"a.dll": []})
+        self.assertLess(lookup.call_count, 0x10100)
+
+    def test_rich_tools_are_told_apart_by_build(self):
+        self.assertEqual([rich_tool(0x105, build) for build in (24215, 27051, 30148, 33145)],
+                         ["VS2015-C++", "VS2017-C++", "VS2019-C++", "VS2022-C++"])
+        self.assertEqual((rich_tool(0x83, 30729), rich_tool(0x9D, 40219)), ("VS2008-C", "VS2010-Linker"))
+
+    def test_exports_without_a_name_run(self):
+        table = struct.pack("<8xHHIIIIIII", 0, 0, 0, 5, 2, 0, 0x2040, 0, 0)
+        exports = table.ljust(0x40, b"\0") + struct.pack("<II", 0x1000, 0x1004)
+        data = bytearray(build_pe([(b".text", 0x1000, b"\xc3" * 16, CODE), (b".edata", 0x2000, exports, DATA)],
+                                  directories={0: (0x2000, 0x80)}))
+        struct.pack_into("<H", data, 0x56, 0x2102)
+        self.assertEqual(exports_to_run(bytes(data), PE.parse(data)), ([("#5", 0x1000), ("#6", 0x1004)], 2))
+
+    def test_a_resource_tree_of_shared_directories_is_cut_and_reported(self):
+        def directory(count, target):
+            return struct.pack("<12xHH", 0, count) + b"".join(struct.pack("<II", 10 + i, target) for i in range(count))
+        levels = [0, 16 + 8 * 256, 2 * (16 + 8 * 256), 3 * (16 + 8 * 256)]
+        tree = b"".join(directory(256, 0x80000000 | levels[i + 1] if i < 2 else levels[3]) for i in range(3))
+        tree += struct.pack("<IIII", 0x1000 + levels[3] + 16, 0x100, 0, 0) + os.urandom(0x100)
+        data = build_pe([(b".rsrc", 0x1000, tree, DATA)], directories={2: (0x1000, len(tree))})
+        found = parse_pe_resources(data, PE.parse(data))
+        self.assertEqual(len(found["rcdata"]), 32)
+        self.assertTrue(any("entries of the resource tree" in note for note in found["left_out"]), found["left_out"])
+
+    def test_a_folded_header_inside_a_section_is_found(self):
+        small = bytearray(0x400)
+        small[:2], small[4:8] = b"MZ", b"PE\0\0"
+        struct.pack_into("<HHIIIHH", small, 8, 0x14C, 1, 0, 0, 0, 0xE0, 0x102)
+        struct.pack_into("<H", small, 0x1C, 0x10B)
+        struct.pack_into("<II", small, 0x3C, 4, 4)  # e_lfanew, which is the section alignment too, then the file alignment.
+        struct.pack_into("<II", small, 0x1C + 56, 0x2000, 0x200)
+        struct.pack_into("<8sIIIIIIHHI", small, 0xFC, b".text", 0x200, 0x1000, 0x200, 0x200, 0, 0, 0, 0, CODE)
+        region = Region(".data", 0x1000, bytes(64) + bytes(small), "file", 0)
+        self.assertEqual([item["region_offset"] for _, _, item in pe_candidates([region], [0], Budget())], [64])
+
+    def test_the_time_between_two_results_is_not_search_time(self):
+        budget = Budget(seconds=5)
+        with mock.patch("unpack_decode.time.monotonic", side_effect=iter(range(0, 1000, 1)).__next__):
+            found = budget.timed(iter([1, 2]))
+            self.assertEqual(next(found), 1)
+            self.assertTrue(budget.spend())
+            self.assertEqual((next(found), budget.seconds), (2, 3))
+
+    def test_a_key_is_found_past_the_first_search_window(self):
+        program = build_pe([(b".text", 0x1000, b"\xc3" * 16, CODE)])
+        hidden = bytes(value ^ b"key!"[i % 4] for i, value in enumerate(program))
+        data = bytes(MAX_SCAN - 0x20) + hidden
+        self.assertEqual([offset for offset, *_ in find_encoded(data, budget=Budget(seconds=120))], [MAX_SCAN - 0x20])
+
+    def test_compressed_resources_share_one_limit(self):
+        member = gzip.compress(bytes(0x100000))
+        image = bytearray(0x2000)
+        resources = (struct.pack("<I", len(member)) + member) * 4
+        image[0x1000:0x1000 + len(resources)] = resources
+        struct.pack_into("<II", image, 0x100 + 24, 0x1000, len(resources))
+        pe = SimpleNamespace(cli_rva=0x100, file_offset=lambda rva, length=1: rva)
+        with mock.patch("unpack.MAX_INFLATED", 0x200000):
+            sizes = [blob and len(blob) for _, _, blob in gzip_resources(bytes(image), pe, 0x400000, [0])]
+        self.assertEqual(sizes, [0x100000, 0x100000, None])
+        spent = [0]
+        with mock.patch("unpack.MAX_INFLATED", 0x180000):
+            sizes = [blob and len(blob) for _, _, blob in gzip_resources(bytes(image), pe, 0x400000, spent)]
+        self.assertEqual((sizes, spent[0] <= 0x180001), ([0x100000, None, None], True))
+
+    def test_an_image_that_ends_before_its_directories_is_no_crash(self):
+        tiny = bytearray(0x400)
+        tiny[:2], tiny[0x40:0x44] = b"MZ", b"PE\0\0"
+        struct.pack_into("<I", tiny, 0x3C, 0x40)
+        struct.pack_into("<HHIIIHH", tiny, 0x44, 0x14C, 1, 0, 0, 0, 0, 2)
+        struct.pack_into("<H", tiny, 0x58, 0x10B)
+        struct.pack_into("<II", tiny, 0x58 + 56, 0x90, 0x40)
+        self.assertEqual(len(load_image(bytes(tiny), 0x20000)), 0x90)
+        self.assertEqual(pe_at(bytes(tiny), image_base=0x10000, mapped=True)[2], "loaded image")
 
 
 if __name__ == "__main__":

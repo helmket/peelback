@@ -54,6 +54,9 @@ MACHO_MAGICS = {
     )
 }
 BASE64_PATTERN = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
+TEXT_START = re.compile(rb"[A-Za-z0-9+/=\s]*")  # What the start of encoded text can look like.
+WHITESPACE = b" \t\n\r\x0b\x0c"
+MAX_NOTES = 32
 HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 
 
@@ -311,7 +314,7 @@ def decode_stream(data, kind, limit):
 
 
 def decode_text(data, kind, limit):
-    text = b"".join(data.split())
+    text = data.translate(None, WHITESPACE)
     maximum = limit * 2 if kind == "hex" else ((limit + 2) // 3) * 4
     if len(text) > maximum:
         raise FormatError("Encoded input exceeds the remaining output limit")
@@ -321,10 +324,15 @@ def decode_text(data, kind, limit):
     return plain
 
 
+def _may_be_encoded(data, limit):
+    """Whether data can be text for at most limit bytes. Spaces and line breaks can double the length of hex digits."""
+    return 16 <= len(data) <= limit * 4 and TEXT_START.fullmatch(data, 0, 4096) is not None
+
+
 def auto_hex(data, limit):
-    if not 16 <= len(data) <= min(limit * 2, 4 * 1024 * 1024):
+    if not _may_be_encoded(data, limit):
         return None
-    text = b"".join(data.split())
+    text = data.translate(None, WHITESPACE)
     if len(text) < 16 or len(text) % 2 or not HEX_PATTERN.fullmatch(text):
         return None
     try:
@@ -335,9 +343,9 @@ def auto_hex(data, limit):
 
 
 def auto_base64(data, limit):
-    if not 16 <= len(data) <= min(limit * 2, 4 * 1024 * 1024):
+    if not _may_be_encoded(data, limit):
         return None
-    text = b"".join(data.split())
+    text = data.translate(None, WHITESPACE)
     if len(text) % 4 or not BASE64_PATTERN.fullmatch(text):
         return None
     try:
@@ -347,7 +355,7 @@ def auto_base64(data, limit):
     return plain if detect_format(plain) != "unknown" else None
 
 
-def dotnet_members(data, limit):
+def dotnet_members(data, limit, notes=None):
     """Read the published .NET single-file manifest and stored or raw Deflate members."""
     header = bundle_offset(data)
     if header is None:
@@ -395,8 +403,13 @@ def dotnet_members(data, limit):
         read("<B")  # file type
         name = string()
         stored = compressed or size
-        if offset + stored > header or size > limit:
-            raise FormatError(f"Invalid .NET member range or output limit: {name}")
+        if offset + stored > header:
+            raise FormatError(f"Invalid .NET member range: {name}")
+        if size > limit:
+            if notes is None:
+                raise FormatError(f".NET member over output limit: {name}")
+            notes.skip(f"Skipped .NET member over output limit: {name}")
+            continue
         blob = memoryview(data)[offset:offset + stored]
         if compressed:
             decoder = zlib.decompressobj(-zlib.MAX_WBITS)
@@ -457,24 +470,61 @@ def asar_files(data, *, external=None):
             yield prefix + name, start if inside else None, size
 
 
-def archive_members(data, kind, limit, password, warnings, archive_library=None):
+class Notes:
+    """The warnings about one archive, without repeats. A crafted one can ask for a warning for each of a million entries."""
+
+    def __init__(self, label, warnings):
+        self.label, self.warnings, self.seen, self.more = label, warnings, set(), 0
+        self.lost = False  # Whether a member was not delivered.
+
+    def skip(self, text):
+        self.lost = True
+        self.append(text)
+
+    def append(self, text):
+        if self.warnings is None or text in self.seen:
+            return
+        if len(self.seen) < MAX_NOTES:
+            self.seen.add(text)
+            self.warnings.append(text[:400])
+        else:
+            self.more += 1
+
+    def close(self):
+        if self.more:
+            self.warnings.append(f"{self.label}: {self.more} more warnings were left out.")
+            self.more = 0
+
+
+def archive_members(data, kind, limit, password, warnings, archive_library=None, lost=None):
+    """Yield the name and bytes of each member. lost gets an entry when some member could not be delivered."""
+    notes = Notes(kind, warnings)
+    try:
+        yield from _archive_members(data, kind, limit, password, notes, archive_library)
+    finally:
+        notes.close()
+        if notes.lost and lost is not None:
+            lost.append(kind)
+
+
+def _archive_members(data, kind, limit, password, warnings, archive_library):
     if kind in CONTAINER_GUIDANCE:
         raise FormatError(CONTAINER_GUIDANCE[kind])
     if kind == "dotnet-bundle":
-        yield from dotnet_members(data, limit)
+        yield from dotnet_members(data, limit, warnings)
     elif kind == "tar":
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
             for member in archive:
                 if not member.isfile():
                     continue
                 if member.size > limit:
-                    warnings.append(f"Skipped TAR member over output limit: {member.name}")
+                    warnings.skip(f"Skipped TAR member over output limit: {member.name}")
                     continue
                 with archive.extractfile(member) as stream:
                     yield member.name, bounded_read(stream, limit)
             # tarfile stops without a word where a header is missing or damaged. A whole archive ends in zeros.
             if data[archive.offset:archive.offset + 512] != bytes(512):
-                warnings.append("The TAR archive ends early or is damaged. Later members may be missing.")
+                warnings.skip("The TAR archive ends early or is damaged. Later members may be missing.")
     elif kind == "zip":
         try:
             archive = zipfile.ZipFile(io.BytesIO(data))
@@ -486,13 +536,13 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
                 if not member.filename or member.is_dir() or file_type not in (0, stat.S_IFREG):
                     continue
                 if member.file_size > limit:
-                    warnings.append(f"Skipped ZIP member over output limit: {member.filename}")
+                    warnings.skip(f"Skipped ZIP member over output limit: {member.filename}")
                     continue
                 try:
                     with archive.open(member, pwd=password) as stream:
                         contents = bounded_read(stream, limit)
                 except ZIP_ERRORS as exc:
-                    warnings.append(f"Skipped ZIP member {member.filename}: {exc}")
+                    warnings.skip(f"Skipped ZIP member {member.filename}: {exc}")
                     continue
                 yield member.filename, contents
     elif kind == "asar":
@@ -502,7 +552,7 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
                 outside += 1
                 continue
             if size > limit:
-                warnings.append(f"Skipped ASAR member over output limit: {name}")
+                warnings.skip(f"Skipped ASAR member over output limit: {name}")
                 continue
             blob = data[start:start + size]
             if len(blob) < size:
@@ -510,7 +560,7 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None)
                 name += ".incomplete"
             yield name, blob
         if outside:
-            warnings.append(f"ASAR members that lie outside the archive were not extracted: {outside}")
+            warnings.skip(f"ASAR members that lie outside the archive were not extracted: {outside}")
     elif kind == "cab" and data.startswith(b"MSCF\0\0\0\0"):
         start = 0
         # WiX Burn bundles can store multiple independent cabinets consecutively.
@@ -603,7 +653,7 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library):
                 require_ok(skip(reader))
                 continue
             if entry_size(entry) > limit:
-                warnings.append(f"Skipped {kind} member over output limit: {name}")
+                warnings.skip(f"Skipped {kind} member over output limit: {name}")
                 require_ok(skip(reader))
                 continue
             contents = bytearray()
@@ -615,7 +665,11 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library):
                     require_ok(count)
                 contents.extend(buffer[:count])
                 if len(contents) > limit:
-                    raise FormatError(f"{kind} member exceeded output limit: {name}")
+                    break
+            if len(contents) > limit:
+                warnings.skip(f"Skipped {kind} member over output limit: {name}")
+                require_ok(skip(reader))
+                continue
             yield name, bytes(contents)
     finally:
         release(reader)

@@ -27,15 +27,17 @@ RUNNERS = {"autoit3", "cmstp", "conhost", "cscript", "explorer", "forfiles", "hh
 SHELLS = {"call", "cmd"}
 POWERSHELL = {"powershell", "pwsh"}
 # What runs a file in PowerShell, right in front of it or earlier in the same statement.
-POWERSHELL_STARTS = re.compile(r"^(?:invoke-item|ii|import-module|ipmo|new-scheduledtaskaction|new-service)\b", re.I)
+POWERSHELL_STARTS = re.compile(r"^(?:invoke-item|ii|import-module|ipmo)\b", re.I)
 # The folder that a text ends with, in front of a file name.
 PATH_TAIL = re.compile(r"(?:(?<![^\s\"'(])[A-Za-z]:(?:(?!\.(?:exe|com)\s|\s[A-Za-z]:)[^\"'])*|[^\s\"']*)$")
 POWERSHELL_VALUES = re.compile(r"(?<!\S)-(?:e[px]|w|v|inp|o|psc|conf)\w*\s+\S+", re.I)  # Options with a value.
 POWERSHELL_ARGUMENTS = re.compile(r"-(?:argumentlist|args)\s+('[^']*'|\"[^\"]*\"|\S+)", re.I)
 # PowerShell with its options, and the quote that begins its code when all of that is in quotes.
 POWERSHELL_RUNS = re.compile(r'(?:"[^"]*?\b(?:powershell|pwsh)(?:\.exe)?"|(?:[^\s"]*[\\/])?(?:powershell|pwsh)(?:\.exe)?)(?=\s|$)', re.I)
-PS_TOKEN = re.compile(r"""'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|\x60.|[^\s,'"]+""")
+PS_HERE = r"""@"[ \t]*\r?\n.*?(?:(?<=\n)"@(?=\s|[;|]|$)|\Z)|@'[ \t]*\r?\n.*?(?:(?<=\n)'@(?=\s|[;|]|$)|\Z)"""
+PS_TOKEN = re.compile(PS_HERE + r"""|'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|\x60.|[^\s,'"]+""", re.S)
 PS_START = re.compile(r"^(?:start-process|saps|start)(?=\s|$)", re.I)
+PS_REGISTRY = {"sp": "set-itemproperty", "rp": "remove-itemproperty", "clp": "clear-itemproperty"}
 
 
 def _ps_value(token):
@@ -48,31 +50,82 @@ def _ps_quote(value):
     return "'" + value.replace("'", "''") + "'"
 
 
+def ps_task_options(text):
+    _, options, _, _ = _ps_parameters(text, ("execute", "argument", "workingdirectory", "id"), ())
+    return options
+
+
+def ps_task_invocation(text):
+    _, marker, action = text.rpartition(" -Action (New-ScheduledTaskAction ")
+    options = ps_task_options(action[:-2]) if marker and action.endswith(" )") else {}
+    if execute := options.get("execute"):
+        return f'"{execute}"' + (" " + options["argument"] if options.get("argument") else ""), options.get("workingdirectory", "")
+    return None
+
+
+# What every cmdlet takes next to its own parameters.
+PS_COMMON = ("erroraction", "warningaction", "informationaction", "progressaction", "errorvariable", "warningvariable",
+             "informationvariable", "outvariable", "outbuffer", "pipelinevariable")
+PS_COMMON_SWITCHES = ("verbose", "debug", "whatif", "confirm")
+PS_COMMON_ALIASES = {"ea": "erroraction", "wa": "warningaction", "infa": "informationaction", "proga": "progressaction",
+                     "ev": "errorvariable", "wv": "warningvariable", "iv": "informationvariable", "ov": "outvariable",
+                     "ob": "outbuffer", "pv": "pipelinevariable", "vb": "verbose", "db": "debug", "wi": "whatif", "cf": "confirm"}
+
+
+def _ps_arguments(text):
+    """Keep comma-separated arguments together for cmdlets that take path arrays."""
+    values, end = [], 0
+    for token in PS_TOKEN.finditer(text):
+        if values and text[end:token.start()].strip() != ",":
+            yield values[0] if len(values) == 1 else tuple(map(_ps_value, values))
+            values = []
+        values.append(token[0])
+        end = token.end()
+    if values:
+        yield values[0] if len(values) == 1 else tuple(map(_ps_value, values))
+
+
+def _ps_parameters(text, parameters, switches, aliases=(), arrays=False):
+    position, values, enabled, unknown = [], {}, set(), False
+    aliases = dict(aliases)
+    tokens = _ps_arguments(text) if arrays else iter(PS_TOKEN.findall(text))
+    def value(token):
+        return _ps_value(token) if isinstance(token, str) else token
+
+    for token in tokens:
+        if not isinstance(token, str) or not token.startswith("-"):
+            position.append(value(token))
+            continue
+        flag, sep, inline = token[1:].partition(":")
+        flag = aliases.get(flag.casefold(), flag.casefold())
+        options = [name for name in (*parameters, *switches) if name.startswith(flag)]
+        if not options:
+            flag = PS_COMMON_ALIASES.get(flag, flag)
+            options = [name for name in (*PS_COMMON, *PS_COMMON_SWITCHES) if name.startswith(flag)]
+        flag = flag if flag in options else options[0] if len(options) == 1 else ""
+        if flag in parameters or flag in PS_COMMON:
+            values[flag] = value(inline if sep and inline else next(tokens, "$unknown"))
+        elif flag in switches or flag in PS_COMMON_SWITCHES:
+            if inline.casefold() != "$false":
+                enabled.add(flag)
+        else:
+            unknown = True
+    return position, values, enabled, unknown
+
+
 def _ps_start(text):
     """Bind Start-Process's two positional parameters and named options."""
     head = PS_START.match(text)
     if not head:
         return None
-    values, positional = {}, []
-    switches = ("wait", "nonewwindow", "passthru", "usenewenvironment", "whatif", "confirm", "verbose", "debug")
+    switches = ("wait", "nonewwindow", "passthru", "usenewenvironment")
     parameters = ("filepath", "argumentlist", "workingdirectory", "verb", "windowstyle", "credential", "environment",
-                  "redirectstandardinput", "redirectstandardoutput", "redirectstandarderror", "erroraction")
-    tokens = iter(PS_TOKEN.findall(text[head.end():]))
-    for token in tokens:
-        if not token.startswith("-"):
-            positional.append(_ps_value(token))
-            continue
-        name, _, inline = token[1:].casefold().partition(":")
-        options = [key for key in (*switches, *parameters) if key.startswith(name)]
-        if name in (*switches, *parameters):
-            options = [name]
-        if len(options) != 1:
-            return text, "$unknown"
-        key = options[0]
-        if key == "whatif" and inline != "$false":
-            return "", ""
-        if key in parameters:
-            values[key] = _ps_value(next(tokens, "$unknown"))
+                  "redirectstandardinput", "redirectstandardoutput", "redirectstandarderror")
+    positional, values, enabled, unknown = _ps_parameters(text[head.end():], parameters, switches)
+    if "whatif" in enabled:
+        return "", ""
+    if unknown:
+        return text, "$unknown"
     target = values.get("filepath") or (positional.pop(0) if positional else "$unknown")
     args = " ".join(filter(None, (values.get("argumentlist"), *positional)))
     return f'"{target}"' + (" " + args if args else ""), values.get("workingdirectory", "")
@@ -104,6 +157,20 @@ def split_command_line(text):
                     position += 1
         arguments.append(value)
     return arguments
+
+
+def cmd_head(line, builtins):
+    """Split a cmd built-in even when its punctuation touches its name."""
+    attached = re.match(r"([A-Za-z]+)([:/\\.(),;=])", line)
+    if attached and (verb := attached[1].casefold()) in builtins:
+        word_end = attached.end(1)
+        tail = line[word_end:]
+        explicit = attached[2] in ("/", "\\", ".") and tail.split(None, 1)[0].casefold().endswith(
+            (".exe", ".com", ".bat", ".cmd", ".scr"))
+        if not explicit:
+            return verb, tail.lstrip() if verb == "echo" else tail.lstrip("=,; \t")
+    word, *args = line.split(None, 1)
+    return word.casefold(), args[0] if args else ""
 
 
 def with_program(application, command):
@@ -166,6 +233,7 @@ class Launch:
     child_pid: int = 0
     disk_captured: bool = False
     uncertain: bool = False
+    registration: tuple = field(default=(), repr=False)
 
     def __post_init__(self):
         if not isinstance(self.empty_files, tuple):
@@ -174,6 +242,8 @@ class Launch:
             object.__setattr__(self, "dll_calls", tuple(map(tuple, self.dll_calls)))
         if isinstance(self.files, list):
             object.__setattr__(self, "files", tuple(map(tuple, self.files)))
+        if isinstance(self.registration, list):
+            object.__setattr__(self, "registration", tuple(self.registration))
 
 
 def start_target(part):
@@ -182,10 +252,12 @@ def start_target(part):
         result = _ps_start(part[ps.end():].lstrip())
         if result is not None:
             return result
-    start = re.match(r"start\s+", part, re.I)
-    if not start:
+    if part[:5].casefold() != "start":
         return part, ""
-    tail, cwd, title = part[start.end():], "", False
+    verb, tail = cmd_head(part, ("start",))
+    if verb != "start" or not tail:
+        return part, ""
+    cwd, title = "", False
     while tail:
         token = re.match(r'"([^"]*)"|\S+', tail)
         if not token:
@@ -193,11 +265,13 @@ def start_target(part):
         rest = tail[token.end():].lstrip()
         if token[1] is not None and not title:
             title = True
-        elif token[0].casefold() == "/d":
-            folder = re.match(r'"([^"]*)"|\S+', rest)
-            if not folder:
+        elif token[0].casefold() in ("/d", "/affinity", "/node", "/machine"):
+            value = re.match(r'"([^"]*)"|\S+', rest)
+            if not value:
                 return "", cwd
-            cwd, rest = folder[1] or folder[0], rest[folder.end():].lstrip()
+            if token[0].casefold() == "/d":
+                cwd = value[1] if value[1] is not None else value[0]
+            rest = rest[value.end():].lstrip()
         elif not re.fullmatch(r"/[a-z][\w:]*", token[0], re.I):
             break
         tail = rest
@@ -230,6 +304,13 @@ def dll_invocation(command):
 
 def started_as(part, path, cwd=None, allow_relative=False):
     """The command line and run kind for one shell command, if it runs this file."""
+    if task := re.match(r"powershell\s+(?:register|set)-scheduledtask\s+", part, re.I):
+        if action := ps_task_invocation(part[task.end():]):
+            line, working = action
+            folder = shell_path(working, cwd) if working else cwd
+            match = started_as(line, path, folder, allow_relative)
+            return (match[0], "scheduled") if match else None
+        return None
     part, start_dir = start_target(part)
     if start_dir and cwd is not None:
         cwd = shell_path(start_dir, cwd)
@@ -281,8 +362,7 @@ def started_as(part, path, cwd=None, allow_relative=False):
             if program in POWERSHELL:
                 inside = inside.lstrip("'").split(")")[0]
             line = " ".join(filter(None, (f'"{path}"', given[1].strip("'\"") if given else inside.strip())))
-            scheduled = program in ("schtasks", "sc") or program in POWERSHELL and re.search(
-                r"\b(?:new-scheduledtaskaction|new-service)\b", before, re.I)
+            scheduled = program in ("schtasks", "sc")
             return line, "scheduled" if scheduled else "started"
     return None
 

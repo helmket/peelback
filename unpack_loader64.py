@@ -24,7 +24,6 @@ DWORD = 0xFFFFFFFF
 QWORD = 0xFFFFFFFFFFFFFFFF
 MAX_ARGUMENTS = 14
 MAX_BLOCK = 0x10000000
-MAX_UNBLOCKED = 64
 KEPT = "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"  # What setjmp saves next to rbx and rsp.
 
 
@@ -46,8 +45,7 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
         self.entry, self.PEB = self.base + self.pe.entry_rva, self.peb_addr
         self.initial = bytes(self.mu.mem_read(self.base, self.size))
         self.objects = {}
-        self.unblocked = 0
-        self.crypto = CryptoApi(self.mu, 8, self.win32, lambda address: self._text(address, False))
+        self.crypto = CryptoApi(self.mu, 8, self.win32, self._text, self.log.append)
         self._init_desktop()
         self._init_runtime()
         self._init_decoders()
@@ -140,6 +138,10 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
         return thread["tid"]
 
     def _end_thread(self, code):
+        thread = self._this_thread()
+        thread.update(done=True, exit_code=code)
+        if thread is self.main_thread:
+            self.ended = "returned"  # The process lives on while other threads run.
         self.stopped = True
         self.mu.emu_stop()
         return code
@@ -287,7 +289,8 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
         return result
 
     def _delay_thread(self, handle, wait):
-        self.threads[handle]["wait"] = wait
+        thread = wait["thread"] = self.threads[handle]
+        thread["wait"] = wait
 
     def _call_guest(self, routine, *arguments):
         """The emulator services this generator."""
@@ -296,6 +299,16 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
 
     def _notify_guest(self, routine, *arguments):
         yield routine, list(arguments)
+        return 1
+
+    def _run_once(self, routine, once, parameter, place, out):
+        """Run a one-time initialization. After a failure the next caller tries again."""
+        done = (yield routine, [once, parameter, place]) & DWORD
+        self._wp(once, 2 if done else 0)
+        if not done:
+            return 0
+        if out:
+            self._wp(out, self._rp(place))
         return 1
 
     # What unpack_waits needs to know
@@ -326,23 +339,6 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
             thread["wait"] = None
         return True
 
-    def unblock(self, others, wait):
-        """Every thread waits for good. True when one of the others can go on as if its wait had succeeded.
-
-        The missing signal may come from something that is not modeled. A program built around a completion port
-        waits for work this way, and one that is told so too often will never end.
-        """
-        waits = [thread["wait"] for thread in others] + ([wait] if wait else [])
-        self.unblocked += 1
-        if self.unblocked > MAX_UNBLOCKED or any(item["finish"] for item in waits):
-            self.log.append("Every thread is waiting for something that will not happen")
-            self.stopped, self.ended = True, "waiting"
-            return False
-        free = next((t for t in others if not any(self._thread_of(h) for h in t["wait"]["handles"])), None)
-        if free is not None:
-            free.update(wait=None, result=0)
-        return free is not None
-
     # Threads
 
     def own_ResumeThread(self, handle):
@@ -372,7 +368,8 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
             return self._end_thread(a[1] & DWORD)
         if thread is None or thread["running"]:
             return None
-        thread["done"] = True
+        if not thread["done"]:
+            thread.update(done=True, exit_code=a[1] & DWORD)
         return 1
 
     def api_GetExitCodeThread(self, a):

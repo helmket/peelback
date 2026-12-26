@@ -16,6 +16,10 @@ MAX_THREADS = 24
 MAX_SELECTORS = 48
 MAX_APCS = 64  # Run by one wait.
 THREAD_MEMORY = 0x44000
+# What follows the routine of a one-time initialization, with (once, out, place, caller) on the stack:
+# pop ecx; pop edx; and dword ptr [ecx], 0; test eax, eax; jz end; or dword ptr [ecx], 2; test edx, edx; jz end;
+# mov ecx, [esp]; mov ecx, [ecx]; mov [edx], ecx; end: pop ecx; ret
+FINISH_ONCE = bytes.fromhex("595a83210085c0740e83090285d274078b0c248b09890a59c3")
 # Counted stops preserve the instruction pointer when a thread gives up the processor.
 TURN_INSTRUCTIONS, TURN_CALLS = 2_000_000, 128
 # (message, wParam, lParam): left button down and up, Enter down and up, close.
@@ -168,10 +172,11 @@ class ProcessModel(ChildProcesses):
             # A timer can expire without satisfying a wait for all handles.
             wakes = [tick for t in order if t["state"] == "waiting" for tick in self._wakes(t["wait"])]
             if not wakes:
-                if order:
-                    self.log.append("Every thread is waiting for something that will not happen")
-                    self.ended = "waiting"
-                return None
+                free = self._unblock([t["wait"] for t in order if t["state"] == "waiting"]) if order else None
+                if free is None:
+                    return None
+                free["thread"].update(state="ready", result=0)
+                continue
             self._advance(min(wakes))
         x86, mu = self.x86, self.mu
         if chosen is not current:
@@ -271,10 +276,17 @@ class ProcessModel(ChildProcesses):
         return self._new_thread(a[0], [a[2]])
 
     def _delay_thread(self, handle, wait):
-        self.objects[handle]["thread"].update(wait=wait, state="waiting")
+        thread = wait["thread"] = self.objects[handle]["thread"]
+        thread.update(wait=wait, state="waiting")
 
     def _call_guest(self, routine, *arguments):
         self._invoke(routine, arguments)
+
+    def _run_once(self, routine, once, parameter, place, out):
+        """Run a one-time initialization in place of the running API. After a failure the next caller tries again."""
+        caller, esp = self.after
+        self.mu.mem_write(self.RETURN_VA + 0x20, FINISH_ONCE)
+        self._go(routine, esp, [self.RETURN_VA + 0x20, once, parameter, place, once, out, place, caller])
 
     def _notify_guest(self, routine, *arguments):
         self._invoke_all([(routine, arguments)], 1)
@@ -296,7 +308,7 @@ class ProcessModel(ChildProcesses):
         thread = self._thread_of(a[0])
         if thread is self.current:
             return self._end_thread(a[1])
-        if thread:
+        if thread and thread["state"] != "done":
             thread.update(state="done", code=a[1])
         return 1
 

@@ -210,6 +210,12 @@ class SystemModelTests(unittest.TestCase):
         self.assertEqual([(launch.command, launch.run) for launch in self.io.disk[target.casefold()]["launches"]],
                          [(f'"{target}" one', "scheduled"), (f'"{target}" two', "scheduled"),
                           (f'"{target}" two', "started")])
+        disabled = definition.replace("<Actions>", "<Settings><Enabled>false</Enabled></Settings><Actions>")
+        self.io.disk[xml.casefold()]["data"] = disabled.encode("utf-16")
+        self.io.note_started(r'schtasks /create /tn paused /xml C:\definition.xml')
+        self.assertEqual(len(self.io.disk[target.casefold()]["launches"]), 3)
+        self.io.note_started("schtasks /change /tn paused /enable")
+        self.assertEqual(self.io.disk[target.casefold()]["launches"][-1].command, f'"{target}" one')
 
     def test_registry_and_service_launches_are_scheduled(self):
         host = Desktop()
@@ -228,11 +234,123 @@ class SystemModelTests(unittest.TestCase):
         path = self.io.full_path("a.exe")
         self.io.disk[path.casefold()] = {"path": path, "data": EXE}
         self.io.note_started(r'reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Test /d "a.exe later"')
-        self.io.note_started('sc create Example binPath= "a.exe service"')
+        self.io.note_started('sc create Example start= auto binPath= "a.exe service"')
         self.io.note_started("sc start Example")
         actual = [(item.command, item.run, item.service) for item in self.io.created(path)["launches"]]
         self.assertEqual(actual, [(f'"{path}" later', "scheduled", False),
                                   (f'"{path}" service', "scheduled", True), (f'"{path}" service', "started", True)])
+
+    def test_pending_launches_follow_registration_lifetimes(self):
+        host = self.file_host()
+        host.commands, host.children, host.registry_written = [], {}, []
+        for name in ("a.exe", "b.exe"):
+            self.io.write(self.io.open_created(name, 0x40000000, 2), EXE + name.encode())
+        run = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+        for command in (
+                'schtasks /create /tn A /tr a.exe', 'schtasks /create /tn B /tr a.exe',
+                'schtasks /create /tn A /tr b.exe /f', 'schtasks /delete /tn A /f',
+                'schtasks /create /tn Missing /tr missing.exe', 'schtasks /delete /tn Missing /f',
+                'sc create A binPath= a.exe', 'sc config A binPath= b.exe', 'sc config A start= disabled', 'sc start A',
+                f'reg add {run} /v A /d a.exe', f'reg add {run} /v B /d a.exe', f'reg add {run} /v A /d b.exe /f',
+                f'reg delete {run} /v A /f', f'powershell Remove-ItemProperty -LiteralPath {run} -Name B',
+                'powershell $a=New-ScheduledTaskAction -Execute b.exe; New-ScheduledTask -Action $a',
+                'powershell Unregister-ScheduledTask -TaskName B -WhatIf:$true'):
+            self.io.note_started(command)
+        launch, = host.started_files()
+        self.assertEqual((ntpath.basename(launch["path"]), launch["run"], launch["registration"][:2]), ("a.exe", "scheduled", ("task", "b")))
+        self.io.note_started('powershell $a=New-ScheduledTaskAction -Execute b.exe; '
+                             'New-ScheduledTask -Action $a | Register-ScheduledTask -TaskName C')
+        self.assertEqual([ntpath.basename(launch["path"]) for launch in host.started_files()], ["a.exe", "b.exe"])
+        self.io.note_started('powershell Unregister-ScheduledTask -TaskName C')
+        self.assertEqual(host.started_files(), [launch])
+        self.io.note_started("sc config A start= demand")
+        self.assertEqual(host.started_files(), [launch])
+        self.io.note_started("sc start A")
+        self.assertEqual([(ntpath.basename(item["path"]), item["run"]) for item in host.started_files()],
+                         [("a.exe", "scheduled"), ("b.exe", "started")])
+        self.assertNotIn("starts_not_followed", host.behavior())
+
+    def test_final_registrations_use_the_final_disk_and_keep_real_starts(self):
+        host = self.file_host()
+        host.commands, host.children, host.registry_written = [], {}, []
+        run = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+        self.io.note_started(f'reg add {run} /v Early /d "a.exe run"')
+        self.io.write(self.io.open_created("a.exe", 0x40000000, 2), EXE + b"original")
+        self.io.note_started('schtasks /create /tn Live /tr "a.exe task"')
+        self.io.note_started('sc create Live start= auto binPath= "a.exe service"')
+        self.io.write(self.io.open_created("go.bat", 0x40000000, 2), b"a.exe old-script")
+        self.io.note_started('schtasks /create /tn Script /tr go.bat')
+        self.io.note_started('schtasks /run /tn Live')
+        self.io.note_started('schtasks /create /tn Gone /tr "a.exe removed"')
+        self.io.note_started('schtasks /delete /tn Gone /f')
+        self.io.write(self.io.open_created("a.exe", 0x40000000, 2), EXE + b"replacement")
+        self.io.write(self.io.open_created("go.bat", 0x40000000, 2), b"a.exe new-script")
+        for _ in range(2):
+            self.io.resolve_scheduled_launches()
+        versions = {bytes(item["data"]): [(way.run, way.command.rsplit(" ", 1)[-1]) for way in item["launches"]]
+                    for item in host._changed_files() if ntpath.basename(item["path"]) == "a.exe"}
+        self.assertEqual(versions, {EXE + b"original": [("started", "task")],
+                                    EXE + b"replacement": [("scheduled", "run"), ("scheduled", "task"),
+                                                            ("scheduled", "service"), ("scheduled", "new-script")]})
+        self.assertNotIn("starts_not_followed", host.behavior())
+
+    def test_certain_delete_clears_conditional_task(self):
+        path = self.io.full_path("a.exe")
+        self.io.disk[path.casefold()] = {"path": path, "data": EXE}
+        self.io.note_started('powershell if ($x) { schtasks /create /tn temp /tr a.exe }')
+        self.assertEqual(len(self.file_host().started_files()), 1)
+        self.io.note_started('schtasks /delete /tn temp /f')
+        self.assertEqual(self.file_host().started_files(), [])
+
+    def test_powershell_task_xml_uses_literal_and_file_and_reports_unknown(self):
+        folder = self.io.cwd
+        target, xml = (self.io.full_path(name) for name in ("a.exe", "task.xml"))
+        definition = f'<Task><Actions><Exec><Command>{target}</Command><Arguments>test</Arguments></Exec></Actions></Task>'
+        definition = definition.replace("<Actions>", " " * 8200 + "<Actions>")
+        go = self.io.full_path("go.ps1")
+        data = (f"Register-ScheduledTask -TaskName Literal -Xml '{definition}'\n"
+                "Register-ScheduledTask -TaskName File -Xml (Get-Content task.xml | Out-String)\n"
+                "Register-ScheduledTask -TaskName Missing -Xml (Get-Content missing.xml | Out-String)")
+        for path, content in ((target, EXE), (xml, definition.encode("utf-16")), (go, data.encode())):
+            self.io.disk[path.casefold()] = {"path": path, "data": content}
+        self.io.note_started(f'powershell -File "{go}"', cwd=folder)
+        launches = [way for way in self.file_host().started_files() if way["path"] == target]
+        self.assertEqual([(way["registration"][1], way["run"]) for way in launches], [("literal", "scheduled"), ("file", "scheduled")])
+        self.assertIn("Register-ScheduledTask -TaskName Missing -Xml", self.io.starts_not_followed())
+        self.io.note_started("powershell Unregister-ScheduledTask -TaskName Missing")
+        self.assertNotIn("Register-ScheduledTask -TaskName Missing -Xml", self.io.starts_not_followed())
+
+    def test_registry_leaf_and_recursive_delete(self):
+        host = Desktop()
+        host.win32, host.reg_handles, host.key_names = self.io, {7: "software\\test"}, {7: "HKCU\\Software\\Test"}
+        key, child = "software\\test", "software\\test\\child"
+        host.registry = {key: {"value": (1, "test")}, child: {}}
+        host._text = lambda *_: "Software\\Test"
+        for delete in (host.api_RegDeleteKey, host.api_RegDeleteKeyEx):
+            self.assertEqual(delete((0x80000001, 1), True), 5)
+        self.assertEqual(host.nt_DeleteKey((7,)), 0xC0000121)
+        self.assertEqual(list(host.registry), [key, child])
+        self.assertEqual(host.api_RegDeleteTree((7, 0), True), 0)
+        self.assertEqual(host.registry, {key: {}})
+        self.assertEqual(host.nt_DeleteKey((7,)), 0)
+        host.registry[child] = {}
+        self.assertEqual(host.api_SHDeleteKey((0x80000001, 1), True), 0)
+        self.assertEqual(host.registry, {})
+
+    def test_launch_apis_reject_known_text_executables(self):
+        start = Start.first(EXE, "host.exe")
+        host = unpack_unicorn._Sandbox(self.mu, EXE, PE.parse(EXE), start)
+        self.write_text("notes.exe", BUFFER, False)
+        host.win32.write(host.win32.open_created("notes.exe", 0x40000000, 2), b"plain text")
+        self.assertEqual(host.api_WinExec((BUFFER,)), 11)
+        self.assertEqual(host.api_ShellExecute((0, 0, BUFFER, 0, 0), False), 11)
+        info = BUFFER + 0x100
+        host._w32(info, 0x70, 0x40)
+        host._wp(info + 0x18, BUFFER, 0, 0)
+        self.assertEqual((host.api_ShellExecuteEx((info,), False), host.win32.last_error), (0, 193))
+        self.assertEqual((host.api_CreateProcess((0, BUFFER, 0, 0, 0, 0, 0, 0, 0, 0), False), host.win32.last_error),
+                         (0, 193))
+        self.assertNotIn("commands", host.behavior())
 
     def test_an_inherited_parent_file_does_not_use_the_write_budget(self):
         parent = Start.first(b"parent with overlay", "parent.exe")
@@ -356,7 +474,7 @@ class SystemModelTests(unittest.TestCase):
         host._close_pipe(writer)
         self.assertEqual((host.api_GetOverlappedResult(result), self.io.last_error), (0, BROKEN_PIPE))
 
-    def followed(self, name, script, *paths, created=()):
+    def followed(self, name, script, *paths, created=(), not_followed=()):
         """How a script in C:\\Work starts each of the files at these paths."""
         io = unpack_win32io.Win32IO(self.mu, 8, Start.first(b"", "sample.exe"), 0x140000000, {})
         go = f"C:\\Work\\{name}"
@@ -371,8 +489,10 @@ class SystemModelTests(unittest.TestCase):
             item = io.disk[path.casefold()]
             self.assertEqual(item["data"], data)
             self.assertTrue(any(launch.run == "started" for launch in item["launches"]))
-        unresolved = {line.strip('"').casefold() for line, _ in io.unresolved_launches}
-        return ["".join(sorted({"?" if way.uncertain else way.run for way in item.get("launches", ())}))
+        unresolved = {line.strip('"').casefold() for line in io.starts_not_followed()}
+        self.assertTrue(set(map(str.casefold, not_followed)) <= unresolved, unresolved)
+        return ["".join(sorted({"?" if way.uncertain else way.run for raw in item.get("launches", ())
+                                if (way := io.reported_launch(raw)) is not None}))
                 or ("?" if path.casefold() in unresolved else "") for path, item in zip(paths, originals)]
 
     def test_a_script_starts_what_its_folder_and_variables_name(self):
@@ -389,6 +509,12 @@ class SystemModelTests(unittest.TestCase):
                 ("go.bat", "del C:\\Work\\old >nul 2>&1 && a.exe", ["started", ""]),
                 ("go.bat", "mkdir %random% && a.exe", ["started", ""]),
                 ("go.bat", "md Bin && a.exe", ["", ""]),
+                ("go.bat", 'rd /s /q "C:\\Program Files\\Old App" 2>nul || a.exe', ["?", ""]),
+                ("go.bat", r"rmdir /s /q C:\Windows\Temp\old" "\nif not errorlevel 1 a.exe", ["?", ""]),
+                ("go.bat", "md Empty\nrd Empty Missing || a.exe", ["started", ""]),
+                ("go.bat", "copy Bin Dest.exe && Dest.exe", ["", ""], (r"C:\Work\Dest.exe", EXE)),
+                ("go.bat", "move a.exe C:\\Windows\\Temp\\b.exe && C:\\Windows\\Temp\\b.exe", ["", ""],
+                 (r"C:\Windows\Temp\b.exe", EXE)),
                 ("go.bat", "copy a.exe b.exe && C:\\Work\\b.exe", ["", ""], (made, EXE)),
                 ("go.bat", "del C:\\Work\\a.exe && a.exe", ["", ""]),
                 ("go.bat", "del *.exe && a.exe & Bin\\a.exe", ["", "started"]),
@@ -421,6 +547,27 @@ class SystemModelTests(unittest.TestCase):
                 ("go.ps1", "switch ($x) { 1 { exit } }\na.exe", ["?", ""]),
                 ("go.ps1", "Start-Process ($PSScriptRoot + '\\Bin\\a.exe')", ["", "started"]),
                 ("go.ps1", "Start-Process $unknown", ["", ""]),
+                ("go.ps1", "{ a.exe }; & { Bin\\a.exe }", ["", "started"]),
+                ("go.ps1", "& { return }; a.exe", ["started", ""]),
+                ("go.ps1", "$p='a.exe'; function F { $p='Bin\\a.exe' }; F; Start-Process $p", ["started", ""]),
+                ("go.ps1", "$p='a.exe'; function F { $p='Bin\\a.exe' }; . F; Start-Process $p", ["", "started"]),
+                ("go.ps1", "$p='a.exe'; & { $script:p='Bin\\a.exe' }; Start-Process $p", ["", "started"]),
+                ("go.ps1", r"""[IO.File]::WriteAllText('vars.ps1', '$p=''Bin\a.exe'''); . .\vars.ps1; Start-Process $p""",
+                 ["", "started"]),
+                ("go.ps1", "Get-Item .\\a.exe | Remove-Item; a.exe; Bin\\a.exe", ["", "started"]),
+                ("go.ps1", "Get-Item .\\a.exe | Copy-Item -Destination b.exe; b.exe", ["", ""], (made, EXE)),
+                ("go.ps1", "Get-Item .\\a.exe | Move-Item -Destination b.exe; a.exe; b.exe", ["", ""], (made, EXE)),
+                ("go.ps1", "Get-Item .\\a.exe | Rename-Item -NewName b.exe; a.exe; b.exe", ["", ""], (made, EXE)),
+                ("go.ps1", "Get-Item .\\a.exe | Set-Content -Value hi; a.exe; Bin\\a.exe", ["?", "started"]),
+                ("go.ps1", "Get-ChildItem -File | ForEach-Object { Remove-Item $_.FullName }; a.exe; Bin\\a.exe", ["", "started"]),
+                ("go.ps1", "Get-Item .\\a.exe | Unknown-Cmd; a.exe; Bin\\a.exe", ["?", "started"]),
+                ("go.bat", "robocopy Bin somewhere & a.exe & Bin\\a.exe", ["started", "?"]),
+                ("go.bat", "tool /p=*.exe & a.exe & Bin\\a.exe", ["?", "started"]),
+                ("go.bat", "tool B?n\\a.exe & a.exe & Bin\\a.exe", ["started", "?"]),
+                ("go.bat", "echo a.exe | unknown & a.exe & Bin\\a.exe", ["?", "started"]),
+                ("go.bat", "ping a.exe & type a.exe & attrib +h a.exe & a.exe", ["started", ""]),
+                ("go.vbs", "x.SaveToFile \"a.exe\", 2\ns.Run \"a.exe\"\ns.Run \"Bin\\a.exe\"", ["?", "started"]),
+                ("go.js", "var p = 'a.exe'; x.SaveToFile(p, 2); s.Run(p); s.Run('Bin\\\\a.exe');", ["?", "started"]),
                 ("go.ps1", "Copy-Item -Destination b.exe -LiteralPath a.exe; & '.\\b.exe'", ["", ""], (made, EXE)),
                 ("go.ps1", "mi -Path a.exe -Dest b.exe; a.exe; b.exe", ["", ""], (made, EXE)),
                 ("go.ps1", "rni a.exe -NewName b.exe; b.exe", ["", ""], (made, EXE)),
@@ -449,6 +596,105 @@ class SystemModelTests(unittest.TestCase):
                 ("go.js", 'while (n) WScript.Quit();\ns.Run("a.exe");', ["?", ""])):
             with self.subTest(script=script[:100]):
                 self.assertEqual(self.followed(name, script, here, below, created=created), expected)
+
+    def test_attached_batch_commands_and_start_options(self):
+        a, b = r"C:\Work\a.exe", r"C:\Work\Bin\b.exe"
+        for script, want in (
+                (':top\nstart/b "" a.exe\ngoto:eof\n:other\nBin\\b.exe', ["started", ""]),
+                ('exit/b\na.exe', ["", ""]),
+                ('echo. ignored\necho( ignored\na.exe', ["started", ""]),
+                ('cd/d Bin\na.exe\nb.exe', ["", "started"]),
+                ('cd\\\ncd Work\\Bin\ncd..\na.exe', ["started", ""]),
+                ('call:go\nexit/b\n:go\na.exe', ["started", ""]),
+                ('md\\Work\\New\ncopy/b a.exe New\\c.exe\ndel/q a.exe\nif/i X==x New\\c.exe', ["", ""]),
+                ('set/a n=1\nif %n%==1 start /affinity 1 /node 0 /machine amd64 a.exe', ["started", ""])):
+            with self.subTest(script=script):
+                created = ((r"C:\Work\New\c.exe", EXE),) if "copy/b" in script else ()
+                self.assertEqual(self.followed("go.bat", script, a, b, created=created), want)
+        self.assertEqual(self.followed("go.bat", "start.exe\ngoto.exe", r"C:\Work\start.exe", r"C:\Work\goto.exe"),
+                         ["started", "started"])
+
+    def test_script_registry_properties_and_wscript_methods(self):
+        path = r"C:\Work\a.exe"
+        key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+        provider = key.replace("HKCU", "HKCU:")
+        js_key = key.replace("\\", "\\\\")
+        for kind, write, delete in (
+                ("ps1", f"Set-ItemProperty '{provider}' -Name u -Value 'a.exe'", f"rp '{provider}' u"),
+                ("ps1", f"New-ItemProperty -Path '{provider}' -Name u -Value 'a.exe'", f"Remove-ItemProperty '{provider}' -Name u"),
+                ("ps1", f"sp '{provider}' u a.exe", f"rp '{provider}' u"),
+                ("vbs", f's.RegWrite "{key}\\u", "a.exe"', f's.RegDelete "{key}\\u"'),
+                ("vbs", f's.RegWrite "{key}\\", "a.exe"', f'Call s.RegDelete("{key}\\")'),
+                ("js", f's.RegWrite("{js_key}\\\\u", "a.exe");', f's.RegDelete("{js_key}\\\\u");')):
+            for remove in (False, True):
+                with self.subTest(kind=kind, script=write, remove=remove):
+                    setup = {"vbs": 'Set s = CreateObject("WScript.Shell")\n',
+                             "js": 'var s = new ActiveXObject("WScript.Shell");\n'}.get(kind, "")
+                    script = setup + write + ("\n" + delete if remove else "")
+                    self.assertEqual(self.followed(f"go.{kind}", script, path), ["" if remove else "scheduled"])
+
+    def test_wrapped_process_command_lines(self):
+        path = r"C:\Work\a.exe"
+        for kind, script, want in (
+                ("ps1", "Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList 'cmd /c C:\\Work\\a.exe'", "started"),
+                ("ps1", "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments "
+                        "@{CommandLine='C:\\Work\\a.exe'}", "started"),
+                ("ps1", "$argsTable = @{CommandLine='C:\\Work\\a.exe'}; "
+                        "icim -ClassName Win32_Process -MethodName Create -Arguments $argsTable", "started"),
+                ("ps1", "iwmi Win32_Process Create -ArgumentList @('C:\\Work\\a.exe')", "started"),
+                ("bat", 'wmic process call create "cmd /c C:\\Work\\a.exe"', "started"),
+                ("bat", 'wmic process call create "powershell -c C:\\Work\\a.exe"', "started"),
+                ("bat", 'wmic path win32_process call create "C:\\Work\\a.exe"', "started"),
+                ("bat", 'wmic /node:other process call create "C:\\Work\\a.exe"', "?"),
+                ("ps1", "Start-Process C:\\Work\\a.exe -wa SilentlyContinue -ErrorVariable bad -wi Hidden", "started"),
+                ("bat", 'forfiles /m *.txt /c "cmd /c 0x22C:\\Work\\a.exe0x22"', "?")):
+            with self.subTest(script=script):
+                self.assertEqual(self.followed(f"go.{kind}", script, path), [want])
+        for kind, script, unresolved in (
+                ("ps1", "Invoke-WmiMethod Win32_Process Create -ArgumentList $unknown",
+                 "$unknown Invoke-WmiMethod Win32_Process Create -ArgumentList $unknown"),
+                ("bat", 'wmic process call create "cmd /c C:\\Work\\missing.exe"', r"C:\Work\missing.exe"),
+                ("bat", 'forfiles /c "cmd /c C:\\Work\\missing.exe"', r"C:\Work\missing.exe")):
+            with self.subTest(script=script):
+                self.assertEqual(self.followed(f"go.{kind}", script, path, not_followed=(unresolved,)), [""])
+
+    def test_powershell_content_writes_batch_files_with_windows_encoding(self):
+        path = r"C:\Work\a.exe"
+        line = r"start C:\Work\a.exe"
+        for write, want in (
+                (f"Set-Content r.bat -Value '{line}'", "started"),
+                (f"Add-Content r.bat @'\n{line}\n'@", "started"),
+                (f'$p = "{path}"\nSet-Content r.bat @"\nstart $p\n"@', "started"),
+                (f"'{line}' > r.bat", "?"),
+                (f"'{line}' | Out-File r.bat", "?")):
+            with self.subTest(write=write):
+                self.assertEqual(self.followed("go.ps1", write + "\nStart-Process r.bat", path), [want])
+        script = "Set-Content r.bat 'start é.exe'; Start-Process r.bat"
+        self.assertEqual(self.followed("go.ps1", script, r"C:\Work\é.exe",
+                                      created=((r"C:\Work\r.bat", b"start \xe9.exe\r\n"),)), ["started"])
+
+    def test_unconditional_script_errors_end_execution(self):
+        path = r"C:\Work\a.exe"
+        for kind, script, want in (
+                ("ps1", "throw 'stop'; a.exe", ""),
+                ("ps1", "break; a.exe", ""),
+                ("ps1", "try { throw 'stop'; a.exe }\ncatch {}\na.exe", "started"),
+                ("ps1", "try { throw 'stop' } catch { a.exe; return }; a.exe", "started"),
+                ("ps1", "try { throw 'stop' } catch { return }; a.exe", ""),
+                ("ps1", "try { throw 'stop' } catch [Exception] { a.exe }; a.exe", "?"),
+                ("ps1", "trap {}; throw 'stop'; a.exe", "?"),
+                ("ps1", "Start-Job { throw 'stop'; missing.exe }; a.exe", "started"),
+                ("js", 'throw new Error("stop"); s.Run("a.exe");', ""),
+                ("js", 'try { throw "stop"; s.Run("a.exe"); }\ncatch(e) {}\ns.Run("a.exe");', "started"),
+                ("js", 'try { throw "stop"; } catch(e) { s.Run("a.exe"); throw "again"; } s.Run("a.exe");', "started"),
+                ("vbs", 'Err.Raise 5\ns.Run "a.exe"', ""),
+                ("vbs", 'Sub Go()\nOn Error Resume Next\nEnd Sub\nGo\nErr.Raise 5\ns.Run "a.exe"', ""),
+                ("vbs", 'Sub Go()\nErr.Raise 5\ns.Run "a.exe"\nEnd Sub\nOn Error Resume Next\nGo', ""),
+                ("vbs", 'Sub Go()\nSet f = CreateObject("Scripting.FileSystemObject")\nf.MoveFile "missing.exe", "a.exe"\n'
+                 'WScript.Quit\nEnd Sub\nOn Error Resume Next\nGo\ns.Run "a.exe"', "started"),
+                ("vbs", 'On Error Resume Next\nErr.Raise 5\ns.Run "a.exe"', "started")):
+            with self.subTest(script=script):
+                self.assertEqual(self.followed(f"go.{kind}", script, path), [want])
 
     def test_script_file_changes_and_launches(self):
         powershell = "powershell -File "
@@ -503,6 +749,60 @@ class SystemModelTests(unittest.TestCase):
                               | {launch.path.casefold()})
                 for path in removed:
                     self.assertIsNone(io.created(ntpath.join(folder, path)))
+
+    def test_powershell_path_arrays(self):
+        self.io.write(self.io.open_created("source.exe", 0x40000000, 2), EXE)
+        self.io.write(self.io.open_created("other.exe", 0x40000000, 2), EXE)
+        path = self.io.full_path("go.ps1")
+        script = ("New-Item -ItemType Directory -Path Bin,Other\n"
+                  "Set-Content -Path one.txt,two.txt -Value x\n"
+                  "$paths = @('source.exe', 'other.exe'); Copy-Item -Path $paths -Destination Bin\n"
+                  "Remove-Item -LiteralPath source.exe,other.exe\nStart-Process Bin\\source.exe")
+        self.io.disk[path.casefold()] = {"path": path, "data": script.encode()}
+        self.io.note_started(f'powershell -File "{path}"')
+        self.assertEqual(self.io.created("one.txt")["data"], b"x\r\n")
+        self.assertEqual(self.io.created("two.txt")["data"], b"x\r\n")
+        self.assertEqual(self.io.created("Bin\\other.exe")["data"], EXE)
+        self.assertIn(self.io.full_path("Other").casefold(), self.io.directories)
+        self.assertIsNone(self.io.created("source.exe"))
+        self.assertIsNone(self.io.created("other.exe"))
+        self.assertEqual(self.io.created("Bin\\source.exe")["launches"][0].run, "started")
+
+    def test_powershell_long_file_operands(self):
+        path = self.io.full_path("go.ps1")
+        value = "a" * 9000
+        for name, operand in (("quoted.txt", f"'{value}'"), ("here.txt", f"@'\n{value}\n'@")):
+            with self.subTest(name=name):
+                content = f"Set-Content -Path {name} -Value {operand}".encode()
+                self.io.disk[path.casefold()] = {"path": path, "data": content}
+                self.io.note_started(f'powershell -File "{path}"')
+                self.assertEqual(self.io.created(name)["data"], (value + "\r\n").encode())
+
+    def test_powershell_job_mutation_is_unknown_until_wait(self):
+        a, b = r"C:\Work\a.exe", r"C:\Work\b.exe"
+        for wait, want in (("", "?"), ("Wait-Job -Name other; ", "?"), ("$j | Receive-Job; ", "?"),
+                           ("$j | Wait-Job; ", ""), ("$j | Receive-Job -Wait; ", "")):
+            with self.subTest(wait=wait):
+                script = "$j = Start-Job { Start-Process b.exe; Remove-Item ./a.exe }; " + wait + "Start-Process ./a.exe"
+                self.assertEqual(self.followed("go.ps1", script, a, b), [want, "started"])
+        self.followed("go.ps1", "Start-Job { Copy-Item a.exe b.exe } | Wait-Job; Start-Process b.exe", a, created=((b, EXE),))
+
+    def test_failed_move_keeps_source_and_redirection_blocks_launch(self):
+        self.io.write(self.io.open_created("a.exe", 0x40000000, 2), EXE + b"a")
+        self.io.note_started(f'cmd /c move /y a.exe "{self.io.program}" || a.exe')
+        self.assertEqual(self.io.created("a.exe")["launches"][0].run, "started")
+        self.io.note_started(f'cmd /c a.exe unexpected > "{self.io.program}"')
+        self.assertEqual(len(self.io.created("a.exe")["launches"]), 1)
+
+    def test_second_program_rename_has_its_own_snapshot(self):
+        self.io.write(self.io.open_created("a.exe", 0x40000000, 2), EXE + b"a")
+        for name in ("first.exe", "second.exe"):
+            target = self.io.full_path(name)
+            self.io.move_program(target)
+            self.io.note_started(f'a.exe {name}')
+            launch = self.io.created("a.exe")["launches"][-1]
+            digest = dict(launch.files)[target]
+            self.assertIn((target.casefold(), digest), self.io.file_versions)
 
     def test_invalid_unknown_and_scheduled_launches_keep_version_boundaries(self):
         host = self.file_host()

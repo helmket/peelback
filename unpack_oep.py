@@ -143,8 +143,14 @@ def recover_run(box, execute, destination, started, deadline=None):
                  max((launch.run for launch in file.get("launches", ())), key=RUN_RANK.get, default=None))
                 for file in box._changed_files()]
 
+    saved_events = 0
+
     def checkpoint(captured, launches=(), replace_files=False):
+        nonlocal saved_events
         attempt(journal.add, captured, launches, replace_files)
+        if len(box.network.events) != saved_events:
+            saved_events = len(box.network.events)
+            attempt(save_network)
 
     def lost_starts(captured):
         """Memory that was started and that a later write, or a fault, took out of the final collection."""
@@ -166,7 +172,8 @@ def recover_run(box, execute, destination, started, deadline=None):
     box.checkpoint_payloads = checkpoint
 
     def rebuild():
-        return rebuild_with_imports(mapped, pe, oep_rva, box.known_apis(), trace=box.trace_pointer,
+        entry = pe.entry_rva if oep_rva is None else oep_rva
+        return rebuild_with_imports(mapped, pe, entry, box.known_apis(), trace=box.trace_pointer,
                                     original=box.data, trace_exit=None if wide else box.trace_exit)
 
     def describe(name, blob):
@@ -197,11 +204,13 @@ def recover_run(box, execute, destination, started, deadline=None):
         ending["ended"] = "time"
     tick, sleeps = box.win32.clock(), box.win32.sleeps
     waited = {child.pid for child in box.children.values() if child.waited}
-    parent_running = bool(ending) and ending.get("ended") in (None, "time", "waiting")
+    parent_running = bool(ending) and ending.get("ended") in (None, "time", "settled", "waiting")
     destination.mkdir(parents=True, exist_ok=True)
     network = attempt(save_network)
     artifacts = [network] if network else []
     attempt(box.settle_best)
+    attempt(box.sync_sections)
+    attempt(box.win32.resolve_scheduled_launches)
     captured = attempt(box.collect_children)
     if captured is None:
         captured = attempt(saved_payloads, default=[])
@@ -261,10 +270,10 @@ def recover_run(box, execute, destination, started, deadline=None):
 
     mapped = (box.accepted or {}).get("image") or bytes(attempt(box.mu.mem_read, box.base, box.size, default=b""))
     oep_rva = box.oep - box.base if box.oep is not None else None
-    if wide and oep_rva is None and any(any(mapped[s.rva:s.rva + min(s.virtual_size, 0x10000)]) for s in pe.missing_sections):
-        oep_rva = pe.entry_rva
+    # What the stub put into the sections that the file lacks is worth keeping, though no entry point was recognized.
+    filled = any(any(mapped[s.rva:s.rva + s.virtual_size]) for s in pe.missing_sections)
     rebuilt, iat, image_saved = None, {"entries": 0, "dlls": 0}, False
-    if mapped and oep_rva is not None:
+    if mapped and (oep_rva is not None or filled):
         # The record comes with the image, so that a death while rebuilding still leaves an image to offer.
         attempt(journal.publish, {"oep": oep_rva, "oep_reason": box.oep_reason,
                                   "artifacts": [*artifacts, describe("unpacked.bin", mapped)]})
@@ -305,7 +314,7 @@ class EntryWatch:
     """Mixed into an emulator that provides uc, mu, pe, base, size, end, initial, log, SP and PROLOGUE."""
 
     tracing = None
-    # How the last thing that ran came to its end: "returned", "exit", "time", "crash" or "waiting".
+    # How the last thing that ran came to its end: "returned", "exit", "time", "settled", "crash" or "waiting".
     ended = exit_code = None
     exports_run = 0
     checkpoint_payloads = None
@@ -330,13 +339,22 @@ class EntryWatch:
         self.watch_changes = 0
         self.balanced_hits, self.interpreters = {}, set()
         self.entry_section = None
+        self.left_stub = False
 
-    def _watch_sections(self, entry_sp):
+    def _out_of_time(self, deadline):
+        """How a run ends when its time is up. A started payload leaves it only a little, long before the limit."""
+        return "settled" if self.settle and self.settle < deadline else "time"
+
+    def _watch_sections(self, entry_sp, callbacks=()):
         """Called right before the entry point runs. Code that ran earlier, in TLS callbacks, is no entry point."""
         self.entry_sp = entry_sp
         self.entry_section = self._section_index(self.entry)
+        # A callback elsewhere, or one that ran code of its own, may have restored the program.
+        # The file's entry point is then where the program starts.
+        restorer = self.left_stub or any(self._section_index(self.base + rva) not in (None, self.entry_section)
+                                         for _, rva, _ in callbacks)
         for index in range(len(self.pe.sections)):
-            if index != self.entry_section:
+            if index != self.entry_section or restorer:
                 self._arm(index)
 
     def _model_failed(self, name, exc):
@@ -512,6 +530,7 @@ class EntryWatch:
 
     def _left_stub(self):
         """Control moved away from the stub, so code it rewrote there can now be the program."""
+        self.left_stub = True
         for index in list(self.stub_sections | {self.entry_section}):
             self._arm(index)
 
@@ -533,7 +552,13 @@ class EntryWatch:
                 # Data that does not compress stays as it is, and a stub's last instructions can be such data.
                 last["last"], last["literal"] = address, last["literal"] + 1
                 return
-            if index in self.stub_sections or not balanced or not self._code_rewritten():
+            rewritten = index not in self.stub_sections and balanced and self._code_rewritten()
+            if not rewritten or address == self.entry:
+                if rewritten:
+                    # A TLS callback changed the program. This is its start, unless other code takes over soon.
+                    self._note(address, index, balanced, sp, bytes(mu.mem_read(address, 16)))
+                    self.settle = time.monotonic() + SETTLE_SECONDS
+                    mu.emu_stop()  # Restart with the shorter time limit.
                 # Code from the file: this section holds part of the stub.
                 self.stub_sections.add(index)
                 self._disarm(index)

@@ -4,6 +4,7 @@ import base64
 from hashlib import sha256
 import ipaddress
 import json
+import re
 import struct
 
 
@@ -15,6 +16,7 @@ NARGS = {
     "socket": 3, "WSASocketA": 6, "WSASocketW": 6, "connect": 3, "WSAConnect": 7,
     "send": 4, "sendto": 6, "WSASend": 7, "WSASendTo": 9, "closesocket": 1,
     "recv": 4, "recvfrom": 6, "WSAStartup": 2, "WSACleanup": 0, "WSAGetLastError": 0,
+    "WSAConnectByNameA": 9, "WSAConnectByNameW": 9,
 }
 for suffix in ("A", "W"):
     for name, count in (("InternetOpen", 5), ("InternetConnect", 8), ("HttpOpenRequest", 8),
@@ -22,14 +24,34 @@ for suffix in ("A", "W"):
                         ("HttpSendRequestEx", 5), ("HttpEndRequest", 4),
                         ("InternetOpenUrl", 6), ("URLDownloadToFile", 5)):
         NARGS[name + suffix] = count
+    for name, count in (("URLDownloadToCacheFile", 6), ("URLOpenBlockingStream", 5), ("URLOpenStream", 4)):
+        NARGS[name + suffix] = count
 NARGS.update(InternetWriteFile=4, InternetReadFile=4, InternetCloseHandle=1)
 
 DLL_EXPORTS = {
     "winhttp.dll": [name for name in NARGS if name.startswith("WinHttp")],
     "wininet.dll": [name for name in NARGS if name.startswith(("Internet", "Http"))],
-    "urlmon.dll": ["URLDownloadToFileA", "URLDownloadToFileW"],
+    "urlmon.dll": [name for name in NARGS if name.startswith("URL")],
     "ws2_32.dll": [name for name in NARGS if name.startswith(("WSA", "socket", "connect", "send", "recv", "closesocket"))],
 }
+# The old DLL has the same functions under the same names.
+DLL_EXPORTS["wsock32.dll"] = [name for name in DLL_EXPORTS["ws2_32.dll"] if not name.startswith(("WSASocket", "WSAConnect",
+                                                                                                "WSASend"))]
+# A name that is looked up gets an address of the range for benchmarks, which leads back to the name.
+FIRST_ADDRESS = int(ipaddress.IPv4Address("198.18.0.1"))
+MAX_NAMES = 4096
+NUMBER = re.compile(r"0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*")
+
+
+def parse_inet_addr(text):
+    """The address that inet_addr makes of a text, or None. The last of up to four numbers fills what the others leave."""
+    parts = re.match(r"\S*", text).group().split(".")
+    if len(parts) > 4 or not all(NUMBER.fullmatch(part) for part in parts):
+        return None
+    *head, last = (int(part, 16 if part[1:2] in ("x", "X") else 8 if part[0] == "0" else 10) for part in parts)
+    if any(value > 255 for value in head) or last >= 1 << 8 * (4 - len(head)):
+        return None
+    return ipaddress.IPv4Address(sum(value << 24 - 8 * index for index, value in enumerate(head)) + last)
 
 
 class NetworkCapture:
@@ -45,6 +67,8 @@ class NetworkCapture:
         self.events = []
         self.captured_bytes = 0
         self.dropped_events = 0
+        self.addresses = {}  # Of the names that were looked up.
+        self.hosts = {}  # And back.
 
     def text(self, address, wide=False, length=0xFFFFFFFF):
         unit = 2 if wide else 1
@@ -83,15 +107,48 @@ class NetworkCapture:
         self.handles[self.next_handle] = state
         return self.next_handle
 
+    def record(self, api, **fields):
+        """An event of a function that is modeled elsewhere."""
+        if len(self.events) >= self.MAX_EVENTS:
+            self.dropped_events += 1
+            return
+        self.events.append({"sequence": len(self.events) + 1, "api": api, "mode": "offline-simulated", **fields})
+
+    def lookup(self, api, name, local, **fields):
+        """The address for a host name, or None. local is the name of this computer, whose lookup is nothing to report."""
+        address = parse_inet_addr(name)
+        if address is None:
+            try:
+                address = ipaddress.IPv6Address(name)
+            except ValueError:
+                pass
+        if address is not None:
+            return address  # A literal address needs no name server.
+        key = name.casefold().rstrip(".")
+        if key in ("", "localhost", local.casefold()):
+            return ipaddress.IPv4Address("127.0.0.1")
+        self.record(api, host=name, **fields)
+        if key not in self.addresses:
+            if len(self.addresses) >= MAX_NAMES:
+                return None
+            address = ipaddress.IPv4Address(FIRST_ADDRESS + len(self.addresses))
+            self.addresses[key], self.hosts[str(address)] = address, name
+        return self.addresses[key]
+
+    def host_name(self, host):
+        """The name behind an address that stands for one."""
+        return self.hosts.get(host, host)
+
     def endpoint(self, pointer, length):
         try:
             raw = bytes(self.mu.mem_read(pointer, min(length, 28)))
             family = int.from_bytes(raw[:2], "little")
             port = int.from_bytes(raw[2:4], "big")
             if family == 2 and len(raw) >= 8:
-                return {"host": str(ipaddress.IPv4Address(raw[4:8])), "port": port}
+                return {"host": self.host_name(str(ipaddress.IPv4Address(raw[4:8]))), "port": port}
             if family == 23 and len(raw) >= 28:
-                return {"host": str(ipaddress.IPv6Address(raw[8:24])), "port": port}
+                address = ipaddress.IPv6Address(raw[8:24])
+                return {"host": self.hosts.get(str(address.ipv4_mapped), str(address)), "port": port}
         except Exception:
             pass
         return {"host": None, "port": None, "error": "unreadable or unsupported sockaddr"}
@@ -113,7 +170,7 @@ class NetworkCapture:
             state = {"user_agent": self.text(a[0], wide)}
             result = self.new_handle(state)
         elif fn in ("InternetConnectA", "InternetConnectW", "WinHttpConnect"):
-            state.update(host=self.text(a[1], wide), port=a[2] & 0xFFFF)
+            state.update(host=self.host_name(self.text(a[1], wide)), port=a[2] & 0xFFFF)
             result = self.new_handle(state)
         elif fn in ("HttpOpenRequestA", "HttpOpenRequestW", "WinHttpOpenRequest"):
             secure = bool(a[6] & 0x800000)
@@ -122,17 +179,25 @@ class NetworkCapture:
                 host = f"[{host}]"
             port = state.get("port") or (443 if secure else 80)
             authority = host if port == (443 if secure else 80) else f"{host}:{port}"
-            target = self.text(a[2], wide) or "/"
+            target = self.text(a[2], wide)
+            target = target if target.startswith("/") else "/" + target
             state.update(method=self.text(a[1], wide) or "GET",
                          url=f"{'https' if secure else 'http'}://{authority}{target}")
             result = self.new_handle(state)
-        elif fn.startswith(("InternetOpenUrl", "URLDownloadToFile")):
+        elif fn.startswith(("InternetOpenUrl", "URL")):
             state.update(url=self.text(a[1], wide), method="GET")
             if fn.startswith("InternetOpenUrl"):
                 state["headers"] = self.text(a[2], wide, a[3]) if a[2] else ""
                 result = self.new_handle(state)
             else:
+                # Nothing was fetched, so the program gets no file, no name of one and no stream.
                 result = 0x80004005
+                if fn.startswith("URLDownloadToFile"):
+                    state["file"] = self.text(a[2], wide) if a[2] else ""
+                elif fn.startswith("URLDownloadToCacheFile") and a[2] and a[3] & 0xFFFFFFFF:
+                    self.mu.mem_write(a[2], bytes(2 if wide else 1))
+                elif fn.startswith("URLOpenBlockingStream") and a[2]:
+                    self.mu.mem_write(a[2], bytes(self.bits // 8))
         elif fn.startswith(("HttpAddRequestHeaders", "WinHttpAddRequestHeaders")):
             headers = self.text(a[1], wide, a[2]) if a[1] else ""
             state["headers"] = (state.get("headers", "") + "\r\n" + headers).strip()
@@ -141,12 +206,12 @@ class NetworkCapture:
         elif fn.startswith("HttpSendRequestEx"):
             # INTERNET_BUFFERS has pointer-aligned fields on x64.
             try:
-                raw = bytes(self.mu.mem_read(a[1], 44 if self.bits == 64 else 32))
-                pointer_format = "<Q" if self.bits == 64 else "<I"
-                headers = struct.unpack_from(pointer_format, raw, 16 if self.bits == 64 else 12)[0]
-                headers_length = struct.unpack_from("<I", raw, 24 if self.bits == 64 else 16)[0]
-                payload = struct.unpack_from(pointer_format, raw, 32 if self.bits == 64 else 24)[0]
-                payload_length = struct.unpack_from("<I", raw, 40 if self.bits == 64 else 28)[0]
+                # Size, next, header, header length, headers total, buffer, buffer length.
+                layout = "<I4xQQI4xQI" if self.bits == 64 else "<IIIIIII"
+                raw = bytes(self.mu.mem_read(a[1], struct.calcsize(layout)))
+                fields = struct.unpack(layout, raw)
+                headers, headers_length = fields[2], fields[3]
+                payload, payload_length = fields[-2], fields[-1]
                 event["headers"] = (state.get("headers", "") + "\r\n" +
                                     (self.text(headers, wide, headers_length) if headers else "")).strip()
                 event["payload"] = self.body(payload, payload_length)
@@ -157,7 +222,7 @@ class NetworkCapture:
             event["headers"] = (state.get("headers", "") + "\r\n" + headers).strip()
             event["payload"] = self.body(a[3], a[4])
         elif fn in ("InternetWriteFile", "WinHttpWriteData", "send", "sendto"):
-            if fn == "sendto":
+            if fn == "sendto" and a[4]:  # A connected socket needs no address.
                 state.update(self.endpoint(a[4], a[5]))
             event["payload"] = self.body(a[1], a[2])
             if fn in ("send", "sendto"):
@@ -165,7 +230,7 @@ class NetworkCapture:
             elif a[3]:
                 self.mu.mem_write(a[3], struct.pack("<I", a[2] & 0xFFFFFFFF))
         elif fn in ("WSASend", "WSASendTo"):
-            if fn == "WSASendTo":
+            if fn == "WSASendTo" and a[5]:
                 state.update(self.endpoint(a[5], a[6]))
             buffers = []
             total = 0
@@ -186,6 +251,11 @@ class NetworkCapture:
         elif fn in ("socket", "WSASocketA", "WSASocketW"):
             state = {"family": a[0], "socket_type": a[1], "protocol": a[2]}
             result = self.new_handle(state)
+        elif fn.startswith("WSAConnectByName"):
+            service = self.text(a[2], wide)
+            state.update(host=self.host_name(self.text(a[1], wide)), port=int(service) if service.isdecimal() else service)
+            if a[0] in self.handles:
+                self.handles[a[0]] = state
         elif fn in ("connect", "WSAConnect"):
             state.update(self.endpoint(a[1], a[2]))
             if a[0] in self.handles:
@@ -196,6 +266,8 @@ class NetworkCapture:
                 self.mu.mem_write(a[3], b"\0" * 4)
         elif fn in ("recv", "recvfrom", "WSAStartup", "WSACleanup", "WSAGetLastError"):
             result = 0
+            if fn == "WSAStartup" and a[1]:  # Programs give up unless they get the version they asked for.
+                self.mu.mem_write(a[1], struct.pack("<HH", a[0] & 0xFFFF, 0x202))
         elif fn in ("InternetCloseHandle", "WinHttpCloseHandle", "closesocket"):
             self.handles.pop(a[0], None)
             result = 0 if fn == "closesocket" else 1
@@ -205,9 +277,27 @@ class NetworkCapture:
 
     def write(self, destination):
         destination.mkdir(parents=True, exist_ok=True)
-        report = {"mode": "offline-simulated", "scope": "WinHTTP, WinINet, URLMon, and Winsock APIs reached during Unicorn emulation",
-                  "event_count": len(self.events), "dropped_events": self.dropped_events,
-                  "captured_payload_bytes": self.captured_bytes, "events": self.events}
-        blob = (json.dumps(report, indent=2) + "\n").encode("utf-8")
-        (destination / "network.json").write_bytes(blob)
-        return {"name": "network.json", "size": len(blob), "sha256": sha256(blob).hexdigest()}
+        return _write(destination, self.events, self.dropped_events, self.captured_bytes)
+
+
+def write_merged(destination, reports):
+    """One record of what several runs attempted, in their order and within the limits of a single run."""
+    events, dropped, captured = [], 0, 0
+    for run, report in enumerate(reports, 1):
+        dropped += report["dropped_events"]
+        for event in report["events"]:
+            size = sum(body["captured_bytes"] for body in (event.get("payload"), *event.get("payloads", ())) if body)
+            if len(events) >= NetworkCapture.MAX_EVENTS or captured + size > NetworkCapture.MAX_TOTAL:
+                dropped += 1
+                continue
+            captured += size
+            events.append({**event, "sequence": len(events) + 1, "run": run})
+    return _write(destination, events, dropped, captured)
+
+
+def _write(destination, events, dropped, captured):
+    report = {"mode": "offline-simulated", "scope": "WinHTTP, WinINet, URLMon, and Winsock APIs reached during Unicorn emulation",
+              "event_count": len(events), "dropped_events": dropped, "captured_payload_bytes": captured, "events": events}
+    blob = (json.dumps(report, indent=2) + "\n").encode("utf-8")
+    (destination / "network.json").write_bytes(blob)
+    return {"name": "network.json", "size": len(blob), "sha256": sha256(blob).hexdigest()}

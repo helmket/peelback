@@ -129,7 +129,7 @@ FIXED_RESULTS = {
     "TlsFree": 1, "SetStdHandle": 1, "FlushFileBuffers": 1, "AreFileApisANSI": 1, "UnhandledExceptionFilter": 1,
     "SetFileAttributesA": 1, "SetFileAttributesW": 1, "SetFileTime": 1, "SetHandleInformation": 1,
     "AdjustTokenPrivileges": 1, "GetCurrentProcessorNumber": 0, "CoUninitialize": 0, "OleUninitialize": 0,
-    "IsValidSid": 1, "CloseServiceHandle": 1, "DeleteService": 1,
+    "IsValidSid": 1, "CloseServiceHandle": 1,
     "IsValidLocale": 1, "Wow64DisableWow64FsRedirection": 1, "Wow64RevertWow64FsRedirection": 1,
     "CoInitializeSecurity": 0, "SetProcessAffinityMask": 1, "SetThreadAffinityMask": 0xFF, "IsThreadAFiber": 0,
     "InitializeSRWLock": 0, "AcquireSRWLockExclusive": 0, "AcquireSRWLockShared": 0, "ReleaseSRWLockExclusive": 0,
@@ -301,7 +301,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.network = unpack_network.NetworkCapture(self.mu, 32)
         self.win32 = unpack_win32io.Win32IO(self.mu, 4, start, self.base, self.modules)
         self.win32.expand = self._expand
-        self.crypto = CryptoApi(self.mu, 4, self.win32, lambda address: self._text(address, False))
+        self.crypto = CryptoApi(self.mu, 4, self.win32, self._text, self.log.append)
         self.win32.clock = lambda: self.tick
         self._init_processes()
         self._init_decoders()
@@ -502,7 +502,6 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.CLOCK_REGISTERS = self.x86.UC_X86_REG_EAX, self.x86.UC_X86_REG_EDX, self.x86.UC_X86_REG_EIP
         self._watch_clock(self.base, self.initial)
         self._init_watch()
-        self._watch_sections(self.stack_top - 0xB0)
 
     def _on_dynamic_code(self, mu, address, size, base):
         if self.tracing is not None:
@@ -615,30 +614,32 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         mu.reg_write(x86.UC_X86_REG_EFLAGS, eflags)
         if self.exceptions <= 64:
             self.log.append(f"Exception {code:#x} at {address:#x} {' '.join(f'{p:#x}' for p in params)}".rstrip())
-        state = {"context": context_va, "record": record_va, "vectored": list(self.vectored), "filter": True,
+        state = {"context": context_va, "record": record_va, "vectored": list(self.vectored),
                  "head": self._u32(self.TEB), "frame": self._u32(self.TEB), "va": address, "code": code}
         self.dispatches = self.dispatches[-15:] + [state]
         return self._next_handler(state)
 
+    def _call_filter(self, state, kind, routine):
+        """Call a vectored handler or the top level filter. Both take one pointer to EXCEPTION_POINTERS."""
+        base = state["record"] - 0x40
+        state["kind"] = kind
+        self._w32(base, state["record"], state["context"])
+        self._w32(base - 8, self.filter_return, base)
+        self.mu.reg_write(self.x86.UC_X86_REG_ESP, base - 8)
+        return routine
+
     def _next_handler(self, state):
         x86, mu = self.x86, self.mu
         base = state["record"] - 0x40
-        if state["vectored"] or (state["frame"] == DWORD and state["filter"] and self.top_filter):
-            if state["vectored"]:
-                handler = state["vectored"].pop(0)
-            else:
-                handler, state["filter"] = self.top_filter, False
-            state["kind"] = "filter"
-            self._w32(base, state["record"], state["context"])
-            self._w32(base - 8, self.filter_return, base)
-            mu.reg_write(x86.UC_X86_REG_ESP, base - 8)
-            return handler
+        if state["vectored"]:
+            return self._call_filter(state, "vectored", state["vectored"].pop(0))
         frame = state["frame"]
         if frame == DWORD or frame & 3 or not self.stack_base <= frame < self.stack_top - 8:
             return None
         following, handler = struct.unpack("<II", mu.mem_read(frame, 8))
         if handler == self.final_handler and following == DWORD:
-            return None
+            # The end of the thread's own chain, where Windows asks the filter of the whole process.
+            return self._call_filter(state, "top", self.top_filter) if self.top_filter else None
         state.update(kind="frame", current=frame, frame=following)
         # ntdll registers its own frame while a handler runs, then calls it with four arguments.
         guard = base - 0x10
@@ -657,12 +658,16 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             return None
         state = self.dispatches[-1]
         result = self.mu.reg_read(self.x86.UC_X86_REG_EAX) & DWORD
-        resume = result == DWORD if state["kind"] == "filter" else result == 0
+        resume = result == 0 if state["kind"] == "frame" else result == DWORD
         if state["kind"] == "frame":
             self._w32(self.TEB, state["head"])
         if resume:
             self.dispatches.pop()
             return self._load_context(state["context"], state)
+        if state["kind"] == "top":
+            if result == 1:  # EXCEPTION_EXECUTE_HANDLER ends the process with the code of the exception.
+                self.api_ExitProcess([state["code"]])
+            return None
         if state["kind"] == "frame" and result != 1:
             return None
         return self._next_handler(state)
@@ -805,7 +810,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
 
     def _open_existing(self, path):
         data = self.data if self.win32.is_program(path) else self._system_file(path)
-        return self._add_file(data) if data is not None else self.win32.fail(2)
+        return self._add_file(data, path) if data is not None else self.win32.fail(2)
 
     def _system_file(self, path):
         """The contents of a DLL in the system folder, or None. Its sections have the same place in the file as in memory."""
@@ -821,9 +826,9 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         module = self._load_module(name)
         return module.base, module.size
 
-    def _add_file(self, data):
+    def _add_file(self, data, name):
         handle = self._handle()
-        self.win32.files[handle] = {"data": data, "pos": 0}
+        self.win32.files[handle] = {"data": data, "pos": 0, "name": name}
         return handle
 
     def _text(self, address, wide, limit=1024):
@@ -1119,7 +1124,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             limit = min(deadline, self.settle or deadline)
             remaining = limit - time.monotonic()
             if remaining <= 0:
-                self.ended = "time"
+                self.ended = self._out_of_time(deadline)
                 break
             self.finished = self.fault = self.interrupt = None
             # Stay in native execution while there is only one runnable thread.
@@ -1148,10 +1153,12 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             if self.stopped:
                 break
             if mu.query(uc.UC_QUERY_TIMEOUT):
-                self.ended = "time"
+                self.ended = self._out_of_time(deadline)
                 break
             interrupted = self.finished is None and self.fault is None and self.interrupt is None
             address = self._event()
+            if self.stopped:
+                break
             if address is None and self.ended != "returned" and not self.exited:
                 self.ended = "crash"
             if interrupted and self.counted and self._busy():
@@ -1205,6 +1212,8 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
                         for address, args in self._bind_local_imports(self.base, self.size, self.imports)]
         for calls in (callbacks, program):
             self.started_program = calls is program
+            if calls is program:
+                self._watch_sections(self.threads[0]["stack"][1] - 0xB0, callbacks)
             for label, rva, arguments in calls if not self.stopped else ():
                 esp = self.entry_sp if calls is program else self.stack_top - 0xC0
                 self._w32(esp, self.exit_stub, *arguments)
@@ -1232,7 +1241,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
 def run_unicorn_x86(data, pe, start, destination, timeout=60, export_names=None):
     """Emulate a packed PE32 and return its image, a rebuilt PE, the entry RVA, artifacts and details.
 
-    The rebuilt PE and the entry RVA are None when only payloads came out.
+    The rebuilt PE is None when only payloads came out, and the entry RVA when no entry point was recognized.
     """
     started = time.monotonic()
     box = Sandbox32(data, pe, start, export_names or {})

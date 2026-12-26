@@ -13,7 +13,8 @@ import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
-from unpack_formats import FormatError, archive_members, decode_stream, detect_format, find_archive, find_libarchive
+from unpack_formats import (FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream, detect_format,
+                            find_archive, find_libarchive)
 from unpack_triage import packer_evidence
 from unpack_wrappers import MEI_MAGIC, extract_asar, extract_pyinstaller
 
@@ -165,3 +166,20 @@ class ContainerTests(unittest.TestCase):
         warnings = []
         self.assertEqual(list(archive_members(asar, "asar", 1024, None, warnings)), [])
         self.assertRegex(warnings[0], r"\.asar\.unpacked")
+
+
+class TextAndNoteTests(unittest.TestCase):
+    def test_encoded_text_over_four_megabytes_is_decoded(self):
+        program = b"\x1f\x8b\x08\0" + bytes(4 * 1024 * 1024)
+        self.assertEqual(auto_base64(base64.encodebytes(program), len(program)), program)
+        self.assertEqual(auto_hex(program.hex().encode(), len(program)), program)
+        self.assertIsNone(auto_base64(base64.encodebytes(program), 1024))
+
+    def test_warnings_of_a_crafted_archive_are_capped(self):
+        warnings = []
+        notes = Notes("ZIP", warnings)
+        for number in range(1000):
+            notes.append(f"Skipped {number}")
+        notes.close()
+        self.assertEqual(len(warnings), 33)
+        self.assertIn("968 more", warnings[-1])

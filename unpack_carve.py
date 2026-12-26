@@ -100,7 +100,8 @@ def _loaded(data, start, info):
 def _directory(image, optional, index):
     """The RVA and size of one data directory, or zeros when the image leaves it out."""
     first = optional + (112 if struct.unpack_from("<H", image, optional)[0] == 0x20B else 96)
-    if index >= struct.unpack_from("<I", image, first - 4)[0]:
+    # A crafted SizeOfImage can end the image before its directories.
+    if first + 8 * index + 8 > len(image) or index >= struct.unpack_from("<I", image, first - 4)[0]:
         return 0, 0
     return struct.unpack_from("<II", image, first + 8 * index)
 

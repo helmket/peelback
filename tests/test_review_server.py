@@ -177,18 +177,30 @@ class QueueTests(unittest.TestCase):
             self.assertEqual({item["path"] for item in index["artifacts"]}, {"report.json", "payload.bin"})
 
     def test_an_oversized_result_still_returns_a_report(self):
+        def described(name, data):
+            return {"path": name, "size": len(data), "sha256": sha256(data).hexdigest()}
+
+        big = b"x" * 65_536
+        nested = {"warnings": ["inner"], "analysis_image": described("image.bin", big)}
+        original = {"format": "pe", "input": {"name": "test.exe"}, "status": "payload-extracted",
+                    "final_result": {"layer": 1, **described("small.exe", b"program")},
+                    "layers": [{"id": 0, "parent": None, "name": "test.exe", "format": "pe", "status": "unpacked", "size": 5},
+                               {"id": 1, "parent": 0, "name": "small.exe", "run": "started", "path": "small.exe",
+                                "format": "pe", "status": "inspected", "size": 7, "pe_report": "pe/0001/report.json"},
+                               {"id": 2, "parent": 0, "name": "big.bin", "format": "unknown", "status": "inspected",
+                                **described("big.bin", big)}]}
+
         def fake_cli(command, **kwargs):
             output = Path(command[-1])
-            output.mkdir()
-            (output / "payload.bin").write_bytes(b"x" * 65_536)
-            (output / "small.exe").write_bytes(b"program")
-            (output / "summary.md").write_text("Summary")
-            (output / "report.json").write_text(json.dumps({"format": "pe", "input": {"name": "test.exe"},
-                "status": "sections-recovered", "rebuilt_pe": {"path": "small.exe", "size": 7,
-                                                               "sha256": sha256(b"program").hexdigest()}}))
+            (output / "pe/0001").mkdir(parents=True)
+            for name, data in (("big.bin", big), ("small.exe", b"program"), ("pe/0001/image.bin", big),
+                               ("summary.md", b"# Summary\n")):
+                (output / name).write_bytes(data)
+            (output / "pe/0001/report.json").write_text(json.dumps(nested))
+            (output / "report.json").write_text(json.dumps(original))
             return type("Finished", (), {"poll": lambda self: 0, "returncode": 0})()
 
-        for limits in ({"LIMIT": 16_384}, {"MAX_FILES": 3}):
+        for limits in ({"LIMIT": 16_384}, {"MAX_FILES": 4}):
             with self.subTest(limits=limits), patch.multiple(worker, **limits), patch.object(worker.subprocess, "Popen", fake_cli):
                 thread, _ = self.start_worker()
                 status, _, data = self.server.request(b"input")
@@ -196,10 +208,49 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(status, 200, data[:200])
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 report = json.loads(archive.read("report.json"))
-                self.assertEqual(report["status"], "partial")
-                self.assertIn("output limit", " ".join(report["warnings"]))
-                self.assertEqual(archive.read(report["rebuilt_pe"]["path"]), b"program")
-                self.assertNotIn("payload.bin", archive.namelist())
+                self.assertIn("output limit", report["warnings"][0])
+                self.assertTrue(report["transport_limited"])
+                self.assertEqual((report["status"], report["final_result"]), (original["status"], original["final_result"]))
+                self.assertEqual(report["layers"][:2], original["layers"][:2])
+                self.assertEqual(report["layers"][2], {**original["layers"][2], "retained": False})
+                self.assertFalse(json.loads(archive.read("pe/0001/report.json"))["analysis_image"]["retained"])
+                self.assertEqual(archive.read("small.exe"), b"program")
+                if "LIMIT" in limits:
+                    summary = archive.read("summary.md").decode()
+                    for words in ("exceeded the output limit", "small.exe: inner"):
+                        self.assertIn(words, summary)
+                    self.assertRegex(summary, r"not saved.*`big\.bin`")
+                index = json.loads(archive.read("integrity.json"))["artifacts"]
+                self.assertEqual({item["path"]: item["sha256"] for item in index},
+                                 {name: sha256(archive.read(name)).hexdigest() for name in archive.namelist()
+                                  if name != "integrity.json"})
+
+    def test_a_final_program_that_fits_is_sent(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(worker, "LIMIT", 1_000_000):
+            output = Path(folder)
+            (output / "final.exe").write_bytes(bytes(700_000))
+            (output / "other.bin").write_bytes(bytes(200_000))
+            (output / "report.json").write_text(json.dumps({
+                "format": "pe", "final_result": {"path": "final.exe"}, "warnings": ["w" * 100] * 1500}))
+            files = {path.name: path.stat().st_size for path in output.iterdir()}
+            target = io.BytesIO()
+            with zipfile.ZipFile(target, "w") as bundle:
+                worker.limited_result(bundle, output, files, "a.exe")
+            with zipfile.ZipFile(target) as bundle:
+                self.assertEqual(sorted(bundle.namelist()), ["final.exe", "integrity.json", "report.json"])
+                self.assertLessEqual(sum(item.file_size for item in bundle.infolist()), 1_000_000)
+
+    def test_a_path_is_marked_from_the_folder_it_starts_from(self):
+        report = {"backends": [{"backend": "unicorn", "dumped_payloads": [{"path": "dumped/a.bin"}],
+                                "artifacts": [{"name": "unpacked.bin"}]}],
+                  "wrappers": {"asar": {"items": [{"path": "main.js"}]}, "overlay": {"path": "overlay/overlay.bin"}}}
+        worker.mark_left_out(report, "pe/0001/", {"pe/0001/backends/unicorn/dumped/a.bin",
+                                                  "pe/0001/backends/unicorn/unpacked.bin",
+                                                  "pe/0001/wrappers/asar/main.js", "pe/0001/overlay/overlay.bin"})
+        record = report["backends"][0]
+        for item in (record["dumped_payloads"][0], record["artifacts"][0], report["wrappers"]["asar"]["items"][0],
+                     report["wrappers"]["overlay"]):
+            self.assertIs(item["retained"], False, item)
 
     def test_missing_code_exports_a_verified_map_without_claiming_recovery(self):
         thread, _ = self.start_worker()

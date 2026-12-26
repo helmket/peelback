@@ -49,6 +49,14 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(result["matched"], 1)
         self.assertEqual(len(result["errors"]), 4)
 
+    def test_a_file_that_was_not_kept_is_not_missed(self):
+        gone = {"path": "gone.bin", "size": 1, "sha256": "0" * 64, "retained": False}
+        kept = {"path": "example.txt", "sha256": hashlib.sha256(b"hello world").hexdigest()}
+        (self.result / "report.json").write_text(json.dumps({
+            "format": "pe", "rebuilt_pe": kept, "network": gone, "wrappers": {"overlay": gone}}))
+        checked = verify(self.result / "report.json")
+        self.assertEqual((checked["errors"], checked["matched"]), ([], 1))
+
     def test_batch_output_includes_child_files(self):
         source = self.root / "input"
         source.mkdir()

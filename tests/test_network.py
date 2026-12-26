@@ -72,6 +72,28 @@ class NetworkTest(unittest.TestCase):
             self.assertEqual(capture.dropped_events, 1)
             self.assertEqual(capture.body(0x20000, 3)["captured_bytes"], 0)
 
+    def test_request_buffers_and_downloads(self):
+        for bits in (32, 64):
+            with self.subTest(bits=bits):
+                memory = Memory()
+                capture = NetworkCapture(memory, bits)
+                memory.mem_write(0x100, b"X: 1")
+                memory.mem_write(0x200, b"body")
+                layout = "<I4xQQI4xQI4x" if bits == 64 else "<IIIIIIII"
+                values = (0, 0x100, 4, 0x200, 4) if bits == 64 else (0, 0x100, 4, 4, 0x200, 4, 4)
+                memory.mem_write(0x300, struct.pack(layout, struct.calcsize(layout), *values))
+                capture.handle("wininet.dll", "HttpSendRequestExA", [1, 0x300, 0, 0, 0], 0)
+                event = capture.events[-1]
+                self.assertEqual((event["headers"], base64.b64decode(event["payload"]["base64"])), ("X: 1", b"body"))
+                memory.mem_write(0x400, b"http://host.test/a.exe\0")
+                memory.mem_write(0x500, b"C:\\a.exe\0")
+                self.assertEqual(capture.handle("urlmon.dll", "URLDownloadToFileA", [0, 0x400, 0x500, 0, 0], 0), 0x80004005)
+                self.assertEqual((capture.events[-1]["url"], capture.events[-1]["file"]), ("http://host.test/a.exe", "C:\\a.exe"))
+                memory.mem_write(0x600, b"left over")
+                arguments = [0, 0x400, 0x600, 260, 0, 0]
+                self.assertEqual(capture.handle("urlmon.dll", "URLDownloadToCacheFileA", arguments, 0), 0x80004005)
+                self.assertEqual(memory.mem_read(0x600, 1), b"\0")
+
     def test_cli_preserves_requests_when_unpacking_fails(self):
         try:
             import unicorn  # noqa: F401

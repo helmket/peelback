@@ -12,6 +12,7 @@ import signal
 import struct
 import tarfile
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -33,9 +34,11 @@ from unpack_oep import NothingUnpacked
 from unpack_start import Launch, Start, WRITTEN_TO
 from unpack_triage import encoded_managed_resource, loader_signs, packing_signs, parse_pe_imports
 from unpack_loader import Child
+from unpack_network import NetworkCapture
 from unpack_memory import Block
 from unpack_unicorn_ext import (
     ATOMIC_DIR, BackendLog, HOST_DEADLINE, HostDeadline, PayloadJournal, _read_cstr, _read_wstr, atomic_write, carve_dynamic_payloads,
+    strongest_lost,
 )
 from unpack_wincrypt import Aes, Rc4, hash_guest
 
@@ -232,6 +235,14 @@ class HiddenFileTests(unittest.TestCase):
         for damaged in (packed[:20], b"\x05\x00" + packed[2:], b"\x02\xb0\x01\x00\x00"):  # The last one copies from nothing.
             with self.assertRaises(ValueError):
                 lznt1(damaged, 4096)
+        # Like Windows, it stops when the output is full, whatever follows.
+        self.assertEqual(lznt1(packed + b"\xff\xff\xff", 20), lznt1(packed, 4096)[:20])
+
+    def test_runs_that_repeat_a_record_give_it_once(self):
+        details = {}
+        runs = [(None, {"anti_checks": ["debugger", "sleep"]}), (None, {"anti_checks": ["debugger"]})]
+        unpack_child._merge_evidence(details, runs)
+        self.assertEqual(details["anti_checks"], ["debugger", "sleep"])
 
     def test_xpress(self):
         # The examples from the same specification.
@@ -324,7 +335,7 @@ class SignsTests(unittest.TestCase):
 
 
 class DotNetTests(unittest.TestCase):
-    def assembly(self, resources):
+    def assembly(self, resources, heap_sizes=0):
         """A .NET image with nothing in it but named resources."""
         names, rows, blobs = b"\0", b"", b""
         for name, data in resources.items():
@@ -333,7 +344,8 @@ class DotNetTests(unittest.TestCase):
             blobs += struct.pack("<I", len(data)) + data
             blobs += bytes(-len(blobs) % 8)
         names += bytes(-len(names) % 4)
-        tables = struct.pack("<IBBBBQQI", 0, 2, 0, 0, 1, 1 << 0x28, 0, len(resources)) + rows
+        counts = struct.pack("<I", len(resources)) + bytes(4 if heap_sizes & 0x40 else 0)
+        tables = struct.pack("<IBBBBQQ", 0, 2, 0, heap_sizes, 1, 1 << 0x28, 0) + counts + rows
         tables += bytes(-len(tables) % 4)
         start = 32 + 12 + 20
         metadata = (b"BSJB" + struct.pack("<HHII", 1, 1, 0, 12) + b"v4.0.30319\0\0" + struct.pack("<HH", 0, 2) +
@@ -353,6 +365,11 @@ class DotNetTests(unittest.TestCase):
             found = inspect_dotnet(data, PE.parse(data), stage=Path(folder))
             self.assertEqual([Path(folder, item["path"]).read_bytes() for item in found["inflated"]], [program])
         self.assertEqual([item["name"] for item in found["manifest_resources"] if item.get("encoded")], ["secret"])
+
+    def test_the_extra_field_of_the_table_header_does_not_move_the_rows(self):
+        data = self.assembly({"first": b"x", "second": b"y"}, heap_sizes=0x40)
+        found = inspect_dotnet(data, PE.parse(data))
+        self.assertEqual([item["name"] for item in found["manifest_resources"]], ["first", "second"])
 
 
 class ImportTests(unittest.TestCase):
@@ -471,6 +488,10 @@ class LimitTests(unittest.TestCase):
             row = output.save("a/two.bin", bytes(600))
             self.assertEqual((row["retained"], row["size"], "path" in row, output.left_out), (False, 600, False, 1))
             self.assertEqual((output.left(), [p.name for p in Path(folder, "a").iterdir()]), (400, ["one.bin"]))
+            full = Output(Path(folder, "files"), 100, 1)
+            self.assertEqual(full.save("first", b"ab")["path"], "first")
+            self.assertFalse(full.save("second", b"c")["retained"])
+            self.assertEqual((full.left_out, [p.name for p in full.folder.iterdir()]), (1, ["first"]))
 
 
 class LayerTests(unittest.TestCase):
@@ -519,6 +540,26 @@ class LayerTests(unittest.TestCase):
         self.assertTrue(self.walker(loader, decoy, decoy).final_result()["uncertain"])
         compressed = (0, "decoded", {"run": "started", "format": "upx"})
         self.assertEqual(self.walker(loader, decoy, compressed, (2, "inspected", {})).final_result()["layer"], 3)
+
+    def test_final_result_weighs_what_a_limit_left_out(self):
+        loader = (None, "payload-extracted", {})
+        helper = (0, "inspected", {"run": "released"})
+        walker = self.walker(loader, helper, (0, "partial", {"run": "started", "reason": unpack.LAYER_LIMIT}))
+        del walker.layers[2]["path"]
+        self.assertEqual(walker.final_result()["layer"], 1)
+        self.assertIn("that was started", walker.final_note)
+        walker = self.walker(loader, (0, "inspected", {"run": "started"}))
+        walker.lose(0, "other", "released")
+        self.assertEqual((walker.final_result()["layer"], walker.final_note), (1, None))
+        walker = self.walker(loader)
+        walker.lose(0, "other", "scheduled")
+        self.assertIsNone(walker.final_result())
+        self.assertIn("may be missing", walker.final_note)
+        for kind, missing in (("pe", False), ("zip", True)):  # Only of an archive any part can be the program.
+            walker = self.walker((None, "partial", {"format": kind}))
+            walker.lose(0)
+            self.assertIsNone(walker.final_result())
+            self.assertEqual(bool(walker.final_note), missing, kind)
 
     def test_final_result_survives_a_file_that_contains_itself(self):
         walker = self.walker((None, "payload-extracted", {}), (0, "payload-extracted", {}), (1, "duplicate", {"duplicate_of": 0}))
@@ -585,6 +626,19 @@ class EmulatedLayerTests(unittest.TestCase):
                 patch("unpack_unicorn.unicorn_problem", lambda: None):
             return unpack.analyze(data, Path("a.exe"), unpack.identify(data, options), None, options, Path(folder), None)
 
+    def test_a_broken_off_run_without_an_entry_point_is_a_partial_result(self):
+        for ended, status in (("crash", "partial"), ("returned", "sections-recovered")):
+            def emulate(data, pe, name, folder, *rest):
+                image, rebuilt, _, artifacts, _ = self.restored(data, folder)
+                return image, rebuilt, None, artifacts, {"ended": ended}
+
+            report = self.report(self.PACKED, emulate)
+            record, = (item for item in report["backends"] if item["backend"] == "unicorn")
+            with self.subTest(ended):
+                self.assertNotIn("oep_rva", record)
+                self.assertTrue(report["rebuilt_pe"]["entry_unknown"])
+                self.assertEqual(report["status"], status)
+
     @staticmethod
     def restored(data, folder, code=b"\x31\xc0\xc3"):
         """What the emulator returns for a packed program that restored its first section."""
@@ -617,6 +671,22 @@ class EmulatedLayerTests(unittest.TestCase):
         report = self.report(self.PACKED, emulate)
         self.assertEqual(len(runs), 1)
         self.assertEqual(report["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
+
+    def test_the_report_says_when_a_limit_left_out_the_started_program(self):
+        large = PROGRAM + noise(2 << 20)
+
+        def emulate(data, pe, name, folder, *_):
+            if data != self.PACKED:
+                raise FormatError("nothing was unpacked")
+            result = self.released(data, folder, large, "pe", r"written to C:\main.exe", started=True,
+                                   sha256=sha256(large).hexdigest(), size=len(large))
+            (folder / "helper.exe").write_bytes(PROGRAM)
+            result[4]["dumped_payloads"].append(dict(path="helper.exe", kind="pe", origin="memory of a.exe"))
+            return result
+        report = self.report(self.PACKED, emulate, max_output=1)
+        self.assertEqual(report["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
+        self.assertIn("that was started was left out", report["final_result_note"])
+        self.assertNotIn("final_result_note", self.report(self.PACKED, emulate))
 
     def test_separate_launches_keep_both_files_and_the_first_wins(self):
         def emulate(data, pe, name, folder, *_):
@@ -942,6 +1012,63 @@ class EmulatorTests(unittest.TestCase):
                 self.assertNotIn("emulator_error", caught.exception.details)
 
     @unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
+    def test_the_window_after_a_payload_is_not_called_the_time_limit(self):
+        init = unpack_oep.EntryWatch._init_watch
+
+        def started(box):
+            init(box)
+            box.settle = time.monotonic() + 0.2
+
+        for wide in (False, True):
+            data = build_pe([(b".text", 0x1000, b"\xeb\xfe", CODE)], wide)
+            with self.subTest(wide=wide), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(unpack_oep.EntryWatch, "_init_watch", started):
+                with self.assertRaises(NothingUnpacked) as caught:
+                    unpack_unicorn.run_unicorn_unpack(data, PE.parse(data), Start.first(data, "a.exe"), Path(folder))
+                self.assertEqual(caught.exception.details["ended"], "settled")
+                self.assertNotIn("time limit", str(caught.exception))
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
+    def test_the_entry_point_is_watched_after_the_callbacks(self):
+        from unpack_x86 import Sandbox32
+
+        data = build_pe([(b".text", 0x1000, b"\xc3", CODE), (b".stub", 0x2000, b"\xc3", CODE)])
+        # As under Enigma Virtual Box, whose callback in a section of its own unpacks the program.
+        for callbacks, watched in (((), False), ([("TLS callback", 0x1000, [])], False), ([("TLS callback", 0x2000, [])], True)):
+            box = Sandbox32(data, PE.parse(data), Start.first(data, "a.exe"), unpack_unicorn.BASE_DLL_EXPORTS)
+            self.assertEqual(box.watch, {})  # Nothing is judged while the TLS callbacks run.
+            box._watch_sections(box.stack_top - 0xB0, callbacks)
+            with self.subTest(callbacks=callbacks):
+                self.assertEqual(box.entry_section in box.watch, watched)
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
+    def test_an_entry_point_that_a_callback_left_alone_is_no_proof(self):
+        from unpack_x86 import Sandbox32
+
+        data = build_pe([(b".text", 0x1000, b"\x55\x8b\xec\x90", CODE), (b".stub", 0x2000, b"\xc3", CODE)])
+        box = Sandbox32(data, PE.parse(data), Start.first(data, "a.exe"), unpack_unicorn.BASE_DLL_EXPORTS)
+        sp = box.stack_top - 0xB0
+        box.mu.reg_write(box.SP, sp)
+        box._watch_sections(sp, [("TLS callback", 0x2000, [])])
+        box.mu.mem_write(box.base + 0x2000, b"\x90")
+        box._on_image_code(box.mu, box.entry, 1, box.entry_section)
+        self.assertEqual((box.oep, box.stopped, len(box.candidates), box.settle is None), (None, False, 1, False))
+        box.settle_best()  # Nothing else followed.
+        self.assertEqual(box.oep, box.entry)
+
+
+        for wide in (False, True):
+            # Store one byte in the section that the file lacks, then fault.
+            store = b"\xc6\x05" + struct.pack("<i", 0x1000 - 0x2007 if wide else IMAGE_BASE + 0x1000) + b"\x90\x0f\x0b"
+            data = build_pe([(b"UPX0", 0x1000, b"", 0xE0000080), (b"UPX1", 0x2000, store, WRITABLE_CODE)], wide, entry=0x2000)
+            with self.subTest(wide=wide), tempfile.TemporaryDirectory() as folder:
+                image, rebuilt, oep, _, details = unpack_unicorn.run_unicorn_unpack(
+                    data, PE.parse(data), Start.first(data, "a.exe"), Path(folder))
+                self.assertEqual((image[0x1000], oep, details["oep_reason"], details["ended"]), (0x90, None, None, "crash"))
+                self.assertIsNotNone(rebuilt)
+                self.assertIn("oep_rva=none", (Path(folder) / "unpacked.meta").read_text())
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
     def test_an_exception_without_a_stack_is_a_guest_crash(self):
         for wide in (False, True):
             data = build_pe([(b".text", 0x1000, b"\x31\xe4\x0f\x0b", CODE)], wide)  # xor esp, esp; ud2
@@ -1089,6 +1216,28 @@ class EmulatorTests(unittest.TestCase):
             details = unpack_child._read_run(path, b"sample", "time")["details"]
             self.assertEqual((details["dumped_payloads"], details["payloads_left_out"]), ([], 1))
 
+    def test_a_started_program_too_large_to_keep_stays_known(self):
+        large = PROGRAM + b"large" * 100
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn_ext.MAX_DUMP_BYTES", len(PROGRAM)):
+            path = Path(folder)
+            journal = PayloadJournal(path / "early", "x86", "a.exe")
+            captured = [("written", "main.exe", large, "started"), ("written", "helper.exe", PROGRAM, None)]
+            journal.add(captured)
+            carve_dynamic_payloads(None, (), (), path, captured, journal=journal)
+            details = unpack_child._read_run(path, b"sample", "time")["details"]
+            lost, = details["lost_payloads"]
+            self.assertEqual((lost["sha256"], lost["started"]), (sha256(large).hexdigest(), True))
+
+    def test_a_later_sighting_does_not_weaken_a_lost_program(self):
+        started, scheduled, seen = ({"sha256": name, "size": 9, "kind": "pe", "origin": "", **run} for name, run in
+                                    (("a", {"started": True}), ("b", {"scheduled": True}), ("a", {})))
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn_ext.MAX_DUMPS", 1):
+            journal = PayloadJournal(Path(folder), "x86", "a.exe")
+            for item in (started, seen):
+                journal.lose(item)
+            self.assertTrue(journal.lost["a"]["started"])
+            self.assertEqual([item["sha256"] for item in strongest_lost([started, scheduled, seen])], ["a"])
+
     def test_only_the_executed_snapshot_claims_execution(self):
         first, later = b"first contents", b"later contents"
         blocks = [Block(0x10000, len(blob), contents=blob, start=start)
@@ -1203,6 +1352,24 @@ class EmulatorTests(unittest.TestCase):
                        if item.get("started") and item["kind"] == "pe"]
             self.assertEqual(started, [PROGRAM])
 
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "requires Unicorn")
+    def test_network_attempts_are_saved_before_the_run_ends(self):
+        data = build_pe([(b".text", 0x1000, b"\xc3", CODE)])
+        box = unpack_unicorn.unpack_x86.Sandbox32(data, PE.parse(data), Start.first(data, "a.exe"), {})
+        saved = []
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+
+            def execute():
+                box.network.events.append({"sequence": 1, "api": "WinHttpOpen"})
+                box.checkpoint_payloads([(WRITTEN_TO + "c:\\b.exe", "b.exe", PROGRAM + b"b", None)])
+                saved.append(json.loads((path / "network.json").read_text(encoding="utf-8"))["event_count"])
+
+            with self.assertRaises(unpack_oep.NothingUnpacked):
+                unpack_oep.recover_run(box, execute, path, 0)
+        self.assertEqual(saved, [1])
+
     @unittest.skipUnless(unpack_child.METHOD == "fork", "the patched emulator only reaches a forked process")
     def test_a_dead_emulator_is_reported_as_an_error(self):
         def killed(*_, **__):
@@ -1233,6 +1400,26 @@ class EmulatorTests(unittest.TestCase):
             item, = details["dumped_payloads"]
             self.assertTrue(item["started"])
             self.assertEqual((path / item["path"]).read_bytes(), payload)
+
+    def test_the_report_of_several_runs_holds_the_network_record_of_all(self):
+        start = Start.first(PROGRAM, "a.exe")
+        start.others = (Start(PROGRAM, Launch(start.program, "second")),)
+
+        def emulate(data, pe, launch, folder, **kwargs):
+            folder.mkdir(parents=True)
+            capture = NetworkCapture(None, 32)
+            capture.events = [{"sequence": 1, "api": launch.command}]
+            capture.dropped_events = 2
+            return b"", None, None, [capture.write(folder)], {"oep_reason": None}
+
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn.run_unicorn_unpack", emulate):
+            path = Path(folder)
+            artifacts = unpack_child.run_unicorn(PE.parse(PROGRAM), start, path, 40)[3]
+            record = json.loads((path / "network.json").read_text(encoding="utf-8"))
+            self.assertEqual([(event["sequence"], event["api"]) for event in record["events"]],
+                             [(1, start.command), (2, "second")])
+            self.assertEqual((record["event_count"], record["dropped_events"]), (2, 4))
+            self.assertEqual([item["sha256"] for item in artifacts], [sha256((path / "network.json").read_bytes()).hexdigest()])
 
     @unittest.skipIf(unpack_unicorn.unicorn_problem() or unpack_child.METHOD != "fork", "requires Unicorn and fork")
     def test_a_killed_run_keeps_an_already_launched_program(self):

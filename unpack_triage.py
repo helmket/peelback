@@ -10,6 +10,7 @@ import re
 import shutil
 import struct
 import subprocess
+import unicodedata
 import zlib
 
 from unpack_formats import BUNDLE_SIGNATURE, detect_format, find_archive, installer_format, pyinstaller_cookie
@@ -548,6 +549,149 @@ def _pe_data_directory(data, pe, index):
     return struct.unpack_from("<II", data, opt + dd_off + index * 8)
 
 
+# The names that the imphash gives ordinal imports of these three DLLs, from ordlookup of pefile (MIT license).
+# Each "number:" starts a run of consecutive ordinals.
+ORDINAL_RUNS = {
+    "oleaut32.dll": (
+        "2:SysAllocString SysReAllocString SysAllocStringLen SysReAllocStringLen SysFreeString SysStringLen VariantInit "
+        "VariantClear VariantCopy VariantCopyInd VariantChangeType VariantTimeToDosDateTime DosDateTimeToVariantTime "
+        "SafeArrayCreate SafeArrayDestroy SafeArrayGetDim SafeArrayGetElemsize SafeArrayGetUBound SafeArrayGetLBound "
+        "SafeArrayLock SafeArrayUnlock SafeArrayAccessData SafeArrayUnaccessData SafeArrayGetElement SafeArrayPutElement "
+        "SafeArrayCopy DispGetParam DispGetIDsOfNames DispInvoke CreateDispTypeInfo CreateStdDispatch RegisterActiveObject "
+        "RevokeActiveObject GetActiveObject SafeArrayAllocDescriptor SafeArrayAllocData SafeArrayDestroyDescriptor "
+        "SafeArrayDestroyData SafeArrayRedim SafeArrayAllocDescriptorEx SafeArrayCreateEx SafeArrayCreateVectorEx "
+        "SafeArraySetRecordInfo SafeArrayGetRecordInfo VarParseNumFromStr VarNumFromParseNum VarI2FromUI1 VarI2FromI4 "
+        "VarI2FromR4 VarI2FromR8 VarI2FromCy VarI2FromDate VarI2FromStr VarI2FromDisp VarI2FromBool SafeArraySetIID "
+        "VarI4FromUI1 VarI4FromI2 VarI4FromR4 VarI4FromR8 VarI4FromCy VarI4FromDate VarI4FromStr VarI4FromDisp VarI4FromBool "
+        "SafeArrayGetIID VarR4FromUI1 VarR4FromI2 VarR4FromI4 VarR4FromR8 VarR4FromCy VarR4FromDate VarR4FromStr VarR4FromDisp "
+        "VarR4FromBool SafeArrayGetVartype VarR8FromUI1 VarR8FromI2 VarR8FromI4 VarR8FromR4 VarR8FromCy VarR8FromDate "
+        "VarR8FromStr VarR8FromDisp VarR8FromBool VarFormat VarDateFromUI1 VarDateFromI2 VarDateFromI4 VarDateFromR4 "
+        "VarDateFromR8 VarDateFromCy VarDateFromStr VarDateFromDisp VarDateFromBool VarFormatDateTime VarCyFromUI1 VarCyFromI2 "
+        "VarCyFromI4 VarCyFromR4 VarCyFromR8 VarCyFromDate VarCyFromStr VarCyFromDisp VarCyFromBool VarFormatNumber "
+        "VarBstrFromUI1 VarBstrFromI2 VarBstrFromI4 VarBstrFromR4 VarBstrFromR8 VarBstrFromCy VarBstrFromDate VarBstrFromDisp "
+        "VarBstrFromBool VarFormatPercent VarBoolFromUI1 VarBoolFromI2 VarBoolFromI4 VarBoolFromR4 VarBoolFromR8 "
+        "VarBoolFromDate VarBoolFromCy VarBoolFromStr VarBoolFromDisp VarFormatCurrency VarWeekdayName VarMonthName "
+        "VarUI1FromI2 VarUI1FromI4 VarUI1FromR4 VarUI1FromR8 VarUI1FromCy VarUI1FromDate VarUI1FromStr VarUI1FromDisp "
+        "VarUI1FromBool VarFormatFromTokens VarTokenizeFormatString VarAdd VarAnd VarDiv BSTR_UserFree64 BSTR_UserMarshal64 "
+        "DispCallFunc VariantChangeTypeEx SafeArrayPtrOfIndex SysStringByteLen SysAllocStringByteLen BSTR_UserSize64 VarEqv "
+        "VarIdiv VarImp VarMod VarMul VarOr VarPow VarSub CreateTypeLib LoadTypeLib LoadRegTypeLib RegisterTypeLib "
+        "QueryPathOfRegTypeLib LHashValOfNameSys LHashValOfNameSysA VarXor VarAbs VarFix OaBuildVersion ClearCustData VarInt "
+        "VarNeg VarNot VarRound VarCmp VarDecAdd VarDecDiv VarDecMul CreateTypeLib2 VarDecSub VarDecAbs LoadTypeLibEx "
+        "SystemTimeToVariantTime VariantTimeToSystemTime UnRegisterTypeLib VarDecFix VarDecInt VarDecNeg VarDecFromUI1 "
+        "VarDecFromI2 VarDecFromI4 VarDecFromR4 VarDecFromR8 VarDecFromDate VarDecFromCy VarDecFromStr VarDecFromDisp "
+        "VarDecFromBool GetErrorInfo SetErrorInfo CreateErrorInfo VarDecRound VarDecCmp VarI2FromI1 VarI2FromUI2 VarI2FromUI4 "
+        "VarI2FromDec VarI4FromI1 VarI4FromUI2 VarI4FromUI4 VarI4FromDec VarR4FromI1 VarR4FromUI2 VarR4FromUI4 VarR4FromDec "
+        "VarR8FromI1 VarR8FromUI2 VarR8FromUI4 VarR8FromDec VarDateFromI1 VarDateFromUI2 VarDateFromUI4 VarDateFromDec "
+        "VarCyFromI1 VarCyFromUI2 VarCyFromUI4 VarCyFromDec VarBstrFromI1 VarBstrFromUI2 VarBstrFromUI4 VarBstrFromDec "
+        "VarBoolFromI1 VarBoolFromUI2 VarBoolFromUI4 VarBoolFromDec VarUI1FromI1 VarUI1FromUI2 VarUI1FromUI4 VarUI1FromDec "
+        "VarDecFromI1 VarDecFromUI2 VarDecFromUI4 VarI1FromUI1 VarI1FromI2 VarI1FromI4 VarI1FromR4 VarI1FromR8 VarI1FromDate "
+        "VarI1FromCy VarI1FromStr VarI1FromDisp VarI1FromBool VarI1FromUI2 VarI1FromUI4 VarI1FromDec VarUI2FromUI1 VarUI2FromI2 "
+        "VarUI2FromI4 VarUI2FromR4 VarUI2FromR8 VarUI2FromDate VarUI2FromCy VarUI2FromStr VarUI2FromDisp VarUI2FromBool "
+        "VarUI2FromI1 VarUI2FromUI4 VarUI2FromDec VarUI4FromUI1 VarUI4FromI2 VarUI4FromI4 VarUI4FromR4 VarUI4FromR8 "
+        "VarUI4FromDate VarUI4FromCy VarUI4FromStr VarUI4FromDisp VarUI4FromBool VarUI4FromI1 VarUI4FromUI2 VarUI4FromDec "
+        "BSTR_UserSize BSTR_UserMarshal BSTR_UserUnmarshal BSTR_UserFree VARIANT_UserSize VARIANT_UserMarshal "
+        "VARIANT_UserUnmarshal VARIANT_UserFree LPSAFEARRAY_UserSize LPSAFEARRAY_UserMarshal LPSAFEARRAY_UserUnmarshal "
+        "LPSAFEARRAY_UserFree LPSAFEARRAY_Size LPSAFEARRAY_Marshal LPSAFEARRAY_Unmarshal VarDecCmpR8 VarCyAdd "
+        "BSTR_UserUnmarshal64 DllCanUnloadNow DllGetClassObject VarCyMul VarCyMulI4 VarCySub VarCyAbs VarCyFix VarCyInt "
+        "VarCyNeg VarCyRound VarCyCmp VarCyCmpR8 VarBstrCat VarBstrCmp VarR8Pow VarR4CmpR8 VarR8Round VarCat VarDateFromUdateEx "
+        "DllRegisterServer DllUnregisterServer GetRecordInfoFromGuids GetRecordInfoFromTypeInfo LPSAFEARRAY_UserFree64 "
+        "SetVarConversionLocaleSetting GetVarConversionLocaleSetting SetOaNoCache LPSAFEARRAY_UserMarshal64 VarCyMulI8 "
+        "VarDateFromUdate VarUdateFromDate GetAltMonthNames VarI8FromUI1 VarI8FromI2 VarI8FromR4 VarI8FromR8 VarI8FromCy "
+        "VarI8FromDate VarI8FromStr VarI8FromDisp VarI8FromBool VarI8FromI1 VarI8FromUI2 VarI8FromUI4 VarI8FromDec VarI2FromI8 "
+        "VarI2FromUI8 VarI4FromI8 VarI4FromUI8 LPSAFEARRAY_UserSize64 LPSAFEARRAY_UserUnmarshal64 OACreateTypeLib2 "
+        "SafeArrayAddRef SafeArrayReleaseData SafeArrayReleaseDescriptor SysAddRefString SysReleaseString VARIANT_UserFree64 "
+        "VARIANT_UserMarshal64 VarR4FromI8 VarR4FromUI8 VarR8FromI8 VarR8FromUI8 VarDateFromI8 VarDateFromUI8 VarCyFromI8 "
+        "VarCyFromUI8 VarBstrFromI8 VarBstrFromUI8 VarBoolFromI8 VarBoolFromUI8 VarUI1FromI8 VarUI1FromUI8 VarDecFromI8 "
+        "VarDecFromUI8 VarI1FromI8 VarI1FromUI8 VarUI2FromI8 VarUI2FromUI8 VARIANT_UserSize64 VARIANT_UserUnmarshal64 "
+        "401:OleLoadPictureEx OleLoadPictureFileEx 411:SafeArrayCreateVector SafeArrayCopyData VectorFromBstr BstrFromVector "
+        "OleIconToCursor OleCreatePropertyFrameIndirect OleCreatePropertyFrame OleLoadPicture OleCreatePictureIndirect "
+        "OleCreateFontIndirect OleTranslateColor OleLoadPictureFile OleSavePictureFile OleLoadPicturePath VarUI4FromI8 "
+        "VarUI4FromUI8 VarI8FromUI8 VarUI8FromI8 VarUI8FromUI1 VarUI8FromI2 VarUI8FromR4 VarUI8FromR8 VarUI8FromCy "
+        "VarUI8FromDate VarUI8FromStr VarUI8FromDisp VarUI8FromBool VarUI8FromI1 VarUI8FromUI2 VarUI8FromUI4 VarUI8FromDec "
+        "RegisterTypeLibForUser UnRegisterTypeLibForUser OaEnablePerUserTLibRegistration HWND_UserFree HWND_UserMarshal "
+        "HWND_UserSize HWND_UserUnmarshal HWND_UserFree64 HWND_UserMarshal64 HWND_UserSize64 HWND_UserUnmarshal64 500:OACleanup "
+    ),
+    "ws2_32.dll": (
+        "1:accept bind closesocket connect getpeername getsockname getsockopt htonl htons ioctlsocket inet_addr inet_ntoa "
+        "listen ntohl ntohs recv recvfrom select send sendto setsockopt shutdown socket WSApSetPostRoutine FreeAddrInfoEx "
+        "FreeAddrInfoExW FreeAddrInfoW GetAddrInfoExA GetAddrInfoExCancel GetAddrInfoExOverlappedResult GetAddrInfoExW "
+        "GetAddrInfoW GetHostNameW GetNameInfoW InetNtopW InetPtonW ProcessSocketNotifications SetAddrInfoExA SetAddrInfoExW "
+        "WPUCompleteOverlappedRequest WPUGetProviderPathEx WSAAccept WSAAddressToStringA WSAAddressToStringW "
+        "WSAAdvertiseProvider WSACloseEvent WSAConnect WSAConnectByList WSAConnectByNameA WSAConnectByNameW gethostbyaddr "
+        "gethostbyname getprotobyname getprotobynumber getservbyname getservbyport gethostname WSACreateEvent "
+        "WSADuplicateSocketA WSADuplicateSocketW WSAEnumNameSpaceProvidersA WSAEnumNameSpaceProvidersExA "
+        "WSAEnumNameSpaceProvidersExW WSAEnumNameSpaceProvidersW WSAEnumNetworkEvents WSAEnumProtocolsA WSAEnumProtocolsW "
+        "WSAEventSelect WSAGetOverlappedResult WSAGetQOSByName WSAGetServiceClassInfoA WSAGetServiceClassInfoW "
+        "WSAGetServiceClassNameByClassIdA WSAGetServiceClassNameByClassIdW WSAHtonl WSAHtons WSAInstallServiceClassA "
+        "WSAInstallServiceClassW WSAIoctl WSAJoinLeaf WSALookupServiceBeginA WSALookupServiceBeginW WSALookupServiceEnd "
+        "WSALookupServiceNextA WSALookupServiceNextW WSANSPIoctl WSANtohl WSANtohs WSAPoll WSAProviderCompleteAsyncCall "
+        "WSAProviderConfigChange WSARecv WSARecvDisconnect WSARecvFrom WSARemoveServiceClass WSAResetEvent WSASend "
+        "WSASendDisconnect WSASendMsg WSASendTo WSAAsyncSelect WSAAsyncGetHostByAddr WSAAsyncGetHostByName "
+        "WSAAsyncGetProtoByNumber WSAAsyncGetProtoByName WSAAsyncGetServByPort WSAAsyncGetServByName WSACancelAsyncRequest "
+        "WSASetBlockingHook WSAUnhookBlockingHook WSAGetLastError WSASetLastError WSACancelBlockingCall WSAIsBlocking "
+        "WSAStartup WSACleanup WSASetEvent WSASetServiceA WSASetServiceW WSASocketA WSASocketW WSAStringToAddressA "
+        "WSAStringToAddressW WSAUnadvertiseProvider WSAWaitForMultipleEvents WSCDeinstallProvider WSCDeinstallProvider32 "
+        "WSCDeinstallProviderEx WSCEnableNSProvider WSCEnableNSProvider32 WSCEnumNameSpaceProviders32 "
+        "WSCEnumNameSpaceProvidersEx32 WSCEnumProtocols WSCEnumProtocols32 WSCEnumProtocolsEx WSCGetApplicationCategory "
+        "WSCGetApplicationCategoryEx WSCGetProviderInfo WSCGetProviderInfo32 WSCGetProviderPath WSCGetProviderPath32 "
+        "WSCInstallNameSpace WSCInstallNameSpace32 WSCInstallNameSpaceEx WSCInstallNameSpaceEx2 WSCInstallNameSpaceEx32 "
+        "WSCInstallProvider WSCInstallProvider64_32 WSCInstallProviderAndChains64_32 WSCInstallProviderEx __WSAFDIsSet "
+        "WSCSetApplicationCategory WSCSetApplicationCategoryEx WSCSetProviderInfo WSCSetProviderInfo32 WSCUnInstallNameSpace "
+        "WSCUnInstallNameSpace32 WSCUnInstallNameSpaceEx2 WSCUpdateProvider WSCUpdateProvider32 WSCUpdateProviderEx "
+        "WSCWriteNameSpaceOrder WSCWriteNameSpaceOrder32 WSCWriteProviderOrder WSCWriteProviderOrder32 WSCWriteProviderOrderEx "
+        "WahCloseApcHelper WahCloseHandleHelper WahCloseNotificationHandleHelper WahCloseSocketHandle WahCloseThread "
+        "WahCompleteRequest WahCreateHandleContextTable WahCreateNotificationHandle WahCreateSocketHandle "
+        "WahDestroyHandleContextTable WahDisableNonIFSHandleSupport WahEnableNonIFSHandleSupport WahEnumerateHandleContexts "
+        "WahInsertHandleContext WahNotifyAllProcesses WahOpenApcHelper WahOpenCurrentThread WahOpenHandleHelper "
+        "WahOpenNotificationHandleHelper WahQueueUserApc WahReferenceContextByHandle WahRemoveHandleContext "
+        "WahWaitForNotification WahWriteLSPEvent freeaddrinfo getaddrinfo getnameinfo inet_ntop inet_pton 500:WEP "
+    ),
+    "wsock32.dll": (
+        "1:accept bind closesocket connect getpeername getsockname getsockopt htonl htons inet_addr inet_ntoa ioctlsocket "
+        "listen ntohl ntohs recv recvfrom select send sendto setsockopt shutdown socket MigrateWinsockConfiguration "
+        "51:gethostbyaddr gethostbyname getprotobyname getprotobynumber getservbyname getservbyport gethostname "
+        "101:WSAAsyncSelect WSAAsyncGetHostByAddr WSAAsyncGetHostByName WSAAsyncGetProtoByNumber WSAAsyncGetProtoByName "
+        "WSAAsyncGetServByPort WSAAsyncGetServByName WSACancelAsyncRequest WSASetBlockingHook WSAUnhookBlockingHook "
+        "WSAGetLastError WSASetLastError WSACancelBlockingCall WSAIsBlocking WSAStartup WSACleanup 151:__WSAFDIsSet 500:WEP "
+        "1000:WSApSetPostRoutine 1100:inet_network getnetbyname rcmd rexec rresvport sethostname dn_expand WSARecvEx s_perror "
+        "GetAddressByNameA GetAddressByNameW EnumProtocolsA EnumProtocolsW GetTypeByNameA GetTypeByNameW GetNameByTypeA "
+        "GetNameByTypeW SetServiceA SetServiceW GetServiceA GetServiceW 1130:NPLoadNameSpaces 1140:TransmitFile AcceptEx "
+        "GetAcceptExSockaddrs "
+    ),
+}
+
+
+def _expand(runs):
+    names, number = {}, 0
+    for word in runs.split():
+        start, colon, name = word.partition(":")
+        number = int(start) if colon else number + 1
+        names[number] = name if colon else word
+    return names
+
+
+ORDINAL_NAMES = {dll: _expand(runs) for dll, runs in ORDINAL_RUNS.items()}
+MAX_DESCRIPTORS = 1024
+MAX_IMPORT_ENTRIES = 0x10000
+IMPHASH_NAME = re.compile(r"[A-Za-z0-9._?@$()<>]+")  # pefile leaves other names out.
+
+
+def function_name(dll, function):
+    """An imported function as tools name it. Ordinals of a few DLLs have known names."""
+    if not function.startswith("Ordinal#"):
+        return function
+    number = int(function[8:])
+    return ORDINAL_NAMES.get(dll.lower(), {}).get(number) or f"ord{number}"
+
+
+class Imports(dict):
+    """The functions of each DLL. entries keeps every import in file order, which the imphash is taken over."""
+
+    def __init__(self):
+        super().__init__()
+        self.entries = []
+
+
 def parse_pe_imports(data, pe):
     """Parse IMAGE_DIRECTORY_ENTRY_IMPORT for PE32 and PE32+ without external libraries."""
     imp_rva, imp_size = _pe_data_directory(data, pe, 1)
@@ -562,10 +706,12 @@ def parse_pe_imports(data, pe):
     thunk_fmt = "<Q" if is_64 else "<I"
     ord_flag = (1 << 63) if is_64 else (1 << 31)
 
-    imports = {}
+    imports = Imports()
     pos = imp_off
     dll_count = 0
-    while pos + 20 <= len(data) and dll_count < 128:
+    left = MAX_IMPORT_ENTRIES  # Descriptors and thunks to read, whether or not they lead to a name.
+    while pos + 20 <= len(data) and dll_count < MAX_DESCRIPTORS and left > 0:
+        left -= 1
         orig_first, _, _, name_rva, first_thunk = struct.unpack_from("<IIIII", data, pos)
         pos += 20
         if not name_rva and not first_thunk:
@@ -582,7 +728,8 @@ def parse_pe_imports(data, pe):
         t_off = pe.file_offset(t_rva, thunk_size)
         seen = set(funcs)
         idx = 0
-        while t_off is not None and t_off + thunk_size <= len(data) and idx < 1024:
+        while t_off is not None and t_off + thunk_size <= len(data) and idx < 0x2000 and left > 0:
+            left -= 1
             val = struct.unpack_from(thunk_fmt, data, t_off)[0]
             if not val:
                 break
@@ -593,7 +740,9 @@ def parse_pe_imports(data, pe):
                 if h_off is None:
                     fn = ""
                 else:
-                    fn = data[h_off + 2:h_off + 130].split(b"\x00", 1)[0].decode("ascii", "ignore")
+                    fn = data[h_off + 2:h_off + 514].split(b"\x00", 1)[0].decode("ascii", "ignore")
+            if fn:
+                imports.entries.append((dll, fn))
             if fn and fn not in seen:
                 seen.add(fn)
                 funcs.append(fn)
@@ -649,7 +798,7 @@ def parse_delay_imports(data, pe):
             else:
                 hint_rva = (val & 0x7FFFFFFF) if (attrs & 1) else (val - pe.image_base)
                 h_off = pe.file_offset(hint_rva, 3) if hint_rva >= 0 else None
-                fn = data[h_off + 2:h_off + 130].split(b"\x00", 1)[0].decode("ascii", "ignore") if h_off is not None else ""
+                fn = data[h_off + 2:h_off + 514].split(b"\x00", 1)[0].decode("ascii", "ignore") if h_off is not None else ""
             if fn and fn not in seen:
                 seen.add(fn)
                 funcs.append(fn)
@@ -658,7 +807,10 @@ def parse_delay_imports(data, pe):
     return imports
 
 
-def parse_pe_exports(data, pe, max_exports=1024):
+MAX_EXPORTS = 1024
+
+
+def parse_pe_exports(data, pe, max_exports=MAX_EXPORTS):
     """Parse IMAGE_DIRECTORY_ENTRY_EXPORT (index 0)."""
     exp_rva, exp_size = _pe_data_directory(data, pe, 0)
     if not exp_rva or exp_size < 40:
@@ -712,11 +864,27 @@ def start_calls(data, pe, peb):
 
 
 def exports_to_run(data, pe):
-    """Up to MAX_EXPORT_RUNS exported functions of a DLL as (name, RVA), and how many it has."""
-    table = parse_pe_exports(data, pe) if pe.is_dll else None
+    """Up to MAX_EXPORT_RUNS exported functions of a DLL as (name, RVA), and how many it has.
+
+    Those with a name come first. One that only has a number is named #number, as rundll32 takes it.
+    """
+    if not pe.is_dll:
+        return [], 0
+    items = [(item["name"], item["rva"]) for item in (parse_pe_exports(data, pe) or {}).get("exports", ())]
+    directory, size = _pe_data_directory(data, pe, 0)
+    header = pe.file_offset(directory, 40) if directory and size >= 40 else None
+    if header is not None:
+        base, count, _, table = struct.unpack_from("<4I", data, header + 16)
+        offset = pe.file_offset(table, 4) if table and count else None
+        named = {rva for _, rva in items}
+        for index in range(min(count, MAX_EXPORTS, (len(data) - offset) // 4) if offset is not None else 0):
+            rva = struct.unpack_from("<I", data, offset + 4 * index)[0]
+            if rva and rva not in named:
+                items.append((f"#{base + index}", rva))
     code = [s for s in pe.sections if s.flags & 0x20000000]
-    functions = {item["rva"]: item["name"] for item in (table or {}).get("exports", ())
-                 if item["name"] not in QUIET_EXPORTS and any(0 <= item["rva"] - s.rva < s.virtual_size for s in code)}
+    functions = {rva: name for name, rva in items
+                 if name not in QUIET_EXPORTS and not directory <= rva < directory + size  # A forwarder is no code.
+                 and any(0 <= rva - s.rva < s.virtual_size for s in code)}
     return [(name, rva) for rva, name in functions.items()][:MAX_EXPORT_RUNS], len(functions)
 
 
@@ -756,28 +924,42 @@ def compute_imphash(imports):
     if not imports:
         return None
     tokens = []
-    for dll, funcs in imports.items():
+    entries = getattr(imports, "entries", None) or ((dll, fn) for dll, funcs in imports.items() for fn in funcs)
+    for dll, fn in entries:
         stem = dll.lower()
         for ext in (".dll", ".ocx", ".sys"):
             if stem.endswith(ext):
                 stem = stem[:-len(ext)]
                 break
-        for fn in funcs:
-            f_norm = fn.lower()
-            if f_norm.startswith("ordinal#"):
-                f_norm = "ord" + f_norm[8:]
-            tokens.append(f"{stem}.{f_norm}")
+        name = function_name(dll, fn)
+        if IMPHASH_NAME.fullmatch(name):
+            tokens.append(f"{stem}.{name.lower()}")
     if not tokens:
         return None
     return md5(",".join(tokens).encode("ascii", "ignore")).hexdigest()
 
 
-RICH_PROD_NAMES = {
-    0x0001: "Import0", 0x0004: "Linker", 0x000A: "Masm", 0x005D: "Import",
-    0x0083: "VS2010", 0x0093: "VS2012", 0x009D: "VS2013", 0x00E0: "VS2015",
-    0x00FF: "VS2017", 0x0103: "VS2019-C", 0x0104: "VS2019-C++", 0x0105: "VS2019-Asm",
-    0x0102: "Linker-14.x", 0x0101: "Cvtres-14.x", 0x0109: "VS2022-C++",
-}
+# Product IDs of the Rich header, as listed by dishather/richprint. Others are shown as numbers.
+RICH_PROD_NAMES = {0x01: "Import0", 0x04: "VS6-Linker", 0x0A: "VS6-C", 0x0B: "VS6-C++"}
+for release, parts in (
+        ("VS2003", {0x0F: "Masm", 0x5A: "Linker", 0x5C: "Export", 0x5D: "Implib", 0x5E: "Cvtres", 0x5F: "C", 0x60: "C++"}),
+        ("VS2005", {0x6D: "C", 0x6E: "C++", 0x78: "Linker", 0x7A: "Export", 0x7B: "Implib", 0x7C: "Cvtres", 0x7D: "Masm"}),
+        ("VS2008", {0x83: "C", 0x84: "C++", 0x91: "Linker", 0x92: "Export", 0x93: "Implib", 0x94: "Cvtres", 0x95: "Masm"}),
+        ("VS2010", {0x9A: "Cvtres", 0x9B: "Export", 0x9C: "Implib", 0x9D: "Linker", 0x9E: "Masm", 0xAA: "C", 0xAB: "C++"}),
+        ("VS2012", {0xC9: "Cvtres", 0xCA: "Export", 0xCB: "Implib", 0xCC: "Linker", 0xCD: "Masm", 0xCE: "C", 0xCF: "C++"}),
+        ("VS2013", {0xDB: "Cvtres", 0xDC: "Export", 0xDD: "Implib", 0xDE: "Linker", 0xDF: "Masm", 0xE0: "C", 0xE1: "C++"})):
+    RICH_PROD_NAMES.update({number: f"{release}-{part}" for number, part in parts.items()})
+# Visual Studio 2015 and later share their product IDs. The build number tells them apart.
+RICH_MSVC14 = {0xFF: "Cvtres", 0x100: "Export", 0x101: "Implib", 0x102: "Linker", 0x103: "Masm", 0x104: "C", 0x105: "C++",
+               0x108: "C LTCG", 0x109: "C++ LTCG"}
+MSVC14_BUILDS = ((25000, "VS2015"), (27500, "VS2017"), (30700, "VS2019"), (35500, "VS2022"))
+
+
+def rich_tool(prod_id, build):
+    if prod_id in RICH_MSVC14:
+        release = next((name for limit, name in MSVC14_BUILDS if build < limit), "MSVC14")
+        return f"{release}-{RICH_MSVC14[prod_id]}"
+    return RICH_PROD_NAMES.get(prod_id, f"prod_{prod_id:#x}")
 
 
 def parse_rich_header(data):
@@ -807,7 +989,7 @@ def parse_rich_header(data):
         build = comp_id & 0xFFFF
         entries.append({
             "prod_id": prod_id,
-            "tool": RICH_PROD_NAMES.get(prod_id, f"prod_{prod_id:#x}"),
+            "tool": rich_tool(prod_id, build),
             "build": build,
             "count": count,
         })
@@ -870,7 +1052,8 @@ def tag_capabilities(imports):
     fn_map = {}
     for dll, funcs in imports.items():
         for fn in funcs:
-            fn_map.setdefault(fn.lower(), f"{dll}!{fn}")
+            name = function_name(dll, fn)
+            fn_map.setdefault(name.lower(), f"{dll}!{name}")
     found = []
     for label, api_set in CAPABILITY_RULES:
         hits = sorted(fn_map[api] for api in api_set if api in fn_map)
@@ -879,21 +1062,37 @@ def tag_capabilities(imports):
     return found
 
 
-def resource_items(data, pe):
-    """Yield (type, name, bytes) for every resource. Predefined types and names are integers."""
+MAX_RESOURCE_BYTES = 32 * 1024 * 1024
+# A tree can name the same directory again and again, so both what is read and what is copied have a limit.
+MAX_RESOURCE_ENTRIES = 0x8000
+MAX_RESOURCE_TOTAL = 4 * MAX_RESOURCE_BYTES
+
+
+def resource_items(data, pe, left_out=None):
+    """Yield (type, name, bytes) for every resource. Predefined types and names are integers.
+
+    left_out collects what a limit kept from being read.
+    """
     res_rva, res_size = _pe_data_directory(data, pe, 2)
     if not res_rva or res_size < 16:
         return
     res_base = pe.file_offset(res_rva, 16)
     if res_base is None:
         return
+    seen = total = 0
+    left_out = set() if left_out is None else left_out
 
     def read_dir(rel_off):
+        nonlocal seen
         pos = res_base + rel_off
         if pos + 16 > len(data):
             return
         named, numbered = struct.unpack_from("<HH", data, pos + 12)
-        for cur in range(pos + 16, min(pos + 16 + 8 * min(named + numbered, 256), len(data) - 7), 8):
+        for cur in range(pos + 16, min(pos + 16 + 8 * (named + numbered), len(data) - 7), 8):
+            seen += 1
+            if seen > MAX_RESOURCE_ENTRIES:
+                left_out.add(f"Only {MAX_RESOURCE_ENTRIES} entries of the resource tree were read.")
+                return
             label, target = struct.unpack_from("<II", data, cur)
             if label & 0x80000000:
                 at = res_base + (label & 0x7FFFFFFF)
@@ -907,12 +1106,16 @@ def resource_items(data, pe):
                 if deeper or res_base + entry + 16 > len(data):
                     continue
                 rva, size = struct.unpack_from("<II", data, res_base + entry)
-                offset = pe.file_offset(rva, size) if 0 < size <= 32 * 1024 * 1024 else None
-                if offset is not None:
+                offset = pe.file_offset(rva, size) if size else None
+                if offset is None:
+                    continue
+                if size > MAX_RESOURCE_BYTES:
+                    left_out.add(f"Resources over {MAX_RESOURCE_BYTES >> 20} MiB were not read.")
+                elif total + size > MAX_RESOURCE_TOTAL:
+                    left_out.add(f"Resources after the first {MAX_RESOURCE_TOTAL >> 20} MiB were not read.")
+                else:
+                    total += size
                     yield type_id, name, data[offset:offset + size]
-
-
-MAX_RESOURCE_BYTES = 32 * 1024 * 1024
 
 
 def custom_resource(type_id):
@@ -925,8 +1128,9 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES, save=None
     manifest_info = None
     rcdata_items = []
     rcdata_bytes = 0
+    left_out = set()
 
-    for type_id, item_id, blob in resource_items(data, pe):
+    for type_id, item_id, blob in resource_items(data, pe, left_out):
         if type_id == 24 and manifest_info is None:
             text = blob.decode("utf-8-sig", "ignore")
             if "\x00" in text[:64]:
@@ -945,8 +1149,10 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES, save=None
                 m_path.parent.mkdir(parents=True, exist_ok=True)
                 m_path.write_bytes(blob)
                 manifest_info["path"] = "resources/manifest.xml"
-        elif (custom_resource(type_id) and len(blob) >= 64 and len(rcdata_items) < 32 and
-              rcdata_bytes + len(blob) <= min(limit, MAX_RESOURCE_BYTES)):
+        elif custom_resource(type_id) and len(blob) >= 64:
+            if len(rcdata_items) >= 32 or rcdata_bytes + len(blob) > min(limit, MAX_RESOURCE_BYTES):
+                left_out.add("Some of the program's own resources were not saved: there are too many or too large ones.")
+                continue
             safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(item_id))[:48] or "blob"
             rec = {
                 "id": str(item_id), "type": "RT_RCDATA" if type_id == 10 else str(type_id),
@@ -970,6 +1176,8 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES, save=None
         out["manifest"] = manifest_info
     if rcdata_items:
         out["rcdata"] = rcdata_items
+    if left_out:
+        out["left_out"] = sorted(left_out)
     return out
 
 
@@ -1366,7 +1574,8 @@ def export_re_scripts(stage, report, save=None):
     image = report.get("image") or {}
     base = image.get("image_base", 0x140000000)
     analysis = report.get("analysis_image") or {}
-    oep_rva = analysis.get("entry_rva") or image.get("entry_rva") or 0
+    unknown = (report.get("rebuilt_pe") or {}).get("entry_unknown")
+    oep_rva = 0 if unknown else analysis.get("entry_rva") or image.get("entry_rva") or 0
 
     comments = []
     if oep_rva:
@@ -1443,24 +1652,143 @@ def export_re_scripts(stage, report, save=None):
     return out
 
 
-def render_summary_markdown(report):
-    """Build a concise, readable summary.md alongside report.json."""
+def _clean(value, limit):
+    """A value from the analyzed file as one line without control or direction characters."""
+    text = str(value)
+    text = "".join(" " if c in "\r\n\t\v\f\x85\u2028\u2029" else
+                   "?" if unicodedata.category(c) in ("Cc", "Cf") else c for c in text[:limit + 1])
+    return text[:limit] + "..." if len(text) > limit else text
+
+
+def _text(value, limit=500):
+    """A value from the file in running text, where it cannot start a code span, a link, a tag or a table cell."""
+    return re.sub(r"([`\[\]<>|#])", r"\\\1", re.sub(r"\\(?=\W|$)", r"\\\\", _clean(value, limit)))
+
+
+def _code(value, limit=200):
+    """A value from the file as a code span that it cannot leave."""
+    return f"`{_clean(value, limit).replace('`', chr(39)) or ' '}`"
+
+
+def _cell(value):
+    """A code span or text from the helpers above, as a table cell."""
+    return value.replace("|", r"\|") if value.startswith("`") else value
+
+
+def reservations(report):
+    """What limits the result for one file, a sentence each. summary.md and the MCP summary give the same ones,
+    and the review page says the same in its own words."""
+    said = []
+    layers = report.get("layers") or ()
+    by_id = {layer.get("id"): layer for layer in layers}
+    final = report.get("final_result") or {}
+    own = by_id.get(final.get("layer")) or {}
+    analyzed = by_id.get(final.get("analysis_layer", final.get("layer"))) or {}
+    rebuilt = report.get("rebuilt_pe") or {}
+    extraction = report.get("extraction") or {}
+    quality = report.get("reconstruction_quality") or {}
+    unicorn = next((item for item in report.get("backends") or () if item.get("backend") == "unicorn"), {})
+    if report.get("status") == "invalid":
+        said.append(f"The file starts like a Windows program, but Peelback cannot read it: {report.get('error') or 'unknown reason'}. "
+                    "If it was downloaded, the download may be incomplete.")
+    elif report.get("error") or "blocked" in (report.get("status"), extraction.get("status")):
+        reason = report.get("error") or extraction.get("reason") or (layers[0].get("reason") if layers else None)
+        said.append(f"Unpacking stopped: {reason or 'Peelback could not finish this file'}")
+    if final.get("retained") is False:
+        said.append("Peelback reached a program inside this file, but it did not fit in the output limit.")
+    if final.get("not_emulated"):
+        said.append("The time limit was reached before the innermost program could run in the emulator. It may still be packed.")
+    elif final.get("appended_omitted") or final.get("status") == "partial" and analyzed.get("result"):
+        said.append("Peelback reached the program inside this file but could not recover all of it.")
+    elif final.get("status") == "extracted":
+        said.append("Peelback saved the innermost program but did not analyze it.")
+    elif final.get("status") == "partial":
+        said.append("Peelback could not finish analyzing the innermost program. It may be packed.")
+    if final.get("still_packed"):
+        said.append("The innermost program shows signs of packing that Peelback could not remove.")
+    elif report.get("still_packed"):
+        said.append("The file shows signs of packing that Peelback could not remove.")
+    if final.get("depth_limit") or report.get("depth_limit") or any(layer.get("depth_limit") for layer in layers):
+        said.append("There are more programs inside than the nesting limit allows. Save them and unpack them on their own.")
+    if final.get("entry_unknown") or not final and rebuilt.get("entry_unknown"):
+        said.append("Peelback did not find where the original program starts, so the file still begins in the code of the packer.")
+    if own.get("run") == "scheduled" and own.get("origin") != "unpacked executable, opened again":
+        said.append("The innermost program is set to run later. Peelback did not see it run.")
+    elif final and report.get("status") == "payload-extracted" and own.get("run") != "started" and not final.get("uncertain"):
+        said.append("Peelback saved the innermost program but did not see the loader start it.")
+    if final.get("dll"):
+        said.append("The innermost program is a DLL, so it runs inside another program and does not start by itself.")
+    if report.get("rebuild_omitted"):
+        said.append("The rebuilt program did not fit in the output limit.")
+    if report.get("rebuild_incomplete"):
+        said.append("The emulator did not finish rebuilding the program.")
+    if omitted := final.get("appended_omitted") or rebuilt.get("appended_omitted"):
+        said.append(f"The rebuilt file is missing {omitted} appended bytes because of the output limit.")
+    if gaps := report.get("sections_without_file_data"):
+        names = ", ".join(str(gap.get("section") or "unnamed") for gap in gaps[:16])
+        said.append(f"Peelback could not recover the data of {len(gaps)} section(s): {names}")
+    if (quality.get("imports") or {}).get("complete") is False:
+        said.append("Some links to Windows libraries are missing.")
+    said += (report.get("resources") or {}).get("left_out", ())
+    if report.get("transport_limited"):
+        said.append("The full results exceeded the output limit. This report lists the results that fit.")
+    if any(layer.get("emulator_stopped") for layer in layers) or unicorn.get("emulator_error") or (
+            unicorn.get("status") == "failed" and unicorn.get("error")):
+        said.append("The emulator stopped early with an error, so more may be hidden.")
+    # Where nothing was recovered, how far the emulator got is all that speaks for the file.
+    if not final and not rebuilt:
+        code = unicorn.get("exit_code")
+        ended = {"time": "The program was still running at the time limit, so its later steps are unknown.",
+                 "settled": "Peelback stopped the program a few seconds after it released a payload, so its later steps are unknown.",
+                 "crash": "The program crashed in the emulator, so its later steps are unknown.",
+                 "waiting": "The program ended up waiting for input or for another program.",
+                 "exit": code and f"The program ended itself with exit code {hex(code) if code > 0xFFFF else code}, "
+                                  "which often means an error."}.get(unicorn.get("ended"))
+        if ended:
+            said.append(ended)
+        if run := unicorn.get("exports_run"):
+            offered = max(run, len((report.get("exports") or {}).get("exports") or ()))
+            said.append(f"Peelback called {run} of the {offered} functions this library exports.")
+        if unicorn.get("status") == "skipped" and unicorn.get("reason"):
+            said.append(f"Peelback skipped emulation. {unicorn['reason']}")
+        elif unicorn.get("status") == "no-results" and not unicorn.get("arch"):
+            said.append(f"Peelback could not run this file in its emulator: {unicorn.get('reason') or 'unknown reason'}")
+    if not said and "partial" in (report.get("status"), extraction.get("status")):
+        said.append("Not all of the contents could be recovered.")
+    return said
+
+
+def _saved(item):
+    return _code(item.get("path"), 500) + (", not saved" if item.get("retained") is False else "")
+
+
+def render_summary_markdown(report, read_report=None):
+    """Build a concise, readable summary.md alongside report.json.
+
+    read_report opens the report of a program further inside, whose warnings belong here too.
+    """
+    inner_warnings = [f"{layer['name']}: {warning}" for layer in report.get("layers") or () if layer.get("pe_report")
+                      for warning in read_report(layer["pe_report"])["warnings"]] if read_report else ()
     lines = ["# Peelback Triage Summary", ""]
     if report.get("format") == "batch":
-        lines.append(f"- **Batch root:** `{report['input']['path']}` ({report['total_files']} files)")
+        lines.append(f"- **Batch root:** {_code(report['input']['path'], 500)} ({report['total_files']} files)")
         lines.append("")
         lines.append("| File | Format | Status | Drivers / BYOVD | Report |")
         lines.append("| --- | --- | --- | --- | --- |")
         for item in report.get("items", ()):
             byovd = ", ".join(item.get("byovd_flags", ())) or "none"
-            lines.append(f"| `{item['name']}` | `{item['format']}` | `{item['status']}` | {byovd} | `{item['report']}` |")
+            cells = (_code(item["name"]), _code(item["format"]), _code(item["status"]), _text(byovd), _code(item["report"]))
+            lines.append("| " + " | ".join(map(_cell, cells)) + " |")
         lines.append("")
         return "\n".join(lines)
 
     inp = report.get("input") or {}
-    lines.append(f"- **Input:** `{inp.get('name', '?')}` ({inp.get('size', 0):,} bytes)")
-    lines.append(f"- **SHA-256:** `{inp.get('sha256', '?')}`")
-    lines.append(f"- **Format:** `{report.get('format', '?')}` | **Status:** `{report.get('status', '?')}`")
+    lines.append(f"- **Input:** {_code(inp.get('name', '?'))} ({inp.get('size', 0):,} bytes)")
+    lines.append(f"- **SHA-256:** {_code(inp.get('sha256', '?'))}")
+    lines.append(f"- **Format:** {_code(report.get('format', '?'))} | **Status:** {_code(report.get('status', '?'))}")
+    if report.get("final_result_note"):
+        lines.append(f"- **Final program:** {_text(report['final_result_note'])}")
+    lines += [f"- **Note:** {_text(sentence)}" for sentence in reservations(report)]
     quality = report.get("reconstruction_quality")
     if quality and "score" in quality:
         lines.extend(["", f"## Reconstruction evidence · {quality['score']} / {quality['maximum']}", ""])
@@ -1471,10 +1799,10 @@ def render_summary_markdown(report):
         info = report["extraction"]
         lines.append(f"- **Extraction** {info['status']} · {info['members']} files · {info['bytes']:,} bytes")
         if info.get("reason"):
-            lines.append(f"- **Reason** {info['reason']}")
+            lines.append(f"- **Reason** {_text(info['reason'])}")
     for candidate in report.get("packer_candidates", ()):
-        clues = ", ".join(candidate["sections"] + candidate["markers"])
-        lines.append(f"- **Possible packer** {candidate['family']} ({candidate['confidence']}) · {clues}")
+        clues = ", ".join(map(_code, candidate["sections"] + candidate["markers"]))
+        lines.append(f"- **Possible packer** {_text(candidate['family'])} ({candidate['confidence']}) · {clues}")
     if report.get("network"):
         network = report["network"]
         lines.append(f"- **Outbound API capture:** {network['event_count']} events, "
@@ -1495,28 +1823,33 @@ def render_summary_markdown(report):
             run = {"started": "started by the loader", "scheduled": "set to run later"}.get(layer.get("run"), "")
             origin = ", ".join(filter(None, (layer.get("origin"), run,
                                             "may be started by the loader" if layer.get("launch_uncertain") else "")))
+            flags = "".join(f", {word}" for key, word in (
+                ("still_packed", "still packed"), ("depth_limit", "nesting limit"), ("not_emulated", "not run: time limit"),
+                ("emulator_stopped", "emulator stopped early")) if layer.get(key))
+            if layer.get("retained") is False:
+                flags += ", not saved"
             lines.append(
-                f"| {layer['id']} | {inside} | `{layer['format']}` | `{layer['status']}` "
-                f"| {layer['size']:,} | `{layer['name']}` | {origin} | {layer.get('path', '')} |"
+                f"| {layer['id']} | {inside} | {_cell(_code(layer['format']))} | {_cell(_code(layer['status']))}{flags} "
+                f"| {layer['size']:,} | {_cell(_code(layer['name']))} | {_text(origin)} | "
+                f"{'' if layer.get('retained') is False else _text(layer.get('path', ''))} |"
             )
-        for reason in dict.fromkeys(layer["reason"] for layer in layers
-                                    if layer["status"] == "blocked" and layer.get("reason")):
-            lines.append(f"\n- {reason}")
+        reasons = dict.fromkeys((layer["name"], layer["reason"]) for layer in layers if layer.get("reason"))
+        if reasons:
+            lines.append("")
+            lines += [f"- {_code(name)}: {_text(reason)}" for name, reason in list(reasons)[:64]]
     if final := report.get("final_result"):
         lines.append("")
         layer = by_id.get(final.get("layer"), {})
         label = "DLL" if final.get("dll") else "Innermost program"
-        lines.append(f"- **{label}:** `{final['path']}`")
+        lines.append(f"- **{label}:** {_saved(final)}")
         if final.get("reason"):
-            lines.append(f"- {final['reason']}.")
-        if final.get("dll"):
-            lines.append("- A DLL runs inside a host process.")
+            lines.append(f"- {_text(final['reason'])}.")
         if final.get("uncertain"):
             choice = by_id.get(final.get("uncertain_layer"))
             if choice is None:
                 lines.append("- There was more than one program to choose from on the way to this one. Check the layers above.")
             else:
-                who = "The loader" if choice["id"] == 0 else f"`{choice['name']}`"
+                who = "The loader" if choice["id"] == 0 else _code(choice["name"])
                 rule = {
                     "started": "started more than one program. Peelback followed the one it started first.",
                     "scheduled": "set more than one program to run later, and nothing shows which one runs first.",
@@ -1527,50 +1860,50 @@ def render_summary_markdown(report):
     if report["format"] == "pe":
         hints = report.get("fingerprints") or []
         if hints:
-            lines.append(f"- **Fingerprints:** {', '.join(hints)}")
+            lines.append(f"- **Fingerprints:** {', '.join(map(_text, hints))}")
         if report.get("analysis_image"):
             ai = report["analysis_image"]
             lines.append(
-                f"- **Analysis Image:** `{ai.get('name')}` ({ai.get('origin')}, layout={ai.get('layout')}, "
+                f"- **Analysis Image:** {_code(ai.get('name'))} ({_text(ai.get('origin'))}, layout={_text(ai.get('layout'))}, "
                 f"entry RVA=`{ai.get('entry_rva', 0):#x}`)"
             )
         if report.get("rebuilt_pe"):
-            lines.append(f"- **Rebuilt IDA/Ghidra PE:** `{report['rebuilt_pe']['path']}`" + (
+            lines.append(f"- **Rebuilt IDA/Ghidra PE:** {_saved(report['rebuilt_pe'])}" + (
                 " (original entry point not found, starts in the packer's code)" if report["rebuilt_pe"].get("entry_unknown") else ""))
         if report.get("section_map"):
-            lines.append(f'- **Section map** `{report["section_map"]["path"]}` contains available section bytes '
+            lines.append(f'- **Section map** {_saved(report["section_map"])} contains available section bytes '
                          'at their relative addresses. Missing ranges contain zeros. This file cannot run.')
         if report.get("imphash"):
-            lines.append(f"- **Imphash:** `{report['imphash']}`")
+            lines.append(f"- **Imphash:** {_code(report['imphash'])}")
         rich = report.get("rich_header")
         if rich:
-            tools = ", ".join(f"{e['tool']}({e['build']})" for e in rich.get("entries", ())[:6])
-            lines.append(f"- **Rich Header:** hash=`{rich['rich_hash']}` | {tools}")
+            tools = ", ".join(_text(f"{e['tool']}({e['build']})") for e in rich.get("entries", ())[:6])
+            lines.append(f"- **Rich Header:** hash={_code(rich['rich_hash'])} | {tools}")
         if report.get("tls_callbacks"):
             lines.append("- **TLS Callbacks:** " + ", ".join(f"`{r:#x}`" for r in report["tls_callbacks"][:8]))
         auth = report.get("authenticode")
         if auth and auth.get("signer_cn"):
             c0 = (auth.get("certificates") or [{}])[0]
             validity = f" ({c0.get('not_before')} -> {c0.get('not_after')})" if c0.get("not_after") else ""
-            lines.append(f"- **Authenticode Signer:** `{auth['signer_cn']}`{validity}")
+            lines.append(f"- **Authenticode Signer:** {_code(auth['signer_cn'])}{_text(validity)}")
         res_info = report.get("resources") or {}
         if res_info.get("manifest"):
             m = res_info["manifest"]
-            lines.append(f"- **UAC Manifest:** level=`{m.get('uac_level')}`, uiAccess=`{m.get('ui_access')}`")
+            lines.append(f"- **UAC Manifest:** level={_code(m.get('uac_level'))}, uiAccess={_code(m.get('ui_access'))}")
         if res_info.get("rcdata"):
-            rc_desc = ", ".join(f"`{r['id']}` ({r['format']}, {r['size']:,} B)" for r in res_info["rcdata"][:8])
+            rc_desc = ", ".join(f"{_code(r['id'])} ({_text(r['format'])}, {r['size']:,} B)" for r in res_info["rcdata"][:8])
             lines.append(f"- **RT_RCDATA Blobs ({len(res_info['rcdata'])}):** {rc_desc}")
 
         caps = report.get("capabilities") or []
         if caps:
             lines.extend(["", "## Behavioral Capabilities (Imports)", ""])
             for c in caps:
-                lines.append(f"- **{c['tag']}:** {', '.join(f'`{a}`' for a in c['apis'][:8])}")
+                lines.append(f"- **{_text(c['tag'])}:** {', '.join(map(_code, c['apis'][:8]))}")
 
         exp_info = report.get("exports")
         if exp_info and exp_info.get("exports"):
-            lines.extend(["", f"## PE Exports (`{exp_info.get('dll_name') or 'module'}`, {len(exp_info['exports'])} named)", ""])
-            sample_exp = ", ".join(f"`{e['name']}` (`{e['rva']:#x}`)" for e in exp_info["exports"][:20])
+            lines.extend(["", f"## PE Exports ({_code(exp_info.get('dll_name') or 'module')}, {len(exp_info['exports'])} named)", ""])
+            sample_exp = ", ".join(f"{_code(e['name'])} (`{e['rva']:#x}`)" for e in exp_info["exports"][:20])
             more = f" (+{len(exp_info['exports']) - 20} more)" if len(exp_info["exports"]) > 20 else ""
             lines.append(f"- {sample_exp}{more}")
 
@@ -1578,7 +1911,7 @@ def render_summary_markdown(report):
         if crypto:
             lines.extend(["", "## Crypto & Compression Constants (FindCrypt)", ""])
             for c in crypto:
-                lines.append(f"- **`{c['algorithm']}`** at `{c['rva']:#x}` (`{c['section']}`)")
+                lines.append(f"- **{_code(c['algorithm'])}** at `{c['rva']:#x}` ({_code(c['section'])})")
 
         sec_stats = report.get("section_entropies") or []
         if sec_stats:
@@ -1587,7 +1920,7 @@ def render_summary_markdown(report):
             for s in sec_stats:
                 fl = ("X" if s["executable"] else "-") + ("W" if s["writable"] else "-")
                 lines.append(
-                    f"| `{s['section']}` | `{s['rva']:#x}` | `{s['virtual_size']:#x}` | `{s['raw_size']:#x}` "
+                    f"| {_cell(_code(s['section']))} | `{s['rva']:#x}` | `{s['virtual_size']:#x}` | `{s['raw_size']:#x}` "
                     f"| {s['entropy']:.2f} | `{fl}` |"
                 )
 
@@ -1596,29 +1929,31 @@ def render_summary_markdown(report):
             lines.extend(["", "## Kernel Drivers & BYOVD Triage", ""])
             for drv in drivers:
                 flag = drv.get("known_byovd")
-                flag_txt = f"**KNOWN BYOVD: {flag['family']} ({flag.get('cve', flag['confidence'])})**" if flag else "Custom / unknown driver"
+                flag_txt = (f"**KNOWN BYOVD: {_text(flag['family'])} ({_text(flag.get('cve', flag['confidence']))})**" if flag
+                            else "Custom / unknown driver")
                 fname = (drv.get("version_info") or {}).get("OriginalFilename") or drv.get("path") or "embedded.sys"
                 signer = (drv.get("authenticode") or {}).get("signer_cn")
-                signer_txt = f", signer=`{signer}`" if signer else ""
-                lines.append(f"- **`{fname}`** (`{drv['size']:,} B`, signed={drv['signed']}{signer_txt}, compiled={drv.get('compiled_utc')}): {flag_txt}")
+                signer_txt = f", signer={_code(signer)}" if signer else ""
+                lines.append(f"- **{_code(fname)}** (`{drv['size']:,} B`, signed={drv['signed']}{signer_txt}, "
+                             f"compiled={_text(drv.get('compiled_utc'))}): {flag_txt}")
                 if drv.get("devices"):
-                    lines.append(f"  - Devices: {', '.join(f'`{d}`' for d in drv['devices'][:6])}")
+                    lines.append(f"  - Devices: {', '.join(map(_code, drv['devices'][:6]))}")
                 if drv.get("pdbs"):
-                    lines.append(f"  - PDB: `{drv['pdbs'][0]}`")
+                    lines.append(f"  - PDB: {_code(drv['pdbs'][0])}")
 
         dotnet = report.get("dotnet")
         if dotnet:
             lines.extend(["", "## .NET Metadata", ""])
             lines.append(
-                f"- **Runtime:** `{dotnet.get('runtime_version', '?')}` | **Types:** {dotnet.get('typedef_count', 0)} "
+                f"- **Runtime:** {_code(dotnet.get('runtime_version', '?'))} | **Types:** {dotnet.get('typedef_count', 0)} "
                 f"| **Methods:** {dotnet.get('methoddef_count', 0)} | **P/Invokes:** {len(dotnet.get('pinvokes', ()))}"
             )
             if dotnet.get("assembly_refs"):
-                lines.append(f"- **AssemblyRefs:** {', '.join(f'`{a}`' for a in dotnet['assembly_refs'][:15])}")
+                lines.append(f"- **AssemblyRefs:** {', '.join(map(_code, dotnet['assembly_refs'][:15]))}")
             if dotnet.get("ready_to_run"):
                 lines.append("- **Native code** ReadyToRun")
             if dotnet.get("pinvokes"):
-                lines.append(f"- **P/Invokes:** {', '.join(f'`{p}`' for p in dotnet['pinvokes'][:15])}")
+                lines.append(f"- **P/Invokes:** {', '.join(map(_code, dotnet['pinvokes'][:15]))}")
             if dotnet.get("costura_extracted"):
                 lines.append(f"- **Costura.Fody Extracted:** {len(dotnet['costura_extracted'])} assemblies")
             extracted = dotnet.get("inflated", []) + dotnet.get("embedded_images", [])
@@ -1630,11 +1965,11 @@ def render_summary_markdown(report):
             lines.extend(["", "## Bundlers & Overlays", ""])
             for key, info in wrappers.items():
                 if key == "overlay":
-                    lines.append(f"- **Overlay** `{info['detected_format']}`, {info['size']:,} bytes")
+                    lines.append(f"- **Overlay** {_code(info['detected_format'])}, {info['size']:,} bytes")
                 else:
                     lines.append(f"- **{key}** {info.get('extracted_count', 0)} items extracted")
                     if info.get("pyz_status"):
-                        lines.append(f"  - PYZ {info['pyz_status']}")
+                        lines.append(f"  - PYZ {_text(info['pyz_status'])}")
 
         iocs = report.get("iocs") or {}
         if any(iocs.get(k) for k in ("urls", "ipv4", "devices", "registry", "pdbs", "xor_iocs")):
@@ -1643,7 +1978,7 @@ def render_summary_markdown(report):
                                ("Registry", "registry"), ("PDBs", "pdbs")):
                 vals = iocs.get(key) or []
                 if vals:
-                    sample = ", ".join(f"`{v}`" for v in vals[:12])
+                    sample = ", ".join(map(_code, vals[:12]))
                     more = f" (+{len(vals) - 12} more)" if len(vals) > 12 else ""
                     lines.append(f"- **{label} ({len(vals)}):** {sample}{more}")
             if iocs.get("xor_iocs"):
@@ -1653,7 +1988,7 @@ def render_summary_markdown(report):
         if rec_strings:
             lines.extend(["", "## Recovered Stack / Inline XOR Strings", ""])
             for item in rec_strings[:20]:
-                lines.append(f"- `{item['rva']:#x}` (`{item['method']}`): `{item['value']}`")
+                lines.append(f"- `{item['rva']:#x}` ({_code(item['method'])}): {_code(item['value'])}")
             if len(rec_strings) > 20:
                 lines.append(f"- *(+{len(rec_strings) - 20} more in `report.json`)*")
 
@@ -1661,15 +1996,15 @@ def render_summary_markdown(report):
         if yara_matches:
             lines.extend(["", "## YARA Matches", ""])
             for m in yara_matches[:32]:
-                tags = f" [{', '.join(m['tags'])}]" if m.get("tags") else ""
-                lines.append(f"- **`{m['rule']}`**{tags} on `{m['target']}`")
+                tags = f" [{_text(', '.join(m['tags']))}]" if m.get("tags") else ""
+                lines.append(f"- **{_code(m['rule'])}**{tags} on {_code(m['target'])}")
 
         backends = report.get("backends") or []
         if backends:
             lines.extend(["", "## PE Backends", ""])
             for b in backends:
                 detail = b.get("error") or b.get("reason") or ""
-                lines.append(f"- **`{b['backend']}`**: `{b['status']}`" + (f": {detail}" if detail else ""))
+                lines.append(f"- **{_code(b['backend'])}**: {_code(b['status'])}" + (f": {_text(detail)}" if detail else ""))
                 if b.get("veh_handlers"):
                     disp = f" ({b['veh_dispatches']} dispatches)" if b.get("veh_dispatches") else ""
                     lines.append("  - VEH handlers" + disp + ": " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
@@ -1680,27 +2015,29 @@ def render_summary_markdown(report):
                 if b.get("dumped_payloads"):
                     lines.append(f"  - Dumped Stage-2 Payloads: {len(b['dumped_payloads'])} file(s)")
                 for command in (b.get("behavior") or {}).get("commands", ()):
-                    lines.append(f"  - Started `{command}`")
+                    lines.append(f"  - Start command {_code(command, 500)}")
                 for command in (b.get("behavior") or {}).get("starts_not_followed", ()):
-                    lines.append(f"  - A script starts something that Peelback could not follow: `{command}`")
+                    lines.append(f"  - A script starts something that Peelback could not follow: {_code(command, 500)}")
                 for command in b.get("restarts", ()):
-                    lines.append(f"  - Peelback ran the file again as `{command}`")
+                    lines.append(f"  - Peelback ran the file again as {_code(command, 500)}")
                 for process in (b.get("behavior") or {}).get("processes", ()):
                     if process["memory_written"]:
-                        lines.append(f"  - Wrote into the memory of `{process['name']}`")
+                        lines.append(f"  - Wrote into the memory of {_code(process['name'])}")
                 for file in (b.get("behavior") or {}).get("files_written", ()):
-                    lines.append(f"  - Wrote `{file['path']}` ({file['size']:,} bytes)")
+                    lines.append(f"  - Wrote {_code(file['path'], 500)} ({file['size']:,} bytes)")
                 for value in (b.get("behavior") or {}).get("registry_written", ()):
-                    lines.append(f"  - Set the registry value `{value['key']}\\{value['name']}` to `{value['value']}`")
+                    place = value["key"] + chr(92) + value["name"]
+                    lines.append(f"  - Set the registry value {_code(place, 500)} to {_code(value['value'])}")
                 if b.get("model_errors"):
-                    lines.append("  - Emulator faults in " + ", ".join(f"`{name}`" for name in b["model_errors"]))
+                    lines.append("  - Emulator faults in " + ", ".join(map(_code, list(b["model_errors"])[:32])))
                 if b.get("anti_checks"):
-                    lines.append("  - Anti-env checks bypassed: " + ", ".join(f"`{c}`" for c in b["anti_checks"][:12]))
+                    lines.append("  - Anti-env checks bypassed: " + ", ".join(map(_code, b["anti_checks"][:12])))
 
-    warnings = report.get("warnings") or []
+    warnings = [*(report.get("warnings") or ()), *inner_warnings]
     if warnings:
         lines.extend(["", "## Warnings", ""])
-        for w in warnings:
-            lines.append(f"- {w}")
+        lines += [f"- {_text(warning)}" for warning in warnings[:200]]
+        if len(warnings) > 200:
+            lines.append(f"- *(+{len(warnings) - 200} more in the reports)*")
     lines.append("")
     return "\n".join(lines)

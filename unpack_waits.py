@@ -35,6 +35,7 @@ CLOCK_HELPERS = frozenset((
 ))
 MAX_STATIC_TLS = 1 << 20
 MAX_NAMED_OBJECTS = 64
+MAX_UNBLOCKED = 64
 # Offsets in the TEB.
 TLS_POINTER, TLS_SLOTS, LAST_ERROR = {4: 0x2C, 8: 0x58}, {4: 0xE10, 8: 0x1480}, {4: 0x34, 8: 0x68}
 TEB_SLOTS = 64
@@ -48,6 +49,8 @@ class Waits:
         self.clock_calls = 0
         self.tls_used, self.more_tls = 0, {}
         self.named_objects = {}
+        self.unblocked = 0
+        self.timer_calls = {}  # Completion routines of timers that are not due yet, by the handle that first set the timer.
         start, end, index, _, zeros = tls_directory(self.data, self.pe)
         first, last = self.pe.image_base, self.pe.image_base + self.pe.image_size
         size = end - start + min(zeros, MAX_STATIC_TLS)
@@ -65,10 +68,26 @@ class Waits:
             self.tsc += (tick - self.tick) * CYCLES_PER_MS
             self.tick = tick
             self._show_time()
+            self._fire_timers()
+
+    def _fire_timers(self):
+        """Queue the completion routine of each timer that is due to the thread that set it."""
+        now = self.win32.clock()
+        for handle, (due, period, thread, call) in list(self.timer_calls.items()):
+            if now < due:
+                continue
+            if call not in thread["apcs"]:
+                thread["apcs"].append(call)
+            if period:
+                self.timer_calls[handle] = now + period, period, thread, call
+            else:
+                del self.timer_calls[handle]
 
     def _count_call(self, name, caller, first_arg):
         # Group calls so a burst of cheap APIs does not run timers ahead of guest work.
         self.clock_calls += 1
+        if self.clock_calls >= self.next_measure:  # Small entries add up too. More of them are counted less often.
+            self.next_measure = self.clock_calls + max(1024, self._measure_stores() // 16)
         elapsed = int(self.clock_calls % CALLS_PER_MS == 0)
         thread = self._this_thread()
         if name in CLOCK_QUERIES:
@@ -148,8 +167,10 @@ class Waits:
         return self.api_CreateEvent((0, a[2] & 1, a[2] & 2, a[1]), wide)
 
     def api_CreateMutex(self, a, wide):
-        owned = bool(a[1] & DWORD)
-        return self._named_object(a[2], wide, "mutex", owner=self._this_thread() if owned else None, depth=int(owned))
+        return self._named_object(a[2], wide, "mutex", **self._new_mutex(a[1] & DWORD))
+
+    def _new_mutex(self, owned):
+        return {"owner": self._this_thread() if owned else None, "depth": int(bool(owned))}
 
     def api_CreateMutexEx(self, a, wide):
         return self.api_CreateMutex((0, a[2] & 1, a[1]), wide)
@@ -161,7 +182,10 @@ class Waits:
         return self._named_object(a[2], wide, "mutex")
 
     def _named_object(self, address, wide, kind, **fields):
-        name = self._text(address, wide, 260) if address else ""
+        return self._open_object(self._text(address, wide, 260) if address else "", kind, **fields)
+
+    def _open_object(self, name, kind, **fields):
+        """A handle to the object of this name, which is made when there are fields for a new one."""
         item = self.named_objects.get(name)
         if item is None and not fields:
             return self.win32.fail(2)
@@ -198,34 +222,48 @@ class Waits:
         if item is not None and not any(other is item for other in self.objects.values()):
             for name in [name for name, other in self.named_objects.items() if other is item]:
                 del self.named_objects[name]
+            self.timer_calls.pop(item.get("timer"), None)
         return item is not None
 
     def api_CreateWaitableTimer(self, a, wide):
-        return self.api_CreateEvent((0, a[1], 0, 0), wide)
+        return self._named_object(a[2], wide, "timer", manual=bool(a[1] & DWORD), signaled=False)
 
     def api_CreateWaitableTimerEx(self, a, wide):
-        return self.api_CreateEvent((0, a[2] & 1, 0, 0), wide)
+        return self._named_object(a[1], wide, "timer", manual=bool(a[2] & 1), signaled=False)
+
+    def api_OpenWaitableTimer(self, a, wide):
+        return self._named_object(a[2], wide, "timer")
 
     def api_SetWaitableTimer(self, a):
         item = self.objects.get(a[0], {})
-        if item.get("kind") != "event":
+        if item.get("kind") != "timer":
             return self.win32.fail(6)
-        item.update(signaled=False, due=self._due(a[1]), period=a[2] & DWORD)
+        due, period = self._due(a[1]), a[2] & DWORD
+        item.update(signaled=False, due=due, period=period)
+        timer = item.setdefault("timer", a[0])
+        self.timer_calls.pop(timer, None)
         if a[3]:
-            self.own_QueueApc(self.CURRENT_THREAD, a[3], (a[4], 0, 0))
+            self.timer_calls[timer] = due, period, self._this_thread(), (a[3], (a[4], 0, 0))
+            self._fire_timers()
         return 1
 
     api_SetWaitableTimerEx = api_SetWaitableTimer
 
     def api_CancelWaitableTimer(self, a):
-        self.objects.get(a[0], {}).update(due=None)
+        item = self.objects.get(a[0], {})
+        if item.get("kind") != "timer":
+            return self.win32.fail(6)
+        item["due"] = None
+        self.timer_calls.pop(item.get("timer"), None)
         return 1
 
     def api_CreateSemaphore(self, a, wide):
-        self.win32.last_error = 0
-        return self._object("semaphore", count=a[1] & DWORD)
+        return self._named_object(a[3], wide, "semaphore", count=a[1] & DWORD)
 
     api_CreateSemaphoreEx = api_CreateSemaphore
+
+    def api_OpenSemaphore(self, a, wide):
+        return self._named_object(a[2], wide, "semaphore")
 
     def api_ReleaseSemaphore(self, a):
         item = self.objects.get(a[0], {})
@@ -247,10 +285,6 @@ class Waits:
 
     def api_ResetEvent(self, a):
         return self._set_event(a[0], False)
-
-    def nt_CreateEvent(self, a):
-        self._wp(a[0], self._object("event", manual=not a[3] & DWORD, signaled=bool(a[4] & 0xFF)))
-        return 0
 
     def nt_SetEvent(self, a):
         self._set_event(a[0], True)
@@ -342,11 +376,36 @@ class Waits:
 
     # Waiting
 
+    def _never(self, handle, thread):
+        """Whether nothing can end this thread's wait for a handle: the pseudo handles, its own ones, and a mutex that is taken."""
+        item = self.objects.get(handle, {})
+        return handle & DWORD in (DWORD, DWORD - 1) or item.get("thread") is thread or item.get("kind") == "mutex"
+
+    def _unblock(self, waits):
+        """Every thread waits for good. The wait that goes on as if it had succeeded, or None.
+
+        The missing signal may come from something that is not modeled. A program built around a completion port
+        waits for work this way, and one that is told so too often will never end.
+        """
+        self.unblocked += 1
+        if self.unblocked <= MAX_UNBLOCKED and not any(wait["finish"] for wait in waits):
+            free = [wait for wait in waits
+                    if wait["handles"] and not any(self._never(handle, wait["thread"]) for handle in wait["handles"])]
+            # What waits for another thread comes last: that thread may still end by itself.
+            free.sort(key=lambda wait: any(self.objects.get(handle, {}).get("kind") == "thread" for handle in wait["handles"]))
+            if free:
+                return free[0]
+        self.log.append("Every thread is waiting for something that will not happen")
+        self.ended = "waiting"
+        return None
+
     def _signaled(self, handle, thread=None):
         """Whether a wait for this handle can end. What is not modeled counts as signaled."""
+        if handle & DWORD in (DWORD, DWORD - 1):  # The own process and thread, which run as long as they wait.
+            return False
         item = self.objects.get(handle, {})
         kind = item.get("kind")
-        if kind == "event":
+        if kind in ("event", "timer"):
             return item["signaled"] or item.get("due") is not None and self.win32.clock() >= item["due"]
         if kind == "mutex":
             owner = item.get("owner")
@@ -357,6 +416,8 @@ class Waits:
             return self._thread_ended(item["thread"])
         if kind == "process":
             return self._child_ended(item.get("child"))
+        if kind == "once":
+            return self._rp(item["word"]) & 3 != 1
         if kind == "process thread":
             return item["child"].exit_code is not None or item["remote"]["started"]
         if kind == "port":
@@ -377,7 +438,7 @@ class Waits:
             depth = item["depth"] + 1 if item.get("owner") is thread and thread is not None else 1
             item.update(owner=thread, depth=depth, abandoned=False)
             return abandoned
-        elif item.get("kind") == "event" and not item["manual"]:
+        elif item.get("kind") in ("event", "timer") and not item["manual"]:
             due = self.win32.clock() + item["period"] if item.get("due") is not None and item.get("period") else None
             item.update(signaled=False, due=due)
         return False
@@ -391,7 +452,8 @@ class Waits:
                 child = self.objects.get(handle, {}).get("child")
                 if child is not None:
                     child.waited = True
-        return {"handles": handles, "all": every, "until": until, "finish": finish, "alertable": alertable}
+        return {"handles": handles, "all": every, "until": until, "finish": finish, "alertable": alertable,
+                "thread": self._this_thread()}
 
     def _alerted(self, wait, thread):
         """Whether an APC ends this wait of a thread."""
@@ -427,6 +489,7 @@ class Waits:
         targets = [target for handle in wait["handles"] for target in
                    (handle, *(packet["target"] for packet in self._packets(handle)))]
         ticks = [self.objects.get(target, {}).get("due") for target in targets] + [wait["until"]]
+        ticks += [due for due, _, thread, _ in self.timer_calls.values() if wait["alertable"] and thread is wait["thread"]]
         now = self.win32.clock()
         return [tick for tick in ticks if tick is not None and tick > now]
 

@@ -158,6 +158,21 @@ def payload_rank(item):
     return next((PAYLOAD_RANK[run] for run, field in RUN_FIELDS.items() if item.get(field)), 0)
 
 
+def lost_record(item):
+    """What stays known of a payload that is not kept, or None for one that cannot be the final program."""
+    if item["kind"] == "shellcode" or item["kind"] == "file" and not payload_rank(item):
+        return None
+    return {key: item[key] for key in ("sha256", "size", "kind", *RUN_FIELDS.values()) if key in item}
+
+
+def strongest_lost(records):
+    """One record of each program that was not kept, the strongest evidence first."""
+    strongest = {}
+    for item in sorted(records, key=payload_rank, reverse=True):
+        strongest.setdefault(item["sha256"], item)
+    return list(strongest.values())[:MAX_DUMPS]
+
+
 def merge_payload_record(prior, item):
     origins = dict.fromkeys([prior["origin"], *prior.get("copies", ()), item["origin"], *item.get("copies", ())])
     path = prior["path"]
@@ -206,6 +221,7 @@ class PayloadJournal:
         self.command = command
         self.items = {}
         self.missed = 0
+        self.lost = {}
         self.launches = []
         self.progress = {}
         self.carved = []
@@ -250,6 +266,9 @@ class PayloadJournal:
             elif old is None:
                 atomic_write(self.folder / item["path"], blob)
             removed = [row for key, row in self.items.items() if key not in kept]
+            for key, row in rows.items():
+                if key not in kept:
+                    self.lose(row)
             self.items, self.missed = kept, self.missed + len(rows) - len(kept)
             self.publish()
             changed = False
@@ -258,11 +277,20 @@ class PayloadJournal:
         if changed:
             self.publish()
 
+    def lose(self, item):
+        record = lost_record(item)
+        if record is not None and payload_rank(record) >= payload_rank(self.lost.get(record["sha256"], {})):
+            self.lost[record["sha256"]] = record
+        if len(self.lost) > 4 * MAX_DUMPS:
+            self.lost = {item["sha256"]: item for item in strongest_lost(self.lost.values())}
+
     def publish(self, details=None):
         """Replace the one record of the run."""
         self.progress.update(details or {})
         record = {"arch": self.arch, "command": self.command, "started_files": self.launches, "payloads_left_out": self.missed,
                   "dumped_payloads": list(self.items.values()), **self.progress}
+        held = {item["sha256"] for item in self.carved or self.items.values()}
+        record["lost_payloads"] = strongest_lost(item for key, item in self.lost.items() if key not in held)
         atomic_write(self.folder / "evidence.json", json.dumps(record).encode("utf-8"))
 
 
@@ -289,8 +317,15 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
     """
     found, held, missed = {}, 0, 0
 
+    def lose(digest, item):
+        nonlocal missed
+        missed += 1
+        if journal is not None:
+            run = {RUN_FIELDS[item["run"]]: True} if item["run"] in RUN_FIELDS else {}
+            journal.lose({"sha256": digest, "size": len(item["blob"]), "kind": item["kind"], **run})
+
     def add(blob, va, kind, origin, started=False):
-        nonlocal held, missed
+        nonlocal held
         if is_stand_in(blob):
             return  # Peelback's own file, not something that the sample carried.
         digest = sha256(blob).hexdigest()
@@ -308,8 +343,9 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
         # A sample can release any number of files. What it started matters most, and then what came first.
         while held > MAX_DUMP_BYTES:
             last = min(reversed(found), key=lambda key: PAYLOAD_RANK[found[key]["run"]])
-            held -= len(found.pop(last)["blob"])
-            missed += 1
+            gone = found.pop(last)
+            held -= len(gone["blob"])
+            lose(last, gone)
 
     for origin, va, blob, started in captured:
         add(blob, va, "pe" if blob[:2] == b"MZ" else "file" if isinstance(va, str) else "shellcode", origin, started)
@@ -368,7 +404,7 @@ def carve_dynamic_payloads(mu, blocks, exec_hits, destination, captured=(), othe
             continue
         blob, va, kind = item["blob"], item["va"], item["kind"]
         if count[kind == "pe"] >= MAX_DUMPS:
-            missed += 1
+            lose(digest, item)
             continue
         count[kind == "pe"] += 1
         record = payload_record(blob, va, kind, item["origin"], item["run"], digest, f"{len(dumped):02d}")

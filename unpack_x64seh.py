@@ -278,7 +278,8 @@ def virtual_unwind(mu, handler_type, image_base, pc, function_va, ctx):
 
         aligned = count + (count & 1)
         tail_va = info_va + 4 + aligned * 2
-        if primary and flags & handler_type and prolog_offset >= prolog_size:
+        # A split function has its handler at the end of the chain, which is past every prolog.
+        if not flags & UNW_FLAG_CHAININFO and flags & handler_type and (not primary or prolog_offset >= prolog_size):
             handler_rva = struct.unpack("<I", bytes(mu.mem_read(tail_va, 4)))[0]
             if handler_rva:
                 handler = image_base + handler_rva

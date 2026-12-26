@@ -11,13 +11,15 @@ A host class provides what unpack_loader and unpack_waits need and
 
 import datetime
 import hashlib
+import ipaddress
 import ntpath
 import re
 import struct
 import unicodedata
 import uuid
 
-from unpack_desktop import FILE_TIME, VM_NAMES, VOLUME
+from unpack_desktop import FILE_TIME, HOST, VM_NAMES, VOLUME
+from unpack_network import parse_inet_addr
 import unpack_win32io
 from unpack_win32io import (CODECS, LCID_EN_US, LOCALE_EN_US, OS_VERSION, PROCESS_ID, SPECIAL_FOLDERS, SYSTEM_DIR,
                             WINDOWS_DIR)
@@ -27,6 +29,9 @@ NOTHING_MADE = re.compile(r"(?:Nt|Zw)(?:Create|Open|Query|Read|Enumerate|Get)") 
 MAX_STRING = 0xFFFE
 MAX_LIST = 0xFFFF
 FIRST_DATE = datetime.datetime(1601, 1, 1)
+SERVICES = {"ftp": 21, "smtp": 25, "http": 80, "https": 443}
+URL_PARTS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://(?:([^/?#@:]*)(?::([^/?#@]*))?@)?(\[[^\]]*\]|[^:/?#]*)(?::(\d{0,5}))?"
+                       r"([^?#]*)(.*)", re.DOTALL)
 DOS_ERRORS = {0: 0, 0xC0000005: 998, 0xC0000008: 6, 0xC000000D: 87, 0xC0000017: 8, 0xC0000022: 5, 0xC0000034: 2,
               0xC0000135: 126, 0xC0000139: 127}
 # The buttons of message boxes by their type, and which one to press when the program does not name a default.
@@ -54,7 +59,9 @@ def character_type(char):
 class WindowsBasics:
     def _init_basics(self):
         self.blocks = {}  # Heap blocks by address: the size the program asked for and the room there is.
+        self.once_contexts = {}
         self.random_reads = 0
+        self.host_results = {}  # The buffers that some name functions of Winsock use again with each call.
 
     def _unknown_answer(self, dll, name):
         """The result of a function without a model: failure where nothing was created, else success."""
@@ -197,29 +204,64 @@ class WindowsBasics:
     api_RtlEncodePointer = api_RtlDecodePointer = api_RtlEncodeSystemPointer = api_RtlDecodeSystemPointer = api_EncodePointer
 
     def api_InitOnceInitialize(self, a):
+        self.once_contexts.pop(a[0], None)
         self._wp(a[0], 0)
         return 0
 
+    def _once_context(self, once):
+        """The value kept for a finished initialization: in its word, or where the routine stored it."""
+        place = self.once_contexts.get(once)
+        return self._rp(place) if place else self._rp(once) & ~3
+
+    def _after_once(self, once, finish):
+        """Call finish now, or when another thread is done with this initialization."""
+        if self._rp(once) & 3 != 1:
+            return finish(0)
+        handle = self._object("once", word=once)
+
+        def ended(result):
+            self.objects.pop(handle, None)
+            return finish(result)
+
+        return self._wait([handle], False, DWORD, ended)
+
     def api_InitOnceBeginInitialize(self, a):
-        state = self._rp(a[0])
-        done = state & 3 == 2
-        if not done and a[1] & 1:
-            return self.win32.fail(31)
-        self._w32(a[2], 0 if done else 1)
-        if done and a[3]:
-            self._wp(a[3], state & ~3)
-        return 1
+        once, check_only, shared = a[0], a[1] & 1, a[1] & 2  # INIT_ONCE_CHECK_ONLY, INIT_ONCE_ASYNC
+
+        def begin(_):
+            done = self._rp(once) & 3 == 2
+            if not done and check_only:
+                return self.win32.fail(31)
+            self._w32(a[2], 0 if done else 1)
+            if done and a[3]:
+                self._wp(a[3], self._once_context(once))
+            elif not done and not shared:
+                self._wp(once, 1)
+            return 1
+
+        return begin(0) if check_only or shared else self._after_once(once, begin)
 
     def api_InitOnceComplete(self, a):
+        self.once_contexts.pop(a[0], None)
         self._wp(a[0], 0 if a[1] & 4 else a[2] & ~3 | 2)
         return 1
 
     def api_InitOnceExecuteOnce(self, a):
-        """Run the routine the first time only. One that returns a context runs again, because nobody kept that."""
-        if self._rp(a[0]) & 3 == 2 and not a[3]:
+        """Run the routine the first time only. Later callers get the context that it stored, once it has ended."""
+        def finished(_):
+            if self._rp(a[0]) & 3 != 2:
+                return 0
+            if a[3]:
+                self._wp(a[3], self._once_context(a[0]))
             return 1
-        self._wp(a[0], 2)
-        return self._call_guest(a[1], a[0], a[2], a[3])
+
+        if self._rp(a[0]) & 3:
+            return self._after_once(a[0], finished)
+        # The routine stores the context where it stays. When it succeeds, the caller gets a copy.
+        place = self.once_contexts[a[0]] = self._heap(self.PTR)
+        self._wp(place, 0)
+        self._wp(a[0], 1)
+        return self._run_once(a[1], a[0], a[2], place, a[3])
 
     api_RtlRunOnceExecuteOnce = api_InitOnceExecuteOnce
 
@@ -399,10 +441,17 @@ class WindowsBasics:
         path = self._module_path(a[1]) if self._is_own(a[0]) else None
         return self._give_path(path and ntpath.basename(path), a[2], a[3], wide)
 
+    def _mapped_file(self, process, address):
+        """The file behind the image at an address of a process, or None."""
+        child = self._child(process)
+        if child is not None:
+            return self._process_path(process) if child._find(address) == child.base else None
+        base = self._module_at(address) if self._is_own(process) else 0
+        return self._module_path(base) if base else None
+
     def api_GetMappedFileName(self, a, wide):
-        base = self._module_at(a[1])
-        path = "\\Device\\HarddiskVolume3" + self._module_path(base)[2:] if base else None
-        return self._give_path(path, a[2], a[3], wide)
+        path = self._mapped_file(a[0], a[1])
+        return self._give_path(path and "\\Device\\HarddiskVolume3" + path[2:], a[2], a[3], wide)
 
     def _process_path(self, handle):
         child = self._child(handle)
@@ -542,7 +591,7 @@ class WindowsBasics:
             text = self._counted_text(a[1], True)
             self._wp(a[2], self._rp(a[1] + self.PTR) + 2 * (text.rfind("\\") + 1))
         if a[3]:
-            self.mu.mem_write(a[3], bytes(5 * self.PTR))
+            self.mu.mem_write(a[3], bytes(4 * self.PTR))  # RTL_RELATIVE_NAME_U: a counted string and two pointers.
         return 1
 
     def api_RtlDosPathNameToNtPathName_U_WithStatus(self, a):
@@ -832,6 +881,195 @@ class WindowsBasics:
         return int.from_bytes((a[0] & DWORD).to_bytes(4, "little"), "big")
 
     api_ntohs, api_ntohl = api_htons, api_htonl
+
+    # Host names and addresses. Nothing is looked up, and what stands for an answer leads a connection back to the name.
+
+    def _host_result(self, kind, size):
+        if kind not in self.host_results:
+            self.host_results[kind] = self._place(size)
+        return self.host_results[kind]
+
+    def _socket_error(self, code):
+        self.win32.last_error = code
+        return DWORD
+
+    def api_inet_addr(self, a):
+        address = parse_inet_addr(self._text(a[0], False)) if a[0] else None
+        return DWORD if address is None else int.from_bytes(address.packed, "little")
+
+    def api_inet_ntoa(self, a):
+        block = self._host_result("ntoa", 16)
+        if block:
+            text = str(ipaddress.IPv4Address((a[0] & DWORD).to_bytes(4, "little")))
+            self.mu.mem_write(block, text.encode() + b"\0")
+        return block
+
+    def api_InetPton(self, a, wide):
+        family = a[0] & DWORD
+        if family not in (2, 23):
+            return self._socket_error(10047)
+        try:
+            address = ipaddress.ip_address(self._text(a[1], wide))
+        except ValueError:
+            return 0
+        if address.version != (4 if family == 2 else 6):
+            return 0
+        self.mu.mem_write(a[2], address.packed)
+        return 1
+
+    def api_inet_pton(self, a):
+        return self.api_InetPton(a, False)
+
+    def api_InetNtop(self, a, wide):
+        family = a[0] & DWORD
+        if family not in (2, 23):
+            return 0
+        raw = bytes(self.mu.mem_read(a[1], 4 if family == 2 else 16))
+        text = str(ipaddress.ip_address(raw))
+        if len(text) >= a[3] & DWORD:
+            return 0
+        self._store_text(a[2], text, wide)
+        return a[2]
+
+    def api_inet_ntop(self, a):
+        return self.api_InetNtop(a, False)
+
+    def _socket_address(self, address, port):
+        head = struct.pack("<H", 2 if address.version == 4 else 23) + port.to_bytes(2, "big")
+        return head + (address.packed + bytes(8) if address.version == 4 else bytes(4) + address.packed + bytes(4))
+
+    def api_WSAStringToAddress(self, a, wide):
+        family, text = a[1] & DWORD, self._text(a[0], wide)
+        match = re.fullmatch(r"\[(.*)\](?::(\d+))?|([^:]*)(?::(\d+))?" if family == 23 else r"()()([^:]*)(?::(\d+))?", text)
+        address, port = None, 0
+        if match:
+            host = match[1] or match[3] or ""
+            port = int(match[2] or match[4] or 0)
+            if family == 2:
+                address = parse_inet_addr(host)
+        if family == 23:
+            try:
+                address = ipaddress.IPv6Address(match[1] if match and match[1] else text)
+            except ValueError:
+                pass
+        if address is None or port > 0xFFFF:
+            return self._socket_error(10022)
+        blob = self._socket_address(address, port)
+        if self._u32(a[4]) < len(blob):
+            return self._socket_error(10014)
+        self.mu.mem_write(a[3], blob)
+        self._w32(a[4], len(blob))
+        return 0
+
+    def api_gethostname(self, a):
+        if len(HOST) >= a[1] & DWORD:
+            return self._socket_error(10014)
+        self._store_text(a[0], HOST, False)
+        return 0
+
+    def api_gethostbyname(self, a):
+        name = self._text(a[0], False) if a[0] else ""
+        address = self.network.lookup("ws2_32.dll!gethostbyname", name, HOST)
+        block = self._host_result("hostent", 0x200)
+        if not block or address is None or address.version != 4:
+            self.win32.last_error = 11001
+            return 0
+        aliases, addresses, packed, text = block + 0x20, block + 0x28, block + 0x38, block + 0x40
+        self._wp(block, text, aliases)
+        self.mu.mem_write(block + 2 * self.PTR, struct.pack("<HH", 2, 4))
+        self._wp(block + (24 if self.PTR == 8 else 12), addresses)
+        self._wp(addresses, packed)
+        self.mu.mem_write(packed, address.packed)
+        self._store_text(text, (name or HOST)[:255], False)
+        return block
+
+    def _address_list(self, function, a, wide, hints, result, header):
+        node = self._text(a[0], wide) if a[0] else ""
+        service = self._text(a[1], wide) if a[1] else ""
+        flags, family, kind, protocol = struct.unpack("<4i", self.mu.mem_read(hints, 16)) if hints else (0, 0, 0, 0)
+        self._wp(result, 0)
+        if node:
+            address = self.network.lookup("ws2_32.dll!" + function, node, HOST, **({"service": service} if service else {}))
+        else:
+            address = ipaddress.IPv4Address("0.0.0.0" if flags & 1 else "127.0.0.1")
+        if address is not None and family == 23 and address.version == 4:
+            address = ipaddress.IPv6Address(f"::ffff:{address}")
+        if address is None or family == 2 and address.version != 4:
+            return 11001
+        port = int(service) & 0xFFFF if service.isdecimal() else SERVICES.get(service.casefold(), 0)
+        where = self._socket_address(address, port)
+        block = self._heap(header + len(where) + 2 * len(node) + 2)
+        if not block:
+            return 8
+        name = block + header + len(where)
+        self.mu.mem_write(block, bytes(header) + where)
+        self.mu.mem_write(block, struct.pack("<4i", flags, 2 if address.version == 4 else 23, kind or 1, protocol or 6))
+        self._store_text(name, node, wide)
+        self._wp(block + 16, len(where), name if flags & 2 else 0, block + header)
+        self._wp(result, block)
+        return 0
+
+    def api_getaddrinfo(self, a):
+        return self._address_list("getaddrinfo", a, False, a[2], a[3], 16 + 4 * self.PTR)
+
+    def api_GetAddrInfoW(self, a):
+        return self._address_list("GetAddrInfoW", a, True, a[2], a[3], 16 + 4 * self.PTR)
+
+    def api_GetAddrInfoEx(self, a, wide):
+        header = 72 if self.PTR == 8 else 44
+        return self._address_list("GetAddrInfoEx" + "AW"[wide], a, wide, a[4], a[5], header)
+
+    def api_freeaddrinfo(self, a):
+        return 0
+
+    api_FreeAddrInfoW = api_FreeAddrInfoEx = api_FreeAddrInfoExW = api_freeaddrinfo
+
+    def api_DnsQuery_(self, a, wide):
+        self.network.record("dnsapi.dll!DnsQuery_" + "AW"[wide], host=self._text(a[0], wide), record_type=a[1] & 0xFFFF)
+        return 9003  # There is no such name.
+
+    def _crack_url(self, a, wide, numbers):
+        """Fill URL_COMPONENTS. numbers are the values that this library gives the schemes."""
+        url = self._text(a[0], wide, min(a[1] & DWORD or 8192, 8192))
+        match = URL_PARTS.match(url)
+        scheme = match and match[1].lower()
+        if scheme not in numbers:
+            return self.win32.fail(12006)  # The scheme is not known.
+        wide_pointers = self.PTR == 8
+        number, port = (20, 36) if wide_pointers else (12, 24)
+        # Where the pointer and the length of scheme, host, user, password, path and the rest are.
+        fields = (((8, 16), (24, 32), (40, 48), (56, 64), (72, 80), (88, 96)) if wide_pointers else
+                  ((4, 8), (16, 20), (28, 32), (36, 40), (44, 48), (52, 56)))
+        host = match.span(4)
+        if match[4].startswith("["):
+            host = host[0] + 1, host[1] - 1
+        spans = [match.span(1), host, match.span(2), match.span(3), match.span(6), match.span(7)]
+        if not self._u32(a[3] + fields[5][1]):  # Nobody asks for the rest, so it stays with the path.
+            spans[4] = spans[4][0], len(url)
+        fits = True
+        for (pointer, length), (start, end) in zip(fields, spans):
+            buffer, room = self._rp(a[3] + pointer), self._u32(a[3] + length)
+            if not buffer and not room:
+                continue
+            start, end = max(start, 0), max(end, 0)
+            if not buffer:
+                self._wp(a[3] + pointer, a[0] + start * (2 if wide else 1) if end > start else 0)
+            elif room > end - start:
+                self._store_text(buffer, url[start:end], wide)
+            else:
+                fits = False
+                self._w32(a[3] + length, end - start + 1)
+                continue
+            self._w32(a[3] + length, end - start)
+        self._w32(a[3] + number, numbers[scheme])
+        self.mu.mem_write(a[3] + port, struct.pack("<H", int(match[5] or {"ftp": 21, "http": 80, "https": 443}[scheme]) & 0xFFFF))
+        return 1 if fits else self.win32.fail(122)
+
+    def api_InternetCrackUrl(self, a, wide):
+        return self._crack_url(a, wide, {"ftp": 1, "http": 3, "https": 4})
+
+    def api_WinHttpCrackUrl(self, a):
+        return self._crack_url(a, True, {"http": 1, "https": 2})
 
     def api_MulDiv(self, a):
         number, by, divisor = ((value & DWORD ^ 1 << 31) - (1 << 31) for value in a[:3])

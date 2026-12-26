@@ -11,7 +11,7 @@ import ntpath
 import re
 import struct
 
-from unpack_callbacks import Callbacks, SERVICES_KEY
+from unpack_callbacks import Callbacks
 from unpack_start import split_command_line, Start
 import unpack_win32io
 from unpack_waits import CYCLES_PER_MS
@@ -500,18 +500,48 @@ class Desktop(Callbacks):
         return self._open_key(a[0], self._text(a[1], wide) if a[1] else "", a[2], True)
 
     def api_RegDeleteValue(self, a, wide):
-        values = self.registry.get(self.reg_handles.get(a[0]), {})
-        return 2 if values.pop(self._text(a[1], wide).lower() if a[1] else "", None) is None else 0
+        return 0 if self._delete_value(a[0], self._text(a[1], wide) if a[1] else "") else 2
 
-    def api_RegDeleteKey(self, a, wide):
-        root = self.key_names.get(a[0]) or ROOTS.get(a[0] & DWORD, "")
-        key = self._norm_reg_key("\\".join((root, self._text(a[1], wide) if a[1] else "")))
+    def _delete_value(self, key, name):
+        if self.registry.get(self.reg_handles.get(key), {}).pop(name.lower(), None) is None:
+            return False
+        self.win32.registry_actions(self.key_names[key], "delete", name, "", True)
+        return True
+
+    def _delete_key(self, path, recursive=False, keep=False):
+        key = self._norm_reg_key(path)
+        if not key:
+            return 5
         found = [name for name in self.registry if name == key or name.startswith(key + "\\")]
+        if not recursive and any(name != key for name in found):
+            return 5
         for name in found:
-            del self.registry[name]
+            if keep and name == key:
+                self.registry[name].clear()
+            else:
+                del self.registry[name]
+        if found:
+            self.win32.registry_actions(path, "delete", "", "", True, all_values=True, recursive=recursive)
         return 0 if found else 2
 
-    api_RegDeleteKeyEx = api_RegDeleteTree = api_RegDeleteKey
+    def api_RegDeleteKey(self, a, wide, recursive=False):
+        root = self.key_names.get(a[0]) or ROOTS.get(a[0] & DWORD)
+        if not root or not a[1] and not recursive:
+            return 6 if not root else 87
+        subkey = self._text(a[1], wide).strip("\\") if a[1] else ""
+        return self._delete_key("\\".join(filter(None, (root, subkey))), recursive, keep=recursive and not subkey)
+
+    api_RegDeleteKeyEx = api_RegDeleteKey
+
+    def api_RegDeleteTree(self, a, wide):
+        return self.api_RegDeleteKey(a[:2], wide, True)
+
+    api_SHDeleteKey = api_RegDeleteTree
+
+    def nt_DeleteKey(self, a):
+        if a[0] not in self.reg_handles:
+            return 0xC0000008  # STATUS_INVALID_HANDLE
+        return {0: 0, 2: 0xC000017C, 5: 0xC0000121}[self._delete_key(self.key_names[a[0]])]
 
     def api_RegQueryInfoKey(self, a, wide):
         for pointer in (a[2], *a[4:10]):  # Subkeys and values are not listed, so there seem to be none.
@@ -529,8 +559,13 @@ class Desktop(Callbacks):
     def _set_value(self, key, name, kind, address, size, wide):
         if key not in self.reg_handles:
             return 6
+        path = self.reg_handles[key]
+        if path not in self.registry and not any(other.startswith(path + "\\") for other in self.registry):
+            return 1018  # ERROR_KEY_DELETED
         kind, data = kind & DWORD, self._bytes(address, min(size & DWORD, 1 << 20))
-        self.registry[self.reg_handles[key]][name.lower()] = kind, data
+        if not self._hold(len(data)):
+            return 8  # ERROR_NOT_ENOUGH_MEMORY
+        self.registry.setdefault(path, {})[name.lower()] = kind, data
         if kind in (1, 2, 7):
             shown = data.decode("utf-16le" if wide else "latin-1", "replace").rstrip("\0").replace("\0", " | ")[:1024]
         else:
@@ -539,9 +574,15 @@ class Desktop(Callbacks):
         return 0
 
     def _note_registry(self, key, name, shown):
-        service = name.casefold() == "imagepath" and key.casefold().startswith(SERVICES_KEY.casefold())
-        if service or key.casefold().endswith(("\\currentversion\\run", "\\currentversion\\runonce")):
-            self.win32.note_started(self._expand(shown), service=service, run="scheduled")
+        self._note_registrations(self.win32.registry_actions(key, "create", name, self._expand(shown), True))
+        self._show_value(key, name, shown)
+
+    def _note_registrations(self, actions):
+        """Remember what a registry value or a service sets to run later, tied to that registration."""
+        for command, run, service, registration, folder in actions:
+            self.win32.note_started(command, service=service, cwd=folder, run=run, registration=registration)
+
+    def _show_value(self, key, name, shown):
         if len(self.registry_written) < MAX_VALUES:
             self.registry_written.append({"key": key, "name": name, "value": shown})
 
@@ -587,7 +628,7 @@ class Desktop(Callbacks):
         found.update((f"{SYSTEM_DIR}\\{name}", 0x4A000) for name in (*SYSTEM_PROGRAMS, *self._system_files()))
         found.update((f"{USER_HOME}\\{name}", 0x2C1A) for name in USER_FILES)
         found.update((item["path"], len(item["data"])) for item in self.win32.disk.values())
-        found[self.win32.program] = len(self.data)
+        found[self.win32.own_file["path"]] = len(self.data)
         return {path.casefold(): (path, size) for path, size in found.items()}
 
     def _attributes(self, path):

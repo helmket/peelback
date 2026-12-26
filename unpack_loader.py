@@ -32,6 +32,8 @@ from unpack_wincrypt import Aes, Rc4, crypt_guest, hash_guest
 DWORD = 0xFFFFFFFF
 STUB_BASE = 0x400000
 MAX_CHILD_MEMORY = 96 * 1024 * 1024
+MIN_WRITTEN_CODE = 32  # Changed bytes of a program image.
+SAME_START = 16  # Bytes at the start of new code that may equal the code it replaces.
 MAX_CAPTURED = 24
 MAX_LOCAL_DLLS, MAX_LOCAL_IMAGES = 8, 64 << 20
 MAX_REGISTRY_STATE = 1 << 20
@@ -1028,10 +1030,9 @@ class Decoders:
             return 0xC000025F
         packed = b"".join(guest_chunks(self.mu, a[3], min(a[4] & DWORD, MAX_DECOMPRESSED)))
         try:
-            plain = decompress(packed, min(a[2] & DWORD, MAX_DECOMPRESSED) + 0x1000 * (decompress is lznt1))
+            plain = decompress(packed, min(a[2] & DWORD, MAX_DECOMPRESSED))
         except ValueError:
             return 0xC0000242
-        plain = plain[:a[2] & DWORD]
         self.mu.mem_write(a[1], plain)
         if a[5]:
             self._w32(a[5], len(plain))
@@ -1821,7 +1822,8 @@ class DroppedFiles(Pipes):
         key = self.win32.full_path(source).casefold()
         target = self.win32.full_path(target)
         destination = target.casefold()
-        if not self._can_remove_file(key):
+        own = self.win32.is_program(key) and destination != key  # Windows lets a running program rename its file.
+        if not own and not self._can_remove_file(key):
             return 0
         if destination != key and destination in self.win32.disk:
             if not replace:
@@ -1831,6 +1833,9 @@ class DroppedFiles(Pipes):
             self._unlink_file(destination)
         elif self.win32.is_program(target) or destination in self.win32.directories:
             return self.win32.fail(5)
+        if own:
+            self.win32.move_program(target)
+            return 1
         item = self.win32.remove_path(key)
         item["path"] = target
         if key != destination:
@@ -1916,6 +1921,9 @@ class DroppedFiles(Pipes):
         command = self._text(a[0], False, 1024)
         if self.win32.removed_program(split_command_line(command)[0]):
             return 2
+        file, _ = self.win32.resolve_process(command)
+        if self.win32.bad_executable(file):
+            return 11
         self._launch(command)
         return 33
 
@@ -1926,10 +1934,11 @@ class DroppedFiles(Pipes):
         if self.win32.removed_program(application, folder):
             return self.win32.fail(2)
         command = f'"{file}" {parameters}' if " " in file and file[0] != '"' else f"{file} {parameters}"
-        if process_out:
-            known, _ = self.win32.resolve_process(f'"{application}"', cwd=folder, fallback=self._system_process_file)
-            if known:
-                application = known["path"]
+        known, _ = self.win32.resolve_process(f'"{application}"', cwd=folder, fallback=self._system_process_file)
+        if self.win32.bad_executable(known):
+            return self.win32.fail(193)
+        if process_out and known:
+            application = known["path"]
         if process_out and ntpath.splitext(application)[1].casefold() in (".exe", ".com", ".bat", ".cmd"):
             process, thread, _ = self._start_child(command, application, False, cwd)
             if not process:
@@ -1941,7 +1950,9 @@ class DroppedFiles(Pipes):
         return 1
 
     def api_ShellExecute(self, a, wide):
-        return 42 if self._shell_execute(a[2], a[3], a[4], wide) else 2
+        if self._shell_execute(a[2], a[3], a[4], wide):
+            return 42
+        return 11 if self.win32.last_error == 193 else 2
 
     def api_ShellExecuteEx(self, a, wide):
         info = a[0]
@@ -1970,6 +1981,7 @@ class Child:
         self.first_thread = {"entry": entry, "suspend_count": 0, "started": True, "apcs": []}
         self.launch = None  # The command line and the program that run once a suspended process is resumed.
         self.waited = False
+        self.original = bytes(image or b"")  # What is at the base before the sample writes there.
         if image:
             self.regions[base] = bytearray(image)
         if peb:
@@ -2026,6 +2038,9 @@ class Child:
         return True
 
 
+APC_QUEUED = "APC queued"
+
+
 class ChildProcesses:
     """Processes the sample starts or opens. Their memory is recorded and never executed."""
 
@@ -2067,9 +2082,12 @@ class ChildProcesses:
         return self._object("process", child=child), self._child_thread_handle(child, child.first_thread)
 
     def _child_start(self, child, address, how="remote thread"):
+        """Keep what is at an address where code starts. A call queued to a running thread may never start."""
+        certain = how != APC_QUEUED
         self.log.append(f"{child.name}: {how} at {address:#x}")
-        child.code_started = True
-        child.starts.append(address)
+        if certain:
+            child.code_started = True
+            child.starts.append(address)
         base = child._find(address)
         if base is None or not (child.written or child.shared or any(
                 isinstance(target, tuple) and target[0] is child for *_, target in self.captured)):
@@ -2077,6 +2095,7 @@ class ChildProcesses:
         size = len(child.regions[base])
         snapshot = Block(base, size, contents=child.read(base, size), start=address)
         for origin, place, blob, run in self._child_payloads(child, snapshot):
+            run = run if certain or not run else "uncertain"
             index = self._child_copy(child, place, blob, origin)
             if index is not None:
                 old_origin, old_place, old_blob, target = self.captured[index]
@@ -2103,6 +2122,9 @@ class ChildProcesses:
         process, thread, child = self._start_child(command, application, bool(a[5] & 4), cwd, environment)
         if child is None:
             return 0
+        flags, stdin = (0x3C, 0x50) if self.PTR == 8 else (0x2C, 0x38)
+        if a[8] and self._u32(a[8] + flags) & 0x100:  # STARTF_USESTDHANDLES
+            self._give_input(self._rp(a[8] + stdin), child.name)
         if a[9]:
             self._wp(a[9], process, thread)
             self._w32(a[9] + 2 * self.PTR, child.pid, child.pid + 4)
@@ -2129,6 +2151,9 @@ class ChildProcesses:
         file, command = self.win32.resolve_process(command, application, fallback=self._system_process_file)
         if file is None:
             self.win32.fail(2)
+            return 0, 0, None
+        if self.win32.bad_executable(file):
+            self.win32.fail(193)
             return 0, 0, None
         name = ntpath.basename(file["path"])
         if file["data"] is not None:
@@ -2160,7 +2185,9 @@ class ChildProcesses:
         for folder, names in ((unpack_win32io.SYSTEM_DIR, SYSTEM_PROGRAMS), (unpack_win32io.WINDOWS_DIR, WINDOWS_FILES)):
             for name in names:
                 candidate = ntpath.join(folder, name)
-                if name.endswith(".exe") and (full == candidate.casefold() or path.casefold() == name.casefold()):
+                # A bare name is also found in the folder of PowerShell, which is on the PATH.
+                if name.endswith(".exe") and (full == candidate.casefold() or
+                                              path.casefold() == ntpath.basename(name).casefold()):
                     if not self.win32.path_removed(candidate):
                         return {"path": candidate, "data": None}
         return None
@@ -2538,12 +2565,16 @@ class ChildProcesses:
             return False
         if not thread["started"]:
             thread["apcs"].append(routine)
+        else:  # A thread that runs takes the call only when it waits alertably.
+            self._child_start(self._child(handle), routine, APC_QUEUED)
         return True
 
     def api_QueueUserAPC(self, a):
         if self._child(a[1]):
             return int(self._queue_child_apc(a[1], a[0]))
         return int(self.own_QueueApc(a[1], a[0], [a[2]]))
+
+    api_QueueUserAPC2 = api_QueueUserAPC
 
     def nt_QueueApcThread(self, a):
         queued = self._queue_child_apc(a[0], a[1]) if self._child(a[0]) else self.own_QueueApc(a[0], a[1], list(a[2:5]))
@@ -2653,6 +2684,8 @@ class ChildProcesses:
             view["pages"].sync()
             self._close_mapping(view["mapping"])
         del child.regions[base]
+        if base == child.base:
+            child.original = b""  # What the sample puts there now is all its own.
         return True
 
     def nt_UnmapViewOfSection(self, a):
@@ -2679,15 +2712,16 @@ class ChildProcesses:
             current_files.setdefault(path, []).append(data)
             current = hashlib.sha256(data).hexdigest() if launches else None
             attached = []
-            for launch in launches:
-                if launch.run == "scheduled" and not self.win32.scheduled_version(launch):
+            for recorded in launches:
+                launch = self.win32.reported_launch(recorded)
+                if launch is None:
                     continue
                 version = launch.path.casefold(), launch.program_digest
                 if version == (path, current):
                     attached.append(launch)
                 else:
                     earlier_launches.setdefault(version, []).append(launch)
-            if attached or data and (launches or data != file.get("known")):
+            if attached or data and data != file.get("known"):
                 files.append({**file, "launches": attached})
         for version, data in self.win32.file_versions.items():
             launches = earlier_launches.get(version, [])
@@ -2698,15 +2732,16 @@ class ChildProcesses:
     def started_files(self):
         """The launches of dropped files in execution order, ready for JSON."""
         launches = (launch for file in (*self.win32.deleted_files, *self.win32.disk.values())
-                    for launch in file.get("launches", ()) if launch.run != "scheduled" or self.win32.scheduled_version(launch))
+                    for recorded in file.get("launches", ()) if (launch := self.win32.reported_launch(recorded)) is not None)
         return [vars(launch) for launch in sorted(launches, key=lambda launch: launch.order)]
 
     def behavior(self):
         """What the sample did to other processes and to the disk, for the report."""
-        unfollowed = dict.fromkeys(line for line, _ in self.win32.unresolved_launches[:16])
+        unfollowed = self.win32.starts_not_followed()
         for file in (*self.win32.deleted_files, *self.win32.disk.values()):
             for launch in file.get("launches", ()):
-                if launch.run == "scheduled" and not self.win32.scheduled_version(launch):
+                if (launch.run == "scheduled" and self.win32.registration_live(launch.registration)
+                        and not self.win32.scheduled_version(launch)):
                     unfollowed.setdefault(launch.command, None)
         found = {
             "commands": self.commands,
@@ -2743,8 +2778,7 @@ class ChildProcesses:
 
     def collect_children(self):
         """Payloads that left the process, as (origin, address or file name, bytes, whether it was started or scheduled)."""
-        for pages in list(self.section_pages.values()):
-            pages.sync()
+        self.sync_sections()
         payloads = [self._resolve_copy(item) for item in self.captured]
         for child in self.children.values():
             child.written |= bool(child.shared)
@@ -2752,6 +2786,7 @@ class ChildProcesses:
                 continue
             for base in child.regions:
                 payloads.extend(self._live_child_payloads(child, base))
+        payloads += [(f"piped into {program}", f"{program}.stdin", data, None) for program, data in self.piped_inputs()]
         return payloads + [(WRITTEN_TO + file["path"], ntpath.basename(file["path"]), bytes(file["data"]),
                             max((launch.run for launch in file.get("launches", ())), key=RUN_RANK.get, default=None))
                            for file in self._changed_files()]
@@ -2782,8 +2817,27 @@ class ChildProcesses:
                 yield f"process image in {child.name}", address, blob, run
             else:
                 yield f"memory of {child.name}", address, blob, run
-        if not found and base != child.base and (starts or base <= child.entry < base + len(data)):
+        if found:
+            return
+        if base == child.base:
+            yield from self._written_over_image(child, data, starts)
+        elif starts or base <= child.entry < base + len(data):
             yield f"code injected into {child.name}", starts[0] if starts else child.entry, data.rstrip(b"\0"), True if starts else None
+
+    def _written_over_image(self, child, data, starts):
+        """Code written into the program of a process, from the first changed byte to the last."""
+        original = child.original[:len(data)].ljust(len(data), b"\0")
+        changes = (int.from_bytes(data, "little") ^ int.from_bytes(original, "little")).to_bytes(len(data), "little")
+        first, end = len(data) - len(changes.lstrip(b"\0")), len(changes.rstrip(b"\0"))
+        if end - first - changes.count(0, first, end) < MIN_WRITTEN_CODE:
+            return  # A hook or a changed value is no program.
+        # New code can begin with the same bytes as the old one.
+        first = min([first, *(start - child.base for start in (*starts, *child.starts, child.entry)
+                              if 0 < child.base + first - start < SAME_START and start >= child.base)])
+        address = child.base + first
+        started = next((start for start in (*starts, *child.starts) if address <= start < child.base + end), None)
+        run = None if started is None else True if started == address else "uncertain"
+        yield f"code injected into {child.name}", address, data[first:end], run
 
     def _keep_child_payloads(self, payloads):
         used = sum(len(item[2]) for item in self.captured)

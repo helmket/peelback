@@ -413,11 +413,21 @@ test('a program that is only set to run later is not called started', () => {
   assert.match(engine.describeResult(doc,{checks:[]}).messages.join(' '),/It sets one to run later\./);
 });
 
+test('a reservation about the final result is shown with it', () => {
+  const final_result_note = 'The program with the strongest evidence was not kept.';
+  const doc = {format:'pe',final_result:{layer:1,path:'b.exe',status:'inspected'},final_result_note,
+    layers:[{id:0,parent:null},{id:1,parent:0,depth:1,executable:true}]};
+  assert.ok(engine.describeResult(doc,{checks:[{kind:'Innermost program',path:'b.exe',state:'Match'}]}).messages.includes(final_result_note));
+  assert.ok(engine.describeResult({format:'pe',final_result_note},{checks:[]}).messages.includes(final_result_note));
+  assert.deepEqual(engine.describeResult({format:'pe',resources:{left_out:['Too many.',5]}},{checks:[]}).messages.slice(-1),['Too many.']);
+  assert.deepEqual(engine.references({network:{path:'network.json',retained:false}}),[]);
+});
+
 test('behavior from the emulator is listed and malformed records are ignored', () => {
   const facts = engine.behaviorFacts({backends:[null,{backend:'vmpunpack'},{anti_checks:['IsDebuggerPresent'],restarts:['a.exe -x'],behavior:{
     commands:['cmd /c x'],starts_not_followed:['s.Run a'],processes:[{name:'explorer.exe',memory_written:true},{name:'child.exe'}],files_written:[{path:'C:\\a'}],
     registry_written:[{key:'HKCU\\Run',name:'x',value:'a.exe'}]}}]});
-  assert.deepEqual(facts,[['Started','cmd /c x'],['Script start not followed','s.Run a'],['Ran again as','a.exe -x'],['Wrote into another process','explorer.exe'],['Wrote a file','C:\\a'],
+  assert.deepEqual(facts,[['Start command','cmd /c x'],['Script start not followed','s.Run a'],['Ran again as','a.exe -x'],['Wrote into another process','explorer.exe'],['Wrote a file','C:\\a'],
     ['Set a registry value','HKCU\\Run\\x = a.exe'],
     ['Made checks that can reveal analysis','IsDebuggerPresent']]);
   assert.deepEqual(engine.behaviorFacts({backends:'bad'}),[]);

@@ -143,6 +143,8 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
                 return result
             rc[tid] = struct.unpack_from("<I", image, cur)[0]
             cur += 4
+    if heap_sizes & 0x40:  # The uncompressed form can have 4 more bytes here.
+        cur += 4
 
     def coded(bits, tids):
         return 4 if max((rc.get(t, 0) for t in tids), default=0) >= (1 << (16 - bits)) else 2
@@ -270,7 +272,7 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
                             plain = _inflate(raw_res) if packed else raw_res
                             if plain is not None and extracted_bytes + len(plain) <= limit:
                                 out_name = rname[len("costura."):-len(".compressed") if packed else None]
-                                safe = _sanitize_name(out_name)
+                                safe = f"{i:03d}-{_sanitize_name(out_name)}"
                                 cdir = stage / "dotnet" / "costura"
                                 cdir.mkdir(parents=True, exist_ok=True)
                                 (cdir / safe).write_bytes(plain)

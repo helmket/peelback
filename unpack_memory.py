@@ -26,6 +26,12 @@ DWORD = 0xFFFFFFFF
 MAX_BLOCKS = 4096
 MAX_GUEST_MEMORY = 512 << 20
 MAX_KEPT_BLOCK, MAX_KEPT = 8 << 20, 64 << 20
+# Where the models keep what the program gave them or made them create, on the object itself, the window model and crypto.
+STORES = ("objects", "registry", "reg_handles", "key_names", "named_objects", "pipes", "pipe_reads", "more_tls", "services",
+          "threads", "main_thread", "windows", "classes", "once_contexts", "timer_calls", "tls_cleanup")
+WINDOW_STORES = ("classes", "atoms", "atom_names", "windows", "queue", "timers")
+ENTRY_SIZE = 64  # What one entry costs the host besides its text or bytes.
+MEASURE_AFTER = 16 << 20
 
 
 def _up(value, step=PAGE):
@@ -79,6 +85,7 @@ class SectionPages:
 class VirtualMemory:
     MAX_COMMIT, MAX_RESERVE = 0x10000000, 1 << 30
     USER_END = 0x7FFF0000  # Addresses from here on belong to Windows.
+    held = unmeasured = next_measure = 0  # Bytes in the stores when last measured, and added since.
 
     def _init_memory(self):
         self.allocations, self.reserved, self.watched_blocks = [], [], {}
@@ -86,6 +93,11 @@ class VirtualMemory:
         self.section_pages = WeakValueDictionary()
         self.mu._peelback_views = self.views = {}  # Keep host pages alive as long as Unicorn can address them.
         self._map_unchecked, self.mu.mem_map = self.mu.mem_map, self._guest_map
+
+    def sync_sections(self):
+        """Bring the files up to date with what the program wrote through its views of them."""
+        for pages in list(self.section_pages.values()):
+            pages.sync()
 
     def _memory_available(self, size):
         return self._memory_usage() + size <= MAX_GUEST_MEMORY
@@ -101,7 +113,39 @@ class VirtualMemory:
         modules = sum(len(item.get("raw_bytes", b"")) for item in getattr(self, "dll_modules", {}).values())
         children = sum(len(data) for child in getattr(self, "children", {}).values() for data in child.regions.values())
         initial = len(getattr(self, "initial", b""))
-        return regions + sections + sum(files.values()) + modules + children + initial
+        return regions + sections + sum(files.values()) + modules + children + initial + self.held + self.unmeasured
+
+    def _measure_stores(self):
+        """Count what the models hold for the program. Files, sections and processes are counted by themselves."""
+        ui, crypto = getattr(self, "ui", None), getattr(self, "crypto", None)
+        pending = [getattr(self, name, None) for name in STORES]
+        pending += [getattr(ui, name, None) for name in WINDOW_STORES]
+        pending.append(getattr(crypto, "objects", None))
+        seen, total, entries = set(), 0, len(getattr(getattr(self, "win32", None), "files", ()))
+        while pending:
+            value = pending.pop()
+            if isinstance(value, (bytes, bytearray, str)):
+                total += len(value)
+            elif isinstance(value, (dict, list, tuple, set)):
+                if id(value) not in seen:
+                    seen.add(id(value))
+                    entries += len(value)
+                    pending.extend(value)
+                    if isinstance(value, dict):
+                        pending.extend(value.values())
+            elif hasattr(value, "text"):  # A window.
+                pending.append(value.text)
+        self.held, self.unmeasured = total + ENTRY_SIZE * entries, 0
+        return entries
+
+    def _hold(self, count):
+        """Ask before keeping this many more bytes of the program on the host. The one limit for every store."""
+        if self.unmeasured + count >= MEASURE_AFTER:
+            self._measure_stores()
+        if not self._memory_available(count):
+            return False
+        self.unmeasured += count
+        return True
 
     def _guest_map(self, address, size, *args):
         if any(start < address + size and address < end for start, end in self.reserved):
@@ -406,31 +450,41 @@ class VirtualMemory:
         end = min([end, *(start for start, _ in self.reserved if start > page)])
         return base, first, end - page, COMMIT, protect, kind
 
-    def _memory_information(self, address):
+    def _child_region(self, child, address):
+        """_region for another process, of which only what the sample allocated or wrote is known."""
+        page = address & -PAGE
+        base = child._find(page)
+        if base is None:
+            following = min((start for start in child.regions if start > page), default=self.USER_END)
+            return 0, 0, min(following, self.USER_END) - page, FREE, NO_ACCESS, 0
+        size = _up(base + len(child.regions[base])) - page
+        return base, 0x40, size, COMMIT, 0x40, 0x1000000 if base == child.base else PRIVATE
+
+    def _memory_information(self, address, child=None):
         """MEMORY_BASIC_INFORMATION."""
-        base, first, size, state, protect, kind = self._region(address)
+        base, first, size, state, protect, kind = self._region(address) if child is None else self._child_region(child, address)
         return struct.pack("<7I" if self.PTR == 4 else "<QQIIQIIII", address & -PAGE, base, first,
                            *((size, state, protect, kind) if self.PTR == 4 else (0, size, state, protect, kind, 0)))
 
-    def api_VirtualQuery(self, a):
+    def api_VirtualQuery(self, a, child=None):
         size = 28 if self.PTR == 4 else 48
         if a[0] >= self.USER_END:
             return self.win32.fail(87)
         if a[2] < size:
             return self.win32.fail(24)
-        self.mu.mem_write(a[1], self._memory_information(a[0]))
+        self.mu.mem_write(a[1], self._memory_information(a[0], child))
         return size
 
     def nt_QueryVirtualMemory(self, a):
         if a[2] & DWORD:
             return None
-        size = self.api_VirtualQuery([a[1], a[3], a[4]])
+        size = self.api_VirtualQueryEx([a[0], a[1], a[3], a[4]])
         if size and a[5]:
             self._wp(a[5], size)
         return 0 if size else 0xC000000D if a[1] >= self.USER_END else 0xC0000004
 
     def api_VirtualQueryEx(self, a):
-        return self.api_VirtualQuery(a[1:])
+        return self.api_VirtualQuery(a[1:], self._child(a[0]))
 
     def _usable(self, address, size, write=False, patch_code=False):
         """Whether every page of a range has the needed access."""

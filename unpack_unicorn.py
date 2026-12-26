@@ -1535,11 +1535,14 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
 
     turn_end = [None]  # When the current export of a DLL has to make room for the next one.
 
+    def limit():
+        return min(deadline, turn_end[0] or deadline)
+
     def remaining():
-        return min(deadline, env.settle or deadline, turn_end[0] or deadline) - time.monotonic()
+        return min(limit(), env.settle or deadline) - time.monotonic()
 
     def expired():
-        return env.ended == "time" or remaining() <= 0
+        return env.ended in ("time", "settled") or remaining() <= 0
 
     def emulate(cur, count=0):
         left = remaining()
@@ -1547,7 +1550,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             mu.emu_start(cur, 0, timeout=max(1, int(left * 1_000_000)), count=count)
             if not mu.query(UC_QUERY_TIMEOUT):
                 return True
-        env.ended = "time"
+        env.ended = env._out_of_time(limit())
         return False
 
     def in_trap(pc):
@@ -1653,8 +1656,12 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             resumed = frame_dispatch(rec_va, ctx_va, ctx, scratch)
         if resumed is None and env.top_filter:
             mu.mem_write(scratch + 0x570, struct.pack("<QQ", rec_va, ctx_va))
-            if call_guest(env.top_filter, [scratch + 0x570], scratch, link_ctx=ctx) & 0xFFFFFFFF == 0xFFFFFFFF:
+            answer = call_guest(env.top_filter, [scratch + 0x570], scratch, link_ctx=ctx) & 0xFFFFFFFF
+            if answer == 0xFFFFFFFF:
                 resumed = seh.load_context(mu, ctx_va)
+            elif answer == 1:  # EXCEPTION_EXECUTE_HANDLER ends the process with the code of the exception.
+                env._quit(code)
+                return False
         if resumed is None:
             env.log.append(f"Unhandled exception {code:#x} at {struct.unpack_from('<Q', record, 0x10)[0]:#x}")
             return False
@@ -1813,8 +1820,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
                     return
             if expired():
                 return
-            t["exit_code"] = mu.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF
-            t["done"] = True
+            if not t["done"]:  # ExitThread has said its own code.
+                t.update(done=True, exit_code=mu.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF)
             env.log.append(f"Thread {t['tid']} finished -> exit={t['exit_code']:#x}")
         finally:
             t["running"] = False
@@ -1852,11 +1859,13 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
                 wakes = [tick for t in others for tick in env._wakes(t["wait"])] + (env._wakes(wait) if wait else [])
                 if wakes:
                     env._advance(min(wakes))
-                elif not env.unblock(others, wait):
-                    if wait and any(env.objects.get(handle, {}).get("kind") == "mutex" for handle in wait["handles"]):
-                        env.ended = "waiting"
-                        return None
-                    return 0 if wait else None
+                elif (free := env._unblock([t["wait"] for t in others] + ([wait] if wait else []))) is None:
+                    env.stopped = True
+                    return None
+                elif free is wait:
+                    return 0
+                else:
+                    free["thread"].update(wait=None, result=0)
             for t in ready:
                 alone = len(others) == 1 and (wait is None or any(env._thread_of(h) is t for h in wait["handles"]))
                 run_worker_thread(t, 0 if alone else TURN_INSTRUCTIONS)
@@ -1908,7 +1917,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             result = run_threads(wait)
             if result is not None:
                 mu.reg_write(UC_X86_REG_RAX, result)
-            return None if env.ended in ("time", "waiting") else mu.reg_read(UC_X86_REG_RIP)
+            return None if env.ended in ("time", "settled", "waiting") else mu.reg_read(UC_X86_REG_RIP)
 
         try:
             if env.pending_seh is not None:
@@ -1952,6 +1961,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             cur = nxt
             if cur == env.return_sentinel:
                 env.ended = "returned"
+                if program:
+                    env.main_thread.update(done=True, exit_code=mu.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF)
                 break
         # A process lives on until its last thread ends, unless it asked to exit.
         if program and not env.process_exited and env.oep is None:
@@ -1960,8 +1971,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         note_end()
 
     def note_end():
-        if expired():
-            env.ended = "time"
+        if env.ended != "exit" and expired():
+            env.ended = env._out_of_time(limit())
         elif env.ended == "returned" and any(not t["done"] and not t["suspended"] for t in env.threads.values()):
             env.ended = "waiting"
 
@@ -1972,7 +1983,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
                         for address, args in env._bind_local_imports(env.base, env.size, env.imports)]
         for calls in (callbacks, program):
             if calls is program:
-                env._watch_sections(env.stack_base + env.stack_size - 0x4000)
+                env._watch_sections(env.stack_base + env.stack_size - 0x4000, callbacks)
             for label, rva, arguments in calls:
                 address = pe.image_base + rva
                 if expired() or env.process_exited or not any(mu.mem_read(address, 16)):  # Empty: its code is not unpacked yet.

@@ -18,6 +18,7 @@ class Pipes:
     def _init_pipes(self):
         self.pipes = {}
         self.pipe_reads = {}
+        self.pipe_inputs = []  # The pipe, the side that writes and the program, for each program that got one as input.
 
     def _new_pipe(self, joined):
         return {"data": (bytearray(), bytearray()), "closed": [False, False], "notify": 0,
@@ -57,6 +58,17 @@ class Pipes:
             if target is pipe and reading == side:
                 self._finished(args[4], 0, STATUS_CANCELLED)
         self._complete_reads(pipe, side)
+
+    def _give_input(self, handle, program):
+        """A started program gets this pipe as its standard input, and holds it when the sample closes its own handle."""
+        end = self.objects.get(handle, {})
+        if end.get("kind") == "pipe":
+            self.objects[self._handle()] = end
+            self.pipe_inputs.append((end["pipe"], 1 - end["side"], program))
+
+    def piped_inputs(self):
+        """What waits for started programs, as (program, bytes). They are not run, so they read nothing of it."""
+        return [(program, bytes(pipe["data"][writer])) for pipe, writer, program in self.pipe_inputs if pipe["data"][writer]]
 
     def api_CreatePipe(self, a):
         pipe = self._new_pipe(True)
@@ -191,6 +203,9 @@ class Pipes:
         pipe, side = end["pipe"], end["side"]
         if pipe["closed"][1 - side] or len(pipe["data"][side]) + count > MAX_WAITING:
             return self.win32.fail(NO_DATA)
+        hold = getattr(self, "_hold", None)  # The emulators have one budget for all they keep.
+        if hold and not hold(count):
+            return self.win32.fail(8)
         pipe["data"][side].extend(self._bytes(a[1], count))
         self._complete_reads(pipe, side)
         if a[3]:

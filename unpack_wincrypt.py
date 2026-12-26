@@ -13,6 +13,8 @@ HASHES = {0x8003: "md5", 0x8004: "sha1", 0x800C: "sha256", 0x800D: "sha384", 0x8
 AES_BITS = {0x660E: 128, 0x660F: 192, 0x6610: 256}
 RC4 = 0x6801
 NTE_BAD_UID, NTE_BAD_KEY, NTE_BAD_ALGID, NTE_BAD_DATA = 0x80090001, 0x80090003, 0x80090008, 0x80090005
+CRYPT_NO_SALT = 0x10
+KP_IV, KP_MODE, MODE_CBC, MODE_ECB = 1, 4, 1, 2
 
 
 class Rc4:
@@ -87,7 +89,7 @@ class Aes:
     block = 16
 
     def __init__(self, key):
-        self.iv, self.mode = bytes(16), 1  # CRYPT_MODE_CBC
+        self.iv, self.mode = bytes(16), MODE_CBC
         words = [list(key[i:i + 4]) for i in range(0, len(key), 4)]
         size, constant = len(words), 1
         self.rounds = size + 6
@@ -160,7 +162,7 @@ class Aes:
                 check_deadline()
                 chunk = data[start:start + HOST_CHUNK]
                 plain = self._decrypt_blocks(chunk)
-                if self.mode != 2:  # CRYPT_MODE_ECB
+                if self.mode != MODE_ECB:
                     before, self.chain = self.chain + chunk[:-16], chunk[-16:]
                     plain = (int.from_bytes(plain, "little") ^ int.from_bytes(before, "little")).to_bytes(len(chunk), "little")
                 out += plain
@@ -170,7 +172,7 @@ class Aes:
             if not start & 0xFFF:
                 check_deadline()
             block = data[start:start + 16]
-            if self.mode == 2:
+            if self.mode == MODE_ECB:
                 out += self._encrypt_block(block)
             else:
                 self.chain = self._encrypt_block(bytes(a ^ b for a, b in zip(block, self.chain)))
@@ -212,13 +214,15 @@ class CryptoApi:
         ("CryptDeriveKey", 5), ("CryptImportKey", 6), ("CryptDestroyKey", 1), ("CryptSetKeyParam", 4),
         ("CryptDecrypt", 6), ("CryptEncrypt", 7), ("CryptGenRandom", 3))}
 
-    def __init__(self, mu, pointer_size, win32, read_text):
+    def __init__(self, mu, pointer_size, win32, read_text, note):
         self.mu, self.pointer_size, self.win32, self.read_text = mu, pointer_size, win32, read_text
-        self.objects = {}
+        self.note = note  # Says in the run's log what is not modeled.
+        self.objects, self.made = {}, 0
         self.used = {}
 
     def _new(self, value, pointer):
-        handle = 0x00580000 + 0x10 * (len(self.objects) + 1)
+        self.made += 1
+        handle = 0x00580000 + 0x10 * self.made
         self.objects[handle] = value
         self.mu.mem_write(pointer, handle.to_bytes(self.pointer_size, "little"))
         return 1
@@ -234,14 +238,17 @@ class CryptoApi:
         if name not in self.NAMES:
             return None
         self.used[name] = self.used.get(name, 0) + 1
-        return getattr(self, "_" + name.rstrip("AW") if name.startswith("CryptAcquire") else "_" + name)(a)
+        if name.startswith("CryptAcquire"):
+            return self._CryptAcquireContext(a, name.endswith("W"))
+        return getattr(self, "_" + name)(a)
 
-    def _CryptAcquireContext(self, a):
-        provider = self.read_text(a[2]) if a[2] else ""
+    def _CryptAcquireContext(self, a, wide):
+        provider = self.read_text(a[2], wide) if a[2] else ""
         # The Base provider derives 40-bit keys padded with zero salt. Later providers default to 128 bits.
         return self._new({"base": "Base Cryptographic Provider" in provider}, a[0])
 
     def _CryptReleaseContext(self, a):
+        self.objects.pop(a[0], None)
         return 1
 
     _CryptDestroyKey = _CryptDestroyHash = _CryptReleaseContext
@@ -286,7 +293,8 @@ class CryptoApi:
         if a[2] not in self.objects:
             return self.win32.fail(6)
         size = (a[3] >> 16 & 0xFFFF) // 8 or AES_BITS.get(algorithm, 40 if base else 128) // 8
-        return self._key(algorithm, derive_key(self.objects[a[2]].digest(), algorithm, size), a[4], base)
+        salted = base and not a[3] & CRYPT_NO_SALT
+        return self._key(algorithm, derive_key(self.objects[a[2]].digest(), algorithm, size), a[4], salted)
 
     def _CryptImportKey(self, a):
         blob = self._read(a[1], min(a[2] & DWORD, 4096))
@@ -298,11 +306,15 @@ class CryptoApi:
     def _CryptSetKeyParam(self, a):
         key = self.objects.get(a[0])
         if isinstance(key, Aes):
-            if a[1] == 1:
+            if a[1] == KP_IV:
                 key.iv = self._read(a[2], 16)
                 key.reset()
-            elif a[1] == 4:
-                key.mode = self._long(a[2])
+            elif a[1] == KP_MODE:
+                mode = self._long(a[2])
+                if mode not in (MODE_CBC, MODE_ECB):
+                    self.note(f"CryptSetKeyParam: cipher mode {mode} is not modeled")
+                    return self.win32.fail(NTE_BAD_DATA)
+                key.mode = mode
         return 1 if key is not None else self.win32.fail(6)
 
     def _CryptDecrypt(self, a):

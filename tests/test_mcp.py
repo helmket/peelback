@@ -13,6 +13,8 @@ import time
 import unittest
 import zipfile
 
+from review.mcp_server import _strings
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "review" / "mcp_server.py"
@@ -23,9 +25,11 @@ def make_zip(extra=None, mismatch=None, final_path="data.bin"):
     report = {"format": "pe", "status": "decoded", "input": {"name": "a.exe"},
               "layers": [{"id": 3, "name": "a.exe", "format": "pe", "status": "decoded",
                           "run": "started", "path": "data.bin", "pe_report": "pe/3/report.json"}],
-              "final_result": {"path": final_path, "layer": 3}, "packer_candidates": [{"family": "FSG"}],
+              "final_result": {"path": final_path, "layer": 3, "status": "partial", "not_emulated": True},
+              "still_packed": True, "packer_candidates": [{"family": "FSG"}],
+              "final_result_note": "A better program was not kept.",
               "warnings": ["x" * 19994 + "🙂" + "é" * 1000 + "\udce9"],
-              "backends": [{"behavior": {"commands": ["sample command"]}}]}
+              "backends": [{"behavior": {"commands": ["sample command"]}, "restarts": ["a.exe -x"]}]}
     report_bytes = json.dumps(report).encode()
     files = {"report.json": report_bytes, "summary.md": b"summary\n", "data.bin": sample, "rebuilt.exe": b"MZrebuilt",
              "utf8.txt": "aé🙂中Z".encode(), "le.txt": b"\xff\xfe" + "aé🙂中Z".encode("utf-16le"),
@@ -179,8 +183,11 @@ class MCPTests(unittest.TestCase):
         folder = Path(summary["folder"])
         self.assertEqual(folder.parent, Path(self.temp.name).resolve() / ".peelback" / "results")
         self.assertEqual(summary["packers"], ["FSG"])
-        self.assertEqual(summary["behavior"]["commands"], ["sample command"])
+        self.assertEqual((summary["behavior"]["commands"], summary["behavior"]["restarts"]), (["sample command"], ["a.exe -x"]))
+        self.assertEqual(summary["final_result_note"], "A better program was not kept.")
         self.assertTrue(summary["final"]["loader_started"])
+        self.assertTrue(summary["still_packed"])
+        self.assertEqual((summary["final"]["status"], summary["final"]["not_emulated"]), ("partial", True))
         self.assertEqual(summary["final"]["path"], str(folder / "data.bin"))
         if os.name != "nt":
             self.assertEqual((folder / "pe" / "3").stat().st_mode & 0o777, 0o700)
@@ -212,6 +219,16 @@ class MCPTests(unittest.TestCase):
         strings = self.value("read_file", view="strings", **params)["content"]
         self.assertIn({"offset": 9, "text": "Wide", "encoding": "utf-16le"}, strings)
         self.assertIn({"offset": 19, "text": "écho", "encoding": "utf-16le"}, strings)
+
+    def test_each_string_is_one_hit(self):
+        cases = [(b"", "utf-16le", ["Hello"]), (b"", "utf-16be", ["Hello"]), (b"\0\0", "utf-16le", ["Hello", "World"]),
+                 (b"\x0b", "utf-16le", ["Hello"]), (b"", "utf-16le", ["Café ouvert"]), (b"\xfe\xff", "utf-16be", ["Hello"]),
+                 (b"\xfe\xff", "utf-16be", ["中文測試"])]
+        for prefix, encoding, words in cases:
+            with self.subTest(prefix=prefix, encoding=encoding, words=words):
+                data = prefix + "".join(word + "\0" for word in words).encode(encoding)
+                expected = [(data.index(word.encode(encoding)), word, encoding) for word in words]
+                self.assertEqual([(hit["offset"], hit["text"], hit["encoding"]) for hit in _strings(data, 0)], expected)
 
     def test_path_rejections(self):
         link = zipfile.ZipInfo("link")

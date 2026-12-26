@@ -6,7 +6,7 @@ import re
 import struct
 import zlib
 
-from unpack_formats import (ARCHIVE_FORMATS, CONTAINER_GUIDANCE, MEI_MAGIC, FormatError, asar_files, detect_format,
+from unpack_formats import (ARCHIVE_FORMATS, CONTAINER_GUIDANCE, MEI_MAGIC, FormatError, Notes, asar_files, detect_format,
                             find_archive, is_asar, pyinstaller_cookie)
 
 
@@ -27,25 +27,26 @@ class Members:
     """Saves what a wrapper contains. A member that cannot be saved costs a warning and never the report."""
 
     def __init__(self, label, folder, warnings, limit, files):
-        self.label, self.folder, self.warnings, self.limit, self.files = label, folder, warnings, limit, files
-        self.items, self.total, self.used = [], 0, set()
-
-    def warn(self, text):
-        if self.warnings is not None and text not in self.warnings:
-            self.warnings.append(text)
+        self.label, self.folder, self.limit, self.files = label, folder, limit, files
+        self.items, self.total, self.used, self.limited, self.lost = [], 0, set(), False, False
+        self.notes = Notes(label, warnings)
+        self.warn = self.notes.append
 
     def _place(self, name, suffix):
         """A path that no other member uses. Different names can become the same one, or name a folder of another."""
         path = _safe_relpath(name)
-        path = path.with_name(path.name + suffix)
-        folders = {str(parent).lower() + "/" for parent in path.parents if parent.name}
-        key = str(path).lower()
+        base = path.name
+        path = path.with_name(base + suffix)
         number = len(self.items)
-        while len(key) > MAX_MEMBER_PATH or {key, key + "/", *(folder[:-1] for folder in folders)} & self.used:
-            path, number = Path(f"{number:04d}-{_safe_relpath(name).name}{suffix}"), number + 1
+        while True:
             key, folders = str(path).lower(), set()
-        self.used |= {key, *folders}
-        return path
+            # The length comes first: listing the folders of a path takes quadratic time when a name has thousands.
+            if len(key) <= MAX_MEMBER_PATH:
+                folders = {str(parent).lower() + "/" for parent in path.parents if parent.name}
+                if not {key, key + "/", *(folder[:-1] for folder in folders)} & self.used:
+                    self.used |= {key, *folders}
+                    return path
+            path, number = Path(f"{number:04d}-{base}{suffix}"), number + 1
 
     def add(self, name, blob, declared=None, ended=True, **details):
         """Save one member. False when nothing more fits.
@@ -53,18 +54,16 @@ class Members:
         A member that is not as long as declared, or whose stream ended early, is kept and marked as incomplete.
         """
         if len(self.items) >= self.files:
-            self.warn(f"{self.label} file limit reached. The remaining members were not extracted.")
-            return False
+            return self.leave_out(f"{self.label} file limit reached. The remaining members were not extracted.")
         if self.total + len(blob) > self.limit:
-            self.warn(f"{self.label} output byte limit reached. The remaining members were not extracted.")
-            return False
+            return self.leave_out(f"{self.label} output byte limit reached. The remaining members were not extracted.")
         incomplete = not ended or declared is not None and len(blob) != declared
         path = self._place(name, ".incomplete" if incomplete else "")
         try:
             (self.folder / path).parent.mkdir(parents=True, exist_ok=True)
             (self.folder / path).write_bytes(blob)
         except OSError as exc:
-            self.warn(f"{self.label} member could not be saved: {exc.strerror}")
+            self.skip(f"{self.label} member could not be saved: {exc.strerror}")
             return True
         self.total += len(blob)
         if incomplete:
@@ -74,12 +73,25 @@ class Members:
                            "sha256": sha256(blob).hexdigest()})
         return True
 
+    def skip(self, text):
+        """Note a member that the archive holds and the output does not."""
+        self.lost = True
+        self.warn(text)
+
+    def leave_out(self, text):
+        self.limited = True
+        self.warn(text)
+        return False
+
     def outside(self, count):
         if count:
-            self.warn(f"{self.label} members that lie outside the archive were not extracted: {count}")
+            self.skip(f"{self.label} members that lie outside the archive were not extracted: {count}")
 
     def report(self, kind, **details):
-        return {"format": kind, **details, "extracted_count": len(self.items), "total_bytes": self.total, "items": self.items}
+        self.notes.close()
+        return {"format": kind, **details, **({"limit_reached": True} if self.limited else {}),
+                **({"members_lost": True} if self.lost else {}),
+                "extracted_count": len(self.items), "total_bytes": self.total, "items": self.items}
 
 
 def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
@@ -111,11 +123,11 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
     saving = True
     while cur < toc_end:
         if cur + 18 > toc_end:
-            members.warn("PyInstaller table of contents ends before the last entry header.")
+            members.skip("PyInstaller table of contents ends before the last entry header.")
             break
         entry_len, dpos, dlen, ulen, cflag, tcode = struct.unpack_from(">IIIIBB", data, cur)
         if entry_len < 18 or cur + entry_len > toc_end or cflag not in (0, 1):
-            members.warn("PyInstaller table of contents contains an invalid entry.")
+            members.skip("PyInstaller table of contents contains an invalid entry.")
             break
         raw_name = data[cur + 18:cur + entry_len].split(b"\x00", 1)[0].decode("utf-8", "replace")
         cur += entry_len
@@ -135,7 +147,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
             members.warn(f"PyInstaller dependency {raw_name} is stored outside this CArchive.")
             continue
         if ulen > remaining or not cflag and dlen > remaining:
-            members.warn(f"Skipped PyInstaller member over output limit: {raw_name}")
+            members.leave_out(f"Skipped PyInstaller member over output limit: {raw_name}")
             continue
         raw_blob = memoryview(data)[archive_start + dpos:archive_start + dpos + dlen]
         ended = True
@@ -144,7 +156,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
                 dec = zlib.decompressobj()
                 blob = dec.decompress(raw_blob, remaining + 1)
             except zlib.error:
-                members.warn(f"Skipped corrupt PyInstaller entry {raw_name}")
+                members.skip(f"Skipped corrupt PyInstaller entry {raw_name}")
                 continue
             ended = dec.eof and not dec.unused_data
         else:

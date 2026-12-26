@@ -15,7 +15,7 @@ from unpack_waits import DWORD, WAIT_TIMEOUT, Waits
 MAX_CALLBACK_WAIT = 30_000  # Milliseconds that waiting for the callbacks of a thread pool object takes at most.
 SERVICE_STOPPED, SERVICE_RUNNING = 1, 4
 SERVICES_KEY = "HKLM\\System\\CurrentControlSet\\Services\\"
-NOT_A_SERVICE, NO_SUCH_SERVICE = 1063, 1060
+NOT_A_SERVICE, NO_SUCH_SERVICE, SERVICE_EXISTS, SERVICE_DISABLED = 1063, 1060, 1073, 1058
 
 
 class Callbacks(Waits):
@@ -43,14 +43,48 @@ class Callbacks(Waits):
         self._delay_thread(target, wait)
         return target
 
+    def _cancel_later(self, handle):
+        """Take back a callback that is not due yet, so that nothing runs which Windows would not run."""
+        thread = self.objects.get(handle, {}).get("thread")
+        wait = thread and thread.get("wait")
+        if (wait and thread is not self._this_thread() and thread["context"] is None and
+                not (wait["until"] is not None and self.win32.clock() >= wait["until"] or
+                     any(self._signaled(item, thread) for item in wait["handles"]))):
+            self.api_TerminateThread((handle, 0))
+
     def api_QueueUserWorkItem(self, a):
         return 1 if self._new_thread(a[0], [a[1]]) else 0
 
     def api_CreateTimerQueueTimer(self, a):
         thread = self._start_later(0, a[2], [a[3], 1], a[4])
+        if thread:
+            self.objects[thread]["queue"] = a[1]
         if a[0]:
             self._wp(a[0], thread)
         return 1 if thread else 0
+
+    def api_DeleteTimerQueueTimer(self, a):
+        self._cancel_later(a[1])
+        self._set_event(a[2], True)
+        return 1
+
+    def api_DeleteTimerQueueEx(self, a):
+        for handle in [handle for handle, item in self.objects.items() if a[0] and item.get("queue") == a[0]]:
+            self._cancel_later(handle)
+        if len(a) > 1:
+            self._set_event(a[1], True)
+        return 1
+
+    def api_DeleteTimerQueue(self, a):
+        return self.api_DeleteTimerQueueEx(a[:1])
+
+    def api_UnregisterWait(self, a):
+        self._cancel_later(a[0])
+        return 1
+
+    def api_UnregisterWaitEx(self, a):
+        self._set_event(a[1], True)
+        return self.api_UnregisterWait(a)
 
     def api_RegisterWaitForSingleObject(self, a):
         thread = self._start_later(a[1], a[2], [a[3], 0], a[4], timeout_value=1 if a[4] & DWORD != DWORD else 0)
@@ -82,14 +116,29 @@ class Callbacks(Waits):
     def api_TrySubmitThreadpoolCallback(self, a):
         return 1 if self._new_thread(a[0], [0x10, a[1]]) else 0
 
+    def _cancel_pool(self, a):
+        for thread in self.objects.get(a[0], {}).get("threads", ()):
+            self._cancel_later(thread)
+        return 0
+
+    # A timer or a wait that is closed before it is due does not call back. Submitted work still runs.
+    api_CloseThreadpoolTimer = api_CloseThreadpoolWait = _cancel_pool
+    api_TpReleaseTimer = api_TpReleaseWait = _cancel_pool
+
     def api_SetThreadpoolTimer(self, a):
+        self._cancel_pool(a)  # A new time replaces the old one, and none cancels it.
         return self._submit(a[0], 0, max(self._due(a[1]) - self.win32.clock(), 0)) if a[1] else 0
 
     def api_SetThreadpoolWait(self, a):
         limit = max(self._due(a[2]) - self.win32.clock(), 0) if a[2] else DWORD
+        self._cancel_pool(a)
         return self._submit(a[0], a[1], limit) if a[1] else 0
 
+    api_SetThreadpoolTimerEx, api_SetThreadpoolWaitEx = api_SetThreadpoolTimer, api_SetThreadpoolWait
+
     def api_WaitForThreadpoolWorkCallbacks(self, a):
+        if a[1] & DWORD:  # fCancelPendingCallbacks
+            self._cancel_pool(a)
         threads = self.objects.get(a[0], {}).get("threads", ())
         return self._wait(threads, True, MAX_CALLBACK_WAIT) if threads else self.api_SwitchToThread(a)
 
@@ -113,6 +162,18 @@ class Callbacks(Waits):
 
     def api_RtlRegisterWait(self, a):
         return 0 if self.api_RegisterWaitForSingleObject(a) else 0xC0000017
+
+    def api_RtlDeleteTimer(self, a):
+        self.api_DeleteTimerQueueTimer(a)
+        return 0
+
+    def api_RtlDeregisterWait(self, a):
+        self.api_UnregisterWait(a)
+        return 0
+
+    def api_RtlDeregisterWaitEx(self, a):
+        self.api_UnregisterWaitEx(a)
+        return 0
 
     def api_RtlCreateTimer(self, a):
         return 0 if self.api_CreateTimerQueueTimer((a[1], a[0], *a[2:])) else 0xC0000017
@@ -161,21 +222,49 @@ class Callbacks(Waits):
 
     def api_CreateService(self, a, wide):
         name, command = self._text(a[1], wide, 256), self._text(a[7], wide)
-        self._note_registry(SERVICES_KEY + name, "ImagePath", command)
-        self.services[name.casefold()] = {"command": command, "state": SERVICE_STOPPED}
-        return self._object("service", name=name.casefold())
+        key = name.casefold()
+        if key in self.services:
+            return self.win32.fail(SERVICE_EXISTS)
+        self._show_value(SERVICES_KEY + name, "ImagePath", command)
+        self.services[key] = {"name": key, "command": command, "state": SERVICE_STOPPED}
+        self._register_service(key, "create", command, a[5] & DWORD)
+        return self._object("service", service=self.services[key])
+
+    def _register_service(self, name, verb, command, start):
+        commands = ((self._expand(command), ""),) if command else None
+        startup = None if start == DWORD else self.win32.service_startup(str(start))
+        self._note_registrations(self.win32.registration_actions(("service", name), verb, commands, True, enabled=startup, force=True))
 
     def api_OpenService(self, a, wide):
-        name = self._text(a[1], wide, 256).casefold()
-        return self._object("service", name=name) if name in self.services else self.win32.fail(NO_SUCH_SERVICE)
+        service = self.services.get(self._text(a[1], wide, 256).casefold())
+        return self._object("service", service=service) if service else self.win32.fail(NO_SUCH_SERVICE)
 
     def _service(self, handle):
-        return self.services.get(self.objects.get(handle, {}).get("name"))
+        return self.objects.get(handle, {}).get("service")
+
+    def api_ChangeServiceConfig(self, a, wide):
+        service, command = self._service(a[0]), self._text(a[4], wide) if a[4] else ""
+        if service is None:
+            return self.win32.fail(6)
+        service["command"] = command or service["command"]
+        self._register_service(service["name"], "update", command, a[2] & DWORD)
+        return 1
+
+    def api_DeleteService(self, a):
+        service = self._service(a[0])
+        if service is None:
+            return self.win32.fail(6)
+        if self.services.get(service["name"]) is service:
+            del self.services[service["name"]]
+            self.win32.registration_actions(("service", service["name"]), "delete", None, True)
+        return 1
 
     def api_StartService(self, a, wide):
         service = self._service(a[0])
         if service is None:
             return self.win32.fail(6)
+        if self.win32.registrations.get(("service", service["name"]), (0, (), True))[2] is False:
+            return self.win32.fail(SERVICE_DISABLED)
         service["state"] = SERVICE_RUNNING
         self._launch(service["command"], service=True)
         return 1

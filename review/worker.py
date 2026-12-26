@@ -17,6 +17,9 @@ import tempfile
 import time
 from zipfile import ZipFile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from unpack_triage import render_summary_markdown
+
 
 LIMIT = 128 * 1024 * 1024
 JOB_TIMEOUT = 110
@@ -87,54 +90,101 @@ def cancelled(jobs, job_id):
     return (jobs / "cancel" / job_id).exists()
 
 
-def limited_result(bundle, output, files, input_name):
-    """Keep a small report and the primary result when the complete result cannot be sent."""
-    doc = json.loads((output / "report.json").read_text(encoding="utf-8"))
-    result = {"format": doc.get("format", "unknown"), "input": doc.get("input") or {"name": input_name},
-              "status": "partial", "transport_limited": True, "analysis_status": doc.get("status")}
+def mark_left_out(node, base, left_out):
+    """Mark each reference in a report to a file that is not sent, and keep everything else as it was.
+
+    base is the folder that the paths of this part of the report start from: that of the report itself, of one
+    backend for what it dumped and wrote, and of one wrapper for its members.
+    """
+    if isinstance(node, list):
+        for item in node:
+            mark_left_out(item, base, left_out)
+        return
+    if not isinstance(node, dict):
+        return
+    for key in ("pe_report", "report"):
+        if isinstance(node.get(key), str) and base + node[key] in left_out:
+            del node[key]
+    if isinstance(node.get("path"), str) and base + node["path"] in left_out:
+        node["retained"] = False
+    for key, value in node.items():
+        if key == "backends" and isinstance(value, list):
+            for record in value:
+                folder = f"{base}backends/{record['backend']}/"
+                mark_left_out(record.get("dumped_payloads"), folder, left_out)
+                for item in record.get("artifacts") or ():
+                    if folder + item["name"] in left_out:
+                        item["retained"] = False
+        elif key == "wrappers" and isinstance(value, dict):
+            for kind, wrapper in value.items():
+                mark_left_out(wrapper.get("items"), f"{base}wrappers/{kind}/", left_out)
+                if isinstance(wrapper.get("path"), str) and base + wrapper["path"] in left_out:
+                    wrapper["retained"] = False
+        else:
+            mark_left_out(value, base, left_out)
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":")).encode()
+
+
+def limited_reports(output, files, kept, nested):
+    """The reports for a result with only the kept files, by path, and the size of everything together."""
+    left_out = files.keys() - {*kept, "report.json", "integrity.json"}
+    docs = {}
+    for relative in ["report.json", *(path for path in kept if path in nested)]:
+        report = json.loads((output / relative).read_text(encoding="utf-8"))
+        mark_left_out(report, relative[:relative.rfind("/") + 1], left_out)
+        if relative == "report.json":
+            report["transport_limited"] = True
+            report["warnings"] = [f"Worker output limit: {len(left_out)} files were left out.", *(report.get("warnings") or [])]
+        docs[relative] = report
+    reports = {relative: compact(report) for relative, report in docs.items()}
+    if "summary.md" in kept:
+        reports["summary.md"] = render_summary_markdown(docs["report.json"], docs.get).encode("utf-8", "backslashreplace")
     index = {"format": "integrity-v1", "input": {"name": "Output folder"}, "artifacts": []}
-    kept = set()
-    for key in ("final_result", "rebuilt_pe", "analysis_image", "section_map", "extraction"):
-        item = doc.get(key) or {}
-        relative = item.get("path")
-        if relative not in files or relative == "report.json" or len(kept) + 2 >= MAX_FILES:
-            continue
-        if relative not in kept and sum(files[path] for path in kept | {relative}) > LIMIT - min(LIMIT // 2, 64 * 1024):
-            continue
-        result[key] = dict(item)
-        kept.add(relative)
-    if "rebuilt_pe" in result and doc.get("sections_without_file_data"):
-        result["sections_without_file_data"] = doc["sections_without_file_data"]
-    if final := result.get("final_result"):
-        layers = doc.get("layers") or []
-        prior = next((layer for layer in layers if layer["id"] == final.get("layer")), {})
-        result["layers"] = [{key: prior[key] for key in ("name", "depth", "origin", "run", "launch_uncertain") if key in prior}]
-        result["layers"][0].update(id=0, parent=None)
-        for key in ("analysis_layer", "uncertain_layer"):
-            final.pop(key, None)
-        final["layer"] = 0
-    result["warnings"] = [f"Worker output limit: {len(files.keys() - kept - {'report.json', 'integrity.json'})} files and "
-                          "the full analysis report were left out."]
-    report = json.dumps(result, separators=(",", ":")).encode()
-    for relative in sorted(kept):
-        path = output / relative
-        with path.open("rb") as stream:
-            digest = sha256()
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        index["artifacts"].append({"path": relative, "size": files[relative], "sha256": digest.hexdigest()})
-    index["artifacts"].append({"path": "report.json", "size": len(report), "sha256": sha256(report).hexdigest()})
-    manifest = json.dumps(index, separators=(",", ":")).encode()
-    if sum(files[path] for path in kept) + len(report) + len(manifest) > LIMIT:
-        report = json.dumps({"format": result["format"], "input": {"name": input_name},
-                             "status": "partial", "transport_limited": True,
-                             "warnings": ["Worker output limit: all artifacts and the full analysis report were left out."]}).encode()
-        kept.clear()
-        manifest = b""
-    bundle.writestr("report.json", report)
-    if manifest:
-        bundle.writestr("integrity.json", manifest)
-    for relative in sorted(kept):
+    for relative in sorted({*kept, "report.json"}):
+        if relative in reports:
+            size, digest = len(reports[relative]), sha256(reports[relative])
+        else:
+            size, digest = files[relative], sha256()
+            with (output / relative).open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+        index["artifacts"].append({"path": relative, "size": size, "sha256": digest.hexdigest()})
+    reports["integrity.json"] = compact(index)
+    return reports, sum(item["size"] for item in index["artifacts"]) + len(reports["integrity.json"])
+
+
+def limited_result(bundle, output, files, input_name):
+    """Send the reports as they are and the files that fit, the primary results first."""
+    doc = json.loads((output / "report.json").read_text(encoding="utf-8"))
+    layers = doc.get("layers") or []
+    primary = [(doc.get(key) or {}).get("path")
+               for key in ("final_result", "rebuilt_pe", "analysis_image", "section_map", "extraction")]
+    nested = [layer.get("pe_report") for layer in layers]
+    wanted = [path for path in dict.fromkeys(
+        [*primary, *nested, "summary.md", *(layer.get("path") for layer in layers), *sorted(files)])
+        if path in files and path not in ("report.json", "integrity.json")]
+    room = LIMIT - len(compact(doc))
+    while True:
+        kept, total = [], 0
+        for relative in wanted:
+            if len(kept) + 2 < MAX_FILES and total + files[relative] <= room:
+                kept.append(relative)
+                total += files[relative]
+        reports, size = limited_reports(output, files, kept, nested)
+        if size <= LIMIT:
+            break
+        if room <= 0:
+            kept, reports = [], {"report.json": compact({
+                "format": doc.get("format", "unknown"), "input": {"name": input_name}, "status": "partial", "transport_limited": True,
+                "warnings": ["Worker output limit: all artifacts and the full analysis report were left out."]})}
+            break
+        room -= max(size - LIMIT, LIMIT >> 10)  # The index and the marks take room too.
+    for relative, data in reports.items():
+        bundle.writestr(relative, data)
+    for relative in sorted(set(kept) - reports.keys()):
         bundle.write(output / relative, relative)
 
 

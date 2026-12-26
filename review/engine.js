@@ -92,7 +92,8 @@ function reviewEngine() {
     for (const item of list(report.items)) {
       if (item?.report) refs.push({kind: 'Child report', path: item.report, child: true, obj: item});
     }
-    if (report.network?.path) refs.push({kind: 'Network log', path: report.network.path, log: true, obj: report.network});
+    const log = report.network;
+    if (log?.path && log.retained !== false) refs.push({kind: 'Network log', path: log.path, log: true, obj: log});
     return refs;
   }
 
@@ -202,6 +203,7 @@ function reviewEngine() {
     const said = [];
     const code = emulation?.exit_code;
     if (emulation?.ended === 'time') said.push('The program was still running at the time limit, so its later steps are unknown.');
+    if (emulation?.ended === 'settled') said.push('Peelback stopped the program a few seconds after it released a payload, so its later steps are unknown.');
     if (emulation?.ended === 'crash') said.push('The program crashed there, so its later steps are unknown.');
     if (emulation?.ended === 'waiting') said.push('The program ended up waiting for input or for another program.');
     if (emulation?.ended === 'exit' && code) {
@@ -232,8 +234,7 @@ function reviewEngine() {
   function describeResult(doc, item) {
     const gaps = list(doc.sections_without_file_data);
     const missing = gaps.length;
-    const partial = missing > 0 || (doc.transport_limited ? doc.analysis_status : doc.status) === 'partial' ||
-      doc.extraction?.status === 'partial';
+    const partial = missing > 0 || doc.status === 'partial' || doc.extraction?.status === 'partial';
     const final = doc.final_result;
     const own = list(doc.layers)[final?.layer];
     const analyzed = list(doc.layers)[final?.analysis_layer ?? final?.layer];
@@ -337,6 +338,9 @@ function reviewEngine() {
       if (final.entry_unknown) messages.push(packedStart);
       messages.push(final.dll ? 'It is a DLL, so it runs inside another program and does not start by itself.' :
         'Whether it runs on Windows is still unknown.');
+    } else if (final?.retained === false) {
+      heading = 'Output limit exceeded';
+      messages.push('Peelback reached a program inside this file, but it did not fit in the output limit.');
     } else if (doc.rebuild_omitted) {
       heading = 'Rebuild exceeded the output limit';
       messages.push('Peelback analyzed the program, but the rebuild did not fit within the output limit.');
@@ -442,6 +446,7 @@ function reviewEngine() {
         partial ? 'Some contents could not be recovered. Open Files to see what was saved.' :
         'Open Files to preview or save individual files.');
     }
+    if (typeof doc.final_result_note === 'string') messages.push(doc.final_result_note);
     // Layers that were not opened elsewhere on the way to the program on offer.
     if (heading !== 'Nesting limit reached' && list(doc.layers).some(layer => layer?.depth_limit)) {
       messages.push('Some programs have more inside that was not opened because of the nesting limit. ' +
@@ -456,6 +461,7 @@ function reviewEngine() {
     if (doc.rebuild_incomplete) messages.push('The emulator did not finish rebuilding the program.');
     const omittedOverlay = (output?.[0] === 'Innermost program' ? final : doc.rebuilt_pe)?.appended_omitted;
     if (omittedOverlay) messages.push('The rebuilt file is missing ' + omittedOverlay + ' appended bytes because of the output limit.');
+    messages.push(...list(doc.resources?.left_out).filter(note => typeof note === 'string'));
     if (doc.transport_limited) messages.push('The full results exceeded the output limit. This report lists the results that fit.');
     if (list(item.warnings ?? doc.warnings).some(w => /output limit|payloads than Peelback keeps/.test(w))) {
       messages.push('Some files or data did not fit. See Warnings for what was left out.');
@@ -511,7 +517,7 @@ function reviewEngine() {
     const facts = [];
     for (const backend of list(doc.backends)) {
       const seen = backend?.behavior ?? {};
-      for (const command of list(seen.commands)) facts.push(['Started',String(command)]);
+      for (const command of list(seen.commands)) facts.push(['Start command',String(command)]);
       for (const command of list(seen.starts_not_followed)) facts.push(['Script start not followed',String(command)]);
       for (const command of list(backend?.restarts)) facts.push(['Ran again as',String(command)]);
       for (const process of list(seen.processes)) {

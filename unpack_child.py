@@ -13,10 +13,12 @@ import time
 
 from unpack_carve import is_itself
 from unpack_formats import FormatError
+import unpack_network
 from unpack_oep import NothingUnpacked
 from unpack_start import Launch
 import unpack_unicorn
-from unpack_unicorn_ext import ATOMIC_DIR, BackendLog, MAX_DUMPS, atomic_write, merge_payload_record, payload_rank
+from unpack_unicorn_ext import (ATOMIC_DIR, BackendLog, MAX_DUMPS, atomic_write, lost_record, merge_payload_record,
+                                payload_rank, strongest_lost)
 
 GRACE = 15  # Seconds after the emulation time for saving payloads and rebuilding imports.
 MAX_RUNS, SHORTEST_RUN = 4, 5
@@ -59,6 +61,9 @@ def _gather(best, chosen, runs, data):
                 sources[item["sha256"]] = (source, number)
     ranked = sorted(known.values(), key=payload_rank, reverse=True)
     kept, omitted = ranked[:2 * MAX_DUMPS], ranked[2 * MAX_DUMPS:]
+    lost = strongest_lost([*best.get("lost_payloads", ()), *filter(None, map(lost_record, omitted))])
+    if lost:
+        best["lost_payloads"] = lost
     for item in omitted:
         if item["sha256"] not in sources:
             (chosen / item["path"]).unlink(missing_ok=True)
@@ -147,11 +152,52 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
     return _finish(best, chosen, destination, data, commands, runs, errors)
 
 
+def _merge_evidence(details, runs):
+    """Keep what any of the runs could not keep or model, not only what the best one says."""
+    all_details = [run for _, run in runs]
+    lost = strongest_lost(item for run in all_details for item in run.get("lost_payloads", ()))
+    if lost:
+        details["lost_payloads"] = lost
+    # The runs repeat each other, so their sum would count a payload several times.
+    left_out = max(run.get("payloads_left_out", 0) for run in all_details)
+    if left_out:
+        details["payloads_left_out"] = left_out
+    for name in ("anti_checks", "model_errors", "unimplemented_apis"):
+        found = [run[name] for run in all_details if run.get(name)]
+        if found and isinstance(found[0], dict):
+            details[name] = {key: max(other[key] for other in found if key in other) for items in found for key in items}
+        elif found:
+            merged = details[name] = []
+            for item in (item for items in found for item in items):
+                if item not in merged:
+                    merged.append(item)
+
+
+def _merge_network(runs, chosen, artifacts):
+    """Put the network records of all runs into the folder of the best one."""
+    logs = []
+    for folder, _ in runs:
+        try:
+            logs.append(json.loads((folder / "network.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass  # A run that ended early wrote none.
+    if not logs:
+        return
+    try:
+        chosen.mkdir(parents=True, exist_ok=True)
+        record = unpack_network.write_merged(chosen, logs)
+    except OSError:
+        return  # The record of the best run stays.
+    artifacts[:] = [item for item in artifacts if item["name"] != record["name"]] + [record]
+
+
 def _finish(best, chosen, destination, data, commands, runs, errors):
     details = best.details if isinstance(best, NothingUnpacked) else best[4]
     if errors:
         details["emulator_error"] = "; ".join(dict.fromkeys(errors))
     if len(runs) > 1:
+        _merge_evidence(details, runs)
+        _merge_network(runs, chosen, [] if isinstance(best, NothingUnpacked) else best[3])
         details.update(behavior=_merge([run for _, run in runs]), restarts=commands[1:])
         if not isinstance(best, NothingUnpacked):
             _gather(details, chosen, runs, data)
@@ -210,6 +256,8 @@ def _read_run(folder, data, ending):
                   "oep": saved.get("oep") if image else None,
                   "artifacts": [item for item in saved.get("artifacts", ()) if (folder / item["name"]).is_file()]}
     details = record["details"]
+    if saved is not None and saved.get("lost_payloads"):
+        details["lost_payloads"] = saved["lost_payloads"]
     if "dumped_payloads" in details:
         details["dumped_payloads"] = present(details["dumped_payloads"])
     if saved is not None and not saved.get("carving_complete"):
