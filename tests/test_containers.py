@@ -348,6 +348,10 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual(lost, [])
         empty = b"PK\5\6" + bytes(18)
         self.assertEqual(list(archive_members(empty + much, "zip", 1 << 20, None, [])), [("data-behind-the-archive.bin", much)])
+        for chance in (bytes(range(1, 19)), bytes(40)):
+            self.assertEqual(list(archive_members(packed.getvalue() + much + b"PK\5\6" + chance + program, "zip", 1 << 20, None, notes := [])),
+                             [*listed, ("data-behind-the-archive.bin", much + b"PK\5\6" + chance + program)])
+            self.assertEqual(len(notes), 1)
         for comment in (b"PK\5\6", b"PK\5\6" + bytes(range(1, 19))):
             data = empty[:-2] + struct.pack("<H", len(comment)) + comment + much + b"PK\5\6" + much
             self.assertEqual(list(archive_members(data, "zip", 1 << 20, None, [])),

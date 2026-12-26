@@ -2230,18 +2230,22 @@ class LayerWalker:
                     choices[key] = item
             return sorted(choices.values(), key=lambda item: item["id"])
 
-        def contains_program(item):
-            """The outermost programs in it, by digest. Copies next to other files are analyzed on their own."""
+        def contains_program(item, deep=False):
+            """The outermost programs in it by digest, or with deep also the programs inside those."""
             pending, checked, programs = [item], set(), set()
             while pending:
                 child = pending.pop()
                 key = original(child)["id"]
                 if runs(child):
                     programs.add(original(child)["sha256"])
-                elif key not in checked:
+                if key not in checked and (deep or not runs(child)):
                     checked.add(key)
                     pending.extend(children.get(key, ()))
             return programs
+
+        def furthest(items):
+            """Of copies of one program, the one that most came out of. They can lie next to different files."""
+            return max(items, key=lambda item: len(contains_program(item, deep=True)))
 
         def undecided(layer, programs):
             return (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
@@ -2287,7 +2291,7 @@ class LayerWalker:
                                 original(item).get("reason") == NOT_ANALYZED]
                     inside = branches
                 programs = set().union(*map(contains_program, branches))
-                following = inside[0] if len(inside) == 1 else branches[0] if len(programs) == 1 else None
+                following = inside[0] if len(inside) == 1 else furthest(branches) if len(programs) == 1 else None
                 if following is None and branches:
                     several = undecided(layer, programs)
             else:
@@ -2326,7 +2330,7 @@ class LayerWalker:
                     archives = []
                 programs = set().union(*map(contains_program, archives))
                 if following is None and archives and (len(archives) == 1 or len(programs) == 1):
-                    following = archives[0]
+                    following = furthest(archives)
                 if following is None and not inside and selected.get("origin") != REPACKED:
                     # A loader that only writes an archive still carries the programs in it.
                     stored = unique(item for item in children.get(layer["id"], ()) if item["format"] in ARCHIVE_FORMATS

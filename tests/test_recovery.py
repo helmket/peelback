@@ -633,6 +633,14 @@ class LayerTests(unittest.TestCase):
         for layer in walker.layers[:3]:
             del layer["executable"]
         self.assertEqual((walker.final_result()["layer"], walker.final_note), (3, None))
+        # A copy that lies next to other files can release a program that the first one does not.
+        copies = (1, "inspected", {"sha256": "copy"}), (2, "payload-extracted", {"sha256": "copy"})
+        for kind, extra in (("zip", {}), ("pe", {"origin": "file in the PyInstaller archive"})):
+            walker = self.walker((None, "inspected", {"format": kind}), *[(0, "decoded", {"format": "zip", **extra})] * 2, *copies,
+                                 (4, "inspected", {"run": "started"}))
+            for layer in walker.layers[kind == "pe":3]:
+                del layer["executable"]
+            self.assertEqual((walker.final_result()["layer"], walker.final_note), (5, None), kind)
 
     def test_a_bundled_library_alone_is_not_the_main_program(self):
         walker = self.walker((None, "decoded", {"format": "dotnet-bundle"}), (0, "extracted", {"dll": True}))

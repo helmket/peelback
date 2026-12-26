@@ -76,7 +76,7 @@ HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 
 
 def zip_end(data):
-    """Find the end record, even when its signature also appears in the comment or a lot of data follows."""
+    """Find the end record, even when its signature also appears in the comment or in data that follows."""
     minimum = max(0, len(data) - 65564)
     last = end = data.rfind(b"PK\x05\x06", minimum)
     while end >= minimum:
@@ -85,21 +85,19 @@ def zip_end(data):
             if 0 <= len(data) - stop <= 7 and not data[stop:].strip(b"\0"):
                 return end
         end = data.rfind(b"PK\x05\x06", minimum, end)
-    if last >= 0:
-        return last  # zipfile can still recover a ZIP with a truncated comment.
-    at = 0
-    for _ in range(MAX_ZIP_RECORDS):  # With a lot of data behind it. That can hold the signature by chance.
+    at, found = 0, -1
+    for _ in range(MAX_ZIP_RECORDS):  # With data behind it, or a truncated comment. The data can hold the signature by chance.
         at = data.find(b"PK\x05\x06", at)
         if at < 0 or at + 22 > len(data):
             break
         size = int.from_bytes(data[at + 12:at + 16], "little")
-        if not any(data[at + 4:at + 20]) or data.startswith(b"PK\x06\x07", max(0, at - 20)) or (
+        if found < 0 and not any(data[at + 4:at + 20]) or data.startswith(b"PK\x06\x07", max(0, at - 20)) or (
                 size <= at and data.startswith(b"PK\x01\x02", at - size)):
-            last = at
+            found = at
             at += 22 + int.from_bytes(data[at + 20:at + 22], "little")
         else:
             at += 4
-    return last
+    return found if found >= 0 else last
 
 
 def zip_stream(data, end):
