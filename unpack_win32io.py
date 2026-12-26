@@ -12,8 +12,8 @@ import struct
 from xml.etree import ElementTree
 
 from unpack_carve import _headers, image_identity
-from unpack_script import MAX_FILE, MAX_SCRIPT, MAX_SCRIPT_STARTS, MAX_WORK, SCRIPT_STARTS, UTF16_BOM, World
-from unpack_script import _script_string, command_contexts, script_contexts
+from unpack_script import SCRIPT_STARTS, command_contexts, script_contexts
+from unpack_shell import MAX_FILE, MAX_SCRIPT, MAX_SCRIPT_STARTS, MAX_WORK, UTF16_BOM, World, _script_string
 from unpack_start import Launch, MAX_WAYS, RUNNERS, RUN_RANK, _stem, USER_HOME, dll_invocation, process_candidates, shell_path, split_command_line
 from unpack_start import PS_REGISTRY, _ps_parameters, ps_task_invocation, start_target, started_as, with_program
 
