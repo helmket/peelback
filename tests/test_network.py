@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from unpack_network import NetworkCapture
+from unpack_network import NetworkCapture, reaches_out
 # These tests run the internal CLI on the host with synthetic fixtures only.
 os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
@@ -49,6 +49,12 @@ class NetworkTest(unittest.TestCase):
         self.assertFalse(event["payload"]["truncated"])
         call("WinHttpWriteData", [request, 0x600, len(payload), 0x700])
         self.assertEqual(struct.unpack("<I", memory.mem_read(0x700, 4))[0], len(payload))
+
+    def test_only_ftp_connects_before_a_request_is_sent(self):
+        capture = NetworkCapture(Memory(), 32)
+        for service in (1, 3):
+            capture.handle("wininet.dll", "InternetConnectA", [0, 0, 0, 0, 0, service, 0, 0], 0)
+        self.assertEqual([reaches_out(event) for event in capture.events], [True, False])
 
     def test_socket_scatter_gather_and_limits(self):
         for bits in (32, 64):

@@ -5,6 +5,7 @@ the key without guessing and without running the sample.
 """
 
 import base64
+from hashlib import sha256
 import lzma
 import math
 import re
@@ -18,7 +19,7 @@ from unpack_unicorn_ext import check_deadline
 MAX_KEY = 32
 MAX_SCAN = 64 * 1024 * 1024  # The keys are searched in windows of this size.
 OVERLAP = 0x2000  # So that a header across the end of a window is still seen whole.
-MAX_FOUND = 8
+MAX_FOUND = 8  # Different programs. Copies of one do not count.
 SEARCH_SECONDS = 10
 # Offsets 0x1C to 0x3B of a DOS header are reserved and zero.
 ZERO_START, ZERO_END = 0x1C, 0x3C
@@ -56,6 +57,16 @@ class Budget:
                 self.deadline = math.inf
             if item is None:
                 return
+            yield item
+
+
+def once(found):
+    """What a search found, without further copies of one program."""
+    seen = set()
+    for item in found:
+        digest = sha256(item[1]).digest()
+        if digest not in seen:
+            seen.add(digest)
             yield item
 
 
@@ -128,7 +139,7 @@ def find_encoded(data, limit=MAX_FOUND, budget=None):
 
 def _find_encoded(data, limit, budget):
     size = len(data)
-    found = set()
+    found, programs = set(), set()
 
     def attempt(position, stream, operation, method, key):
         repeated = stream * (0x1100 // len(stream) + 1)
@@ -140,6 +151,7 @@ def _find_encoded(data, limit, budget):
         if result is None:
             return None
         found.add(position)
+        programs.add(sha256(result[0]).digest())
         return position, result[0], method, key
 
     def search(base):
@@ -158,7 +170,7 @@ def _find_encoded(data, limit, budget):
                         result = attempt(base + position, key, operation, f"repeating {operation.upper()} key", key)
                         if result:
                             yield result
-                            if len(found) >= limit:
+                            if len(programs) >= limit:
                                 return
                             break
                     position = mixed.find(b"MZ", position + 1)
@@ -182,14 +194,14 @@ def _find_encoded(data, limit, budget):
                                      bytes((stream[0], step)))
                     if result:
                         yield result
-                        if len(found) >= limit:
+                        if len(programs) >= limit:
                             return
 
     for base in range(0, size if size >= 0x200 else 0, MAX_SCAN):
-        if len(found) >= limit or not budget.spend():
+        if len(programs) >= limit or not budget.spend():
             break
         yield from search(base)
-    budget.full = budget.full or len(found) >= limit
+    budget.full = budget.full or len(programs) >= limit
 
 
 def _starts_pe(head):
@@ -288,7 +300,7 @@ def find_packed(data, limit=MAX_FOUND, budget=None):
 
 
 def _find_packed(data, limit, budget):
-    found = 0
+    programs = set()
     for method, pattern, decode in PACKED_FORMS:
         for match in pattern.finditer(data):
             if not budget.spend():
@@ -301,9 +313,10 @@ def _find_packed(data, limit, budget):
             except (ValueError, zlib.error, lzma.LZMAError):  # Most matches are coincidences.
                 continue
             if result is not None:
-                yield match.start(), plain if result[2] == "file" else result[0], method
-                found += 1
-                if found >= limit:
+                program = plain if result[2] == "file" else result[0]
+                yield match.start(), program, method
+                programs.add(sha256(program).digest())
+                if len(programs) >= limit:
                     budget.full = True
                     return
 

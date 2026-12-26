@@ -1,5 +1,6 @@
 """Find PE images inside buffers and turn loaded images back into files."""
 
+from hashlib import sha256
 from itertools import islice
 import re
 import struct
@@ -8,6 +9,7 @@ PAGE = 0x1000
 MAX_IMAGE = 64 * 1024 * 1024
 MAX_IMPORT_SLOTS = 0x10000
 MAX_HEADERS = 4096  # Places in one buffer that are tried as the start of a program.
+MAX_PLACES = 4096  # Of programs in one buffer, copies included.
 MAX_DRIFT = 0.05  # Share of a section that a program may change in its own data while it starts.
 # Payloads that a loader has already changed in memory, unlike a file it wrote or carried.
 LOADED_ORIGINS = ("loaded image", "process image", "memory of", "program started", "program without", "damaged")
@@ -269,15 +271,17 @@ def find_pes(data, limit=16, start=0, address=None, budget=None):
     """Yield (offset, file bytes, layout) for every PE in a buffer, skipping those nested in an earlier one.
 
     `address` is where the buffer was in memory, so that images adjusted to run there can be put back.
+    limit is for different programs. Copies of one do not count.
     """
-    found = 0
+    found, places = set(), 0
     position = data.find(b"MZ", start)
-    while position >= 0 and found < limit and (budget is None or budget.spend()):
+    while position >= 0 and len(found) < limit and places < MAX_PLACES and (budget is None or budget.spend()):
         result = pe_at(data, position, None, None if address is None else address + position)
         if result is None:
             position = data.find(b"MZ", position + 1)
             continue
-        found += 1
+        found.add(sha256(result[0]).digest())
+        places += 1
         yield position, result[0], result[2]
         position = data.find(b"MZ", position + max(result[1], 2))
 

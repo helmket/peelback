@@ -231,7 +231,7 @@ SCRIPT_ACTIONS = {"download-url": ("A script downloads from", "A script may down
                   "hide-file": ("Hid a file", "A script or command line may hide a file")}
 
 
-def _host(url):
+def host_of(url):
     """The host that a program named in an address, or None. A program can ask for any text."""
     try:
         return urlsplit(url).hostname
@@ -254,8 +254,7 @@ def actions(report):
                   for process in seen.get("processes", ()) if process["memory_written"]]
         found += [("Wrote a file", f"{file['path']} ({file['size']:,} bytes)" +
                    (", and deleted it again" if file.get("deleted") else "")) for file in seen.get("files_written", ())]
-        found += [("Changed the registry", f"{value['key']}\\{value['name']} = {value['value']}")
-                  for value in seen.get("registry_written", ())]
+        found += [_registry_change(value) for value in seen.get("registry_written", ())]
         found += [(change["what"], change["detail"]) for change in seen.get("changes", ())]
         found += [(SCRIPT_ACTIONS[action["kind"]][action["doubtful"]], action["value"])
                   for action in seen.get("script_actions", ())
@@ -276,16 +275,28 @@ def actions(report):
     return _entries(found) + network_actions(report)
 
 
+def _registry_change(entry):
+    operation, place = entry.get("operation"), entry["key"]
+    if operation == "delete key":
+        return "Deleted a registry key", place
+    place += "\\" + (entry["name"] or "(Default)")
+    return ("Deleted a registry value", place) if operation == "delete" else ("Changed the registry", f"{place} = {entry['value']}")
+
+
 def network_actions(report):
     network = report.get("network") or {}
     downloads = network.get("downloads", ())
     found = [("Tried to download a file", f"{item['url']} to {item['file']}") for item in downloads]
     places = network.get("destinations", ())
-    named = {_host(place) for place in places if "://" in place}
+    named = {host_of(place) for place in places if "://" in place}
     found += [("Tried to reach", place) for place in places
               if place.casefold() not in named and place not in {item["url"] for item in downloads}]
-    if more := network.get("destinations_left_out"):
-        found.append(("This list is not complete", f"Peelback lists {more} more places only in network.json"))
+    prepared = network.get("prepared", ())
+    found += [("Prepared to contact, but sent nothing", place) for place in prepared]
+    more = [(network.get("destinations_left_out", 0) + network.get("prepared_left_out", 0), "place"),
+            (network.get("downloads_left_out", 0), "download")]
+    if more := [f"{count} more {kind}{'s' if count != 1 else ''}" for count, kind in more if count]:
+        found.append(("This list is not complete", f"Peelback lists {' and '.join(more)} only in network.json"))
     return _entries(found)
 
 

@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 import unpack_child
+from unpack_describe import actions
 import unpack_unicorn
 from tests.test_cli import pe_fixture
 from unpack import LayerWalker, Payload, PE
@@ -98,6 +99,14 @@ class WindowsLaunchTests(unittest.TestCase):
         self.assertEqual((launch.run, launch.path), ("scheduled", target["path"]))
         write, = self.io.registry_imports
         self.assertEqual((write["name"], write["value"]), ("Demo", target["path"]))
+        self.drop(r"C:\Work\undo.reg", b'REGEDIT4\n\n[-HKEY_CURRENT_USER\\Software\\A]\n\n[HKEY_CURRENT_USER\\Software\\B]\n"Old"=-\n@="x"\n')
+        self.io.note_started("reg import undo.reg")
+        self.io.resolve_scheduled_launches()
+        behavior = {"registry_written": self.io.registry_imports[1:]}
+        self.assertEqual([(item["what"], item["detail"].partition("Software")[2]) for item in
+                          actions({"backends": [{"backend": "unicorn", "behavior": behavior}]})],
+                         [("Deleted a registry key", "\\A"), ("Deleted a registry value", "\\B\\Old"),
+                          ("Changed the registry", "\\B\\(Default) = x")])
         key = r"HKLM\System\CurrentControlSet\Control\Session Manager"
         name = "PendingFileRenameOperations"
         self.io.registry_actions(key, "create", name, r"\??\C:\Work\a.exe | !\??\C:\Work\b.exe", True)

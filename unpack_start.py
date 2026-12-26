@@ -13,6 +13,8 @@ import re
 import struct
 from urllib.parse import unquote, urlsplit
 
+from unpack_formats import MAX_NAME
+
 USER_HOME = "C:\\Users\\Alex"
 WRITTEN_TO = "written to "  # How the origin of a payload begins that was a file. Its path follows.
 MAX_COMMAND_LINE = 8191  # What cmd.exe reads.
@@ -636,7 +638,12 @@ class Start:
 
     @staticmethod
     def archive_path(name):
-        """The guest path of an extracted member, if it stays inside the extraction directory."""
+        """The guest path of an extracted member, if it stays inside the extraction directory.
+
+        A name that was cut has none, because two files could then share it. Windows creates no files with such paths.
+        """
+        if len(name) >= MAX_NAME:
+            return ""
         relative = ntpath.normpath(name.replace("/", "\\"))
         if not any(char in relative for char in ':\0<>"|?*') and not relative.startswith(("\\", "..\\")) and relative not in (".", ".."):
             return ntpath.join(USER_HOME + "\\Desktop", relative)

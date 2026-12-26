@@ -24,11 +24,12 @@ import unpack
 import unpack_child
 import unpack_describe
 import unpack_network
+import unpack_triage
 import unpack_unicorn
 from unpack import PE, REPACKED, EmulationTime, LayerWalker, Output, Payload
 from unpack_carve import (changes_since_loading, find_pes, image_identity, is_itself, load_image, loaded_from, pe_at,
                           repeats_loaded_image, restore_signatures, runs_the_same, same_program, wrap_image)
-from unpack_decode import find_encoded, find_packed, lznt1, xpress, xpress_huffman
+from unpack_decode import Budget, find_encoded, find_packed, lznt1, xpress, xpress_huffman
 from unpack_dotnet import inspect_dotnet
 from unpack_formats import FormatError
 from unpack_iat import rebuild_with_imports
@@ -551,6 +552,10 @@ class LayerTests(unittest.TestCase):
         helper = self.walker((None, "sections-recovered", {}), (0, "payload-extracted", {"origin": REPACKED}),
                              (1, "inspected", {"run": "released"}))
         self.assertEqual(helper.final_result()["layer"], 1)
+        # Both runs started one file, with other arguments.
+        again = self.walker((None, "sections-recovered", {}), (0, "payload-extracted", {"origin": REPACKED, "run": "started"}),
+                            *[(at, "inspected", {"run": "started", "sha256": "child"}) for at in (0, 1)])
+        self.assertEqual((again.final_result()["layer"], "uncertain" in again.final_result()), (3, False))
         damaged = self.walker((None, "decoded", {"format": "zip"}), (0, "invalid", {}))
         self.assertIsNone(damaged.final_result())
 
@@ -609,12 +614,47 @@ class LayerTests(unittest.TestCase):
         self.assertEqual([item["detail"] for item in report["actions"][::32]],
                          ["first.example", "Peelback lists 9 more places only in network.json"])
 
+    def test_the_network_record_tells_attempts_from_preparations(self):
+        names = ["WinHttpConnect", "WinHttpOpenRequest", "WinHttpCloseHandle"]
+        events = [{"api": f"winhttp.dll!{name}", "host": "Only.test", **({"url": "http://Only.test/a"} if number else {})}
+                  for number, name in enumerate(names)]
+        events += [{"api": f"winhttp.dll!{name}", "host": "sent.test", "url": "http://sent.test/b"}
+                   for name in ("WinHttpOpenRequest", "WinHttpSendRequest")]
+        events += [{"api": "wininet.dll!InternetConnectA", "host": "ftp.test", "service": "ftp"},
+                   {"api": "wininet.dll!InternetConnectA", "host": "web.test"}]
+        events += [{"api": "urlmon.dll!URLDownloadToFileA", "url": "http://get.test/", "file": f"C:\\{number}"} for number in range(33)]
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / unpack.NETWORK_LOG
+            log.parent.mkdir(parents=True)
+            unpack_network.write_merged(log.parent, [{"events": events, "dropped_events": 0}])
+            network = unpack.network_record(Path(folder))
+        self.assertEqual(network["destinations"], ["http://sent.test/b", "ftp.test", "http://get.test/"])
+        self.assertEqual(network["prepared"], ["http://Only.test/a", "web.test"])
+        said = [(item["what"], item["detail"]) for item in unpack_describe.actions({"network": network})]
+        self.assertEqual(said[32:], [
+            ("Tried to reach", "http://sent.test/b"), ("Tried to reach", "ftp.test"),
+            ("Prepared to contact, but sent nothing", "http://Only.test/a"), ("Prepared to contact, but sent nothing", "web.test"),
+            ("This list is not complete", "Peelback lists 1 more download only in network.json")])
+
     def test_many_copies_of_one_program_hide_no_other(self):
         found = [(None, b"", {"sha256": name}) for name in ["same"] * 600 + ["other"]]
-        self.assertEqual(Counter(item[2]["sha256"] for item in unpack.different(found, [])), {"same": 16, "other": 1})
+        listed = [item[2] for item in unpack.different(found, [])]
+        self.assertEqual(Counter(item["sha256"] for item in listed), {"same": 4, "other": 1})
+        self.assertEqual(listed[0]["places_left_out"], 596)
         warnings = []
         self.assertEqual(len(list(unpack.different([(None, b"", {"sha256": number}) for number in range(600)], warnings))), 512)
         self.assertEqual(len(warnings), 1)
+        other = build_pe([(b".text", 0x1000, b"\x31\xc0\xc3" + b"other" * 9, CODE)])
+        key = bytes(range(1, 8))
+        hide = lambda data: bytes(value ^ key[index % len(key)] for index, value in enumerate(data))
+        for store in (gzip.compress, zlib.compress, base64.b64encode, hide):
+            data = b"\1".join([*[store(PROGRAM)] * 20, store(other)]) + b"\1"
+            budget = Budget()
+            found = {item[2]["sha256"] for item in unpack.encoded_candidates([unpack.Region("", 0, data, "file", 0)], budget)}
+            self.assertLessEqual({sha256(blob).hexdigest() for blob in (PROGRAM, other)}, found, store)
+            self.assertFalse(budget.full)
+        appended = [item.data for item in unpack.overlay_payloads(b"\1" * 64 + PROGRAM * 30 + other, "", Budget())]
+        self.assertEqual([appended.count(PROGRAM), appended.count(other)], [1, 1])
 
     def test_a_layer_that_may_be_set_to_run_later_says_so(self):
         walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}))
@@ -719,7 +759,7 @@ class LayerTests(unittest.TestCase):
         for item in walker.layers[:3]:
             del item["executable"]
         found = walker.final_result()
-        self.assertEqual((found["layer"], found["uncertain"]), (6, True))
+        self.assertEqual((found["layer"], found["uncertain"]), (5, True))
         # What the unpacked copy did counts, and not that it was unpacked.
         unpacked = [(at, "payload-extracted", {"origin": REPACKED, "run": "started", "sha256": "unpacked"}) for at in (3, 4)]
         children = [(at, "inspected", {"run": run, "sha256": name}) for at, run, name in
@@ -729,6 +769,33 @@ class LayerTests(unittest.TestCase):
             del item["executable"]
         found = walker.final_result()
         self.assertEqual((found["layer"], "uncertain" in found), (9, False))
+
+    def test_only_programs_on_the_way_count_for_a_copy(self):
+        inner = (0, "decoded", {"format": "zip"})
+        walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner, (1, "inspected", {"sha256": "copy"}),
+                             (2, "payload-extracted", {"sha256": "copy"}), (3, "payload-extracted", {"origin": "section .rsrc"}),
+                             (5, "inspected", {"run": "started"}), (5, "inspected", {"run": "started"}), (4, "inspected", {"run": "started"}))
+        for item in walker.layers[:3]:
+            del item["executable"]
+        found = walker.final_result()
+        self.assertEqual((found["layer"], "uncertain" in found), (8, False))
+
+    def test_archives_that_share_their_contents_are_followed_once(self):
+        layers, last = [(None, "decoded", {"format": "zip"})], [0]
+        for level in range(12):
+            first = len(layers)
+            layers += [(last[0], "decoded", {"format": "zip"}) for _ in range(4)]
+            layers += [(parent, "duplicate", {"format": "zip", "duplicate_of": first + number})
+                       for parent in last[1:] for number in range(4)]
+            last = range(first, first + 4)
+        layers += [(last[0], "inspected", {})] + [(parent, "duplicate", {"duplicate_of": len(layers)}) for parent in last[1:]]
+        walker = self.walker(*layers)
+        for item in walker.layers:
+            if item["format"] == "zip":
+                del item["executable"]
+        started = time.monotonic()
+        self.assertIsNotNone(walker.final_result())
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_a_bundled_library_alone_is_not_the_main_program(self):
         walker = self.walker((None, "decoded", {"format": "dotnet-bundle"}), (0, "extracted", {"dll": True}))
@@ -803,7 +870,8 @@ class EmulatedLayerTests(unittest.TestCase):
             return emulate(start.data, pe, start.name, folder, *rest)
         with tempfile.TemporaryDirectory() as folder, patch("unpack_child.run_unicorn", run), \
                 patch("unpack_unicorn.unicorn_problem", lambda: None):
-            return unpack.analyze(data, Path("a.exe"), unpack.identify(data, options), None, options, Path(folder), None)
+            report = unpack.analyze(data, Path("a.exe"), unpack.identify(data, options), None, options, Path(folder), None)
+            return {**report, "test_size": unpack.folder_size(Path(folder))}
 
     def test_a_broken_off_run_without_an_entry_point_is_a_partial_result(self):
         for ended, status in (("crash", "partial"), ("returned", "sections-recovered")):
@@ -858,6 +926,75 @@ class EmulatedLayerTests(unittest.TestCase):
         self.assertFalse(runs)
         self.assertEqual(report["final_result"]["sha256"], sha256(clean).hexdigest())
         self.assertTrue(report["final_result"]["not_emulated"])
+
+    def test_a_program_started_by_both_runs_stays_the_result(self):
+        other = build_pe([(b".text", 0x1000, b"\x31\xc0\xc3" + b"other" * 9, CODE)])
+
+        def emulate(data, pe, name, folder, *_):
+            if data in (PROGRAM, other):
+                raise FormatError("nothing was unpacked")
+            image, rebuilt, oep, artifacts, details = self.restored(data, folder)
+            files = {"child.exe": PROGRAM} if data == self.PACKED else again
+            for path, blob in files.items():
+                (folder / path).write_bytes(blob)
+            details["dumped_payloads"] = [dict(path=path, kind="pe" if blob[:2] == b"MZ" else "file", origin="written to C:\\" + path,
+                                               started=blob[:2] == b"MZ") for path, blob in files.items()]
+            return (image, rebuilt, oep, artifacts, details) if data == self.PACKED else (image, None, None, artifacts, details)
+
+        for again, uncertain in (({"child.exe": PROGRAM}, None), ({"child.exe": PROGRAM, "readme.txt": b"hello"}, None),
+                                 ({"readme.txt": b"hello"}, None), ({"other.exe": other}, True)):
+            with self.subTest(list(again)):
+                report = self.report(self.PACKED, emulate)
+                final = report["final_result"]
+                self.assertIn(final["sha256"], {sha256(blob).hexdigest() for blob in (PROGRAM, *([other] if uncertain else []))})
+                self.assertEqual(final.get("uncertain"), uncertain)
+                self.assertNotIn("opened again, started", unpack_triage.render_summary_markdown(report))
+
+    def test_an_error_of_the_reopened_program_is_reported(self):
+        def emulate(data, pe, name, folder, *_):
+            if data == self.PACKED:
+                return self.restored(data, folder)
+            raise NothingUnpacked("nothing", {"emulator_error": "KeyError: 'model'", "behavior": {"printed": ["hello"]}})
+        report = self.report(self.PACKED, emulate)
+        self.assertEqual(report["status"], "sections-recovered")
+        self.assertNotIn("layers", report)
+        self.assertIn("rebuilt.exe: KeyError: 'model'", report["warnings"])
+        self.assertIn({"what": "Printed text", "detail": "hello"}, report["actions"])
+        self.assertIn("The emulator stopped early with an error, so more may be hidden.", unpack_triage.reservations(report))
+
+    def test_the_network_log_of_a_reopened_program_stays_within_the_output_limit(self):
+        def emulate(data, pe, name, folder, *_):
+            if data == PROGRAM:
+                raise FormatError("nothing was unpacked")
+            events = [{"api": "send", "host": f"host{len(data)}.test", "text": "x" * 500_000}]
+            if data != self.PACKED:
+                folder.mkdir(parents=True)
+                raise NothingUnpacked("nothing", {"artifacts": [unpack_network.write_merged(folder, [{"events": events, "dropped_events": 0}])]})
+            image, rebuilt, oep, _, details = self.restored(data, folder)
+            (folder / "fill.gz").write_bytes(gzip.compress(bytes(400_000)))
+            details["dumped_payloads"] = [dict(path="fill.gz", kind="file", origin="written to C:\\fill.gz")]
+            return image, rebuilt, oep, [unpack_network.write_merged(folder, [{"events": events[:0], "dropped_events": 0}])], details
+
+        report = self.report(self.PACKED, emulate, max_output=1)
+        self.assertLessEqual(report["test_size"], 1 << 20)
+        self.assertGreater(report["network"]["size"], 500_000)
+        with patch.object(unpack.Later, "merge_log", lambda later, log, room: None):
+            report = self.report(self.PACKED, emulate, max_output=1)
+        self.assertIn("rebuilt.exe: The network log did not fit in the output limit.", report["warnings"])
+        self.assertIn("Tried to reach", [item["what"] for item in report["actions"]])
+
+    def test_a_network_log_without_room_leaves_the_first_one_as_it_was(self):
+        log = {"events": [{"api": "send", "host": "a.test"}], "dropped_events": 0}
+        with tempfile.TemporaryDirectory() as folder:
+            later = unpack.Later(Path(folder))
+            path = Path(folder) / unpack.NETWORK_LOG
+            self.assertIsNone(later.merge_log(log, 10))
+            self.assertFalse(path.exists())
+            grown = later.merge_log(log, 10_000)
+            self.assertEqual(grown, path.stat().st_size)
+            first = path.read_bytes()
+            self.assertIsNone(later.merge_log(log, 10))
+            self.assertEqual(path.read_bytes(), first)
 
     def test_the_report_says_when_a_limit_left_out_the_started_program(self):
         large = PROGRAM + noise(2 << 20)

@@ -836,7 +836,7 @@ function programPanels(row) {
   }
   const lists = engine.actionLists(row,rows);
   const unread = engine.unreadLayers(row,rows);
-  const emulated = engine.list(doc.backends).some(b => b?.backend === 'unicorn' && b.arch && !b.emulator_error);
+  const emulated = !doc.emulator_stopped && engine.list(doc.backends).some(b => b?.backend === 'unicorn' && b.arch && !b.emulator_error);
   if (lists.length || unread || (emulated && doc.about)) {
     const did = panel(title('What it did in the emulator'),lists.length ?
       text('Peelback ran the code without Windows and without a network. Nothing here happened on your computer.') : unread ? '' :

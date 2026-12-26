@@ -156,8 +156,8 @@ def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MA
     members = Members("ASAR", out_dir, warnings, limit, files, deadline)
     outside = 0
     view = memoryview(data)
-    for name, start, size in asar_files(data, external=members.skip):
-        if members.budget.passed_over > MAX_PASSED_OVER or members.late():
+    for name, start, size in asar_files(data, external=members.skip, late=members.late):
+        if members.budget.passed_over > MAX_PASSED_OVER:
             break
         if start is None:
             outside += 1

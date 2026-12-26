@@ -19,6 +19,7 @@ import zlib
 from unpack_formats import BUNDLE_SIGNATURE, detect_format, find_archive, installer_format, pyinstaller_cookie
 
 
+REPACKED = "unpacked executable, opened again"  # The origin of such a layer.
 MAX_IOC_ITEMS = 128
 MAX_SCAN_BYTES = 64 * 1024 * 1024
 MAX_XOR_SCAN = 2 * 1024 * 1024  # In one region, for each key.
@@ -1706,7 +1707,7 @@ def reservations(report):
         said.append("The full results exceeded the output limit. This report lists the results that fit.")
     if any(layer.get("pe_report_omitted") for layer in layers):
         said.append("Reports on some programs inside did not fit, so what those are and did is not listed.")
-    if any(layer.get("emulator_stopped") for layer in layers) or unicorn.get("emulator_error") or (
+    if any(item.get("emulator_stopped") for item in (report, *layers)) or unicorn.get("emulator_error") or (
             unicorn.get("status") == "failed" and unicorn.get("error")):
         said.append("The emulator stopped early with an error, so more may be hidden.")
     # Where nothing was recovered, how far the emulator got is all that speaks for the file.
@@ -1842,7 +1843,8 @@ def render_summary_markdown(report, read_report=None):
         lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
         for layer in layers:
             inside = "" if layer["parent"] is None else layer["parent"]
-            run = {"started": "started by the loader", "scheduled": "set to run later"}.get(layer.get("run"), "")
+            run = {"started": layer.get("origin") != REPACKED and "started by the loader",
+                   "scheduled": "set to run later"}.get(layer.get("run"))
             origin = ", ".join(filter(None, (layer.get("origin"), run,
                                             "may be started by the loader" if layer.get("launch_uncertain") else "")))
             flags = "".join(f", {word}" for key, word in (
@@ -1989,10 +1991,11 @@ def render_summary_markdown(report, read_report=None):
                         lines.append(f"  - PYZ {_text(info['pyz_status'])}")
 
         iocs = report.get("iocs") or {}
-        if any(iocs.get(k) for k in ("urls", "ipv4", "devices", "registry", "pdbs", "xor_iocs")):
+        kinds = (("URLs", "urls"), ("IPv4", "ipv4"), ("Devices / Pipes", "devices"), ("Registry", "registry"), ("PDBs", "pdbs"),
+                 ("XOR-decoded IOCs", "xor_iocs"))
+        if any(iocs.get(key) for _, key in kinds) or iocs.get("incomplete"):
             lines.extend(["", "## Extracted IOCs", ""])
-            for label, key in (("URLs", "urls"), ("IPv4", "ipv4"), ("Devices / Pipes", "devices"),
-                               ("Registry", "registry"), ("PDBs", "pdbs")):
+            for label, key in kinds[:-1]:
                 vals = iocs.get(key) or []
                 if vals:
                     sample = ", ".join(map(_code, vals[:12]))
@@ -2000,8 +2003,8 @@ def render_summary_markdown(report, read_report=None):
                     lines.append(f"- **{label} ({len(vals)}):** {sample}{more}")
             if iocs.get("xor_iocs"):
                 lines.append(f"- **XOR-decoded IOCs:** {len(iocs['xor_iocs'])} hits (see `report.json`)")
-            if iocs.get("incomplete"):
-                lines.append("- The file can hold more of these than the report lists.")
+            if cut := [label for label, key in kinds if key in iocs.get("incomplete", ())]:
+                lines.append(f"- The file can hold more of these than the report lists: {', '.join(cut)}")
 
         rec_strings = report.get("recovered_strings") or []
         if rec_strings:

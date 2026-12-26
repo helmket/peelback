@@ -714,6 +714,8 @@ test('a restored report keeps what the saved run found wrong', () => {
   const item = engine.archived(rows.get('report.json'),rows,[{path:'report.json'}]);
   assert.deepEqual([item.stopped,item.warnings,item.altered],[[1],['own','b.exe: deep'],undefined]);
   assert.match(engine.describeResult(doc,item).messages.join(' '),/emulator stopped early/);
+  const main = {format:'pe',input:{},emulator_stopped:true,rebuilt_pe:{path:'a.exe',size:1,sha256:'a'}};
+  assert.match(engine.describeResult(main,engine.archived({path:'r.json',doc:main},new Map())).messages.join(' '),/emulator stopped early/);
   const altered = engine.archived(rows.get('report.json'),rows,[{path:'report.json',altered:true}]);
   assert.equal(engine.describeResult(doc,altered).heading,'Report changed after the run');
 });

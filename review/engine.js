@@ -228,7 +228,7 @@ function reviewEngine() {
   }
 
   // An internal error ended the emulator, so the run shows only what happened before it.
-  const stoppedEarly = doc => list(doc?.backends).some(b => b?.backend === 'unicorn' &&
+  const stoppedEarly = doc => doc?.emulator_stopped === true || list(doc?.backends).some(b => b?.backend === 'unicorn' &&
     (b.emulator_error || (b.status === 'failed' && b.error)));
 
   // Programs further inside have their own reports, with warnings and errors the main report does not repeat.

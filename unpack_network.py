@@ -54,6 +54,16 @@ def parse_inet_addr(text):
     return ipaddress.IPv4Address(sum(value << 24 - 8 * index for index, value in enumerate(head)) + last)
 
 
+# WinINet and WinHTTP contact a server only once the request is sent.
+SETUP = re.compile(r"(?:.*!)?(?:InternetConnect[AW]|HttpOpenRequest[AW]|HttpAddRequestHeaders[AW]|InternetCloseHandle|"
+                   r"WinHttp(?:Connect|OpenRequest|AddRequestHeaders|CloseHandle))")
+
+
+def reaches_out(event):
+    """Whether an event is an attempt to reach its place, and not only the preparation of one."""
+    return event.get("service") == "ftp" or not SETUP.fullmatch(event["api"])
+
+
 class NetworkCapture:
     MAX_EVENTS = 2048
     MAX_BODY = 1024 * 1024
@@ -171,6 +181,8 @@ class NetworkCapture:
             result = self.new_handle(state)
         elif fn in ("InternetConnectA", "InternetConnectW", "WinHttpConnect"):
             state.update(host=self.host_name(self.text(a[1], wide)), port=a[2] & 0xFFFF)
+            if fn.startswith("InternetConnect") and a[5] == 1:
+                event["service"] = "ftp"  # Unlike HTTP, this logs in to the server right away.
             result = self.new_handle(state)
         elif fn in ("HttpOpenRequestA", "HttpOpenRequestW", "WinHttpOpenRequest"):
             secure = bool(a[6] & 0x800000)

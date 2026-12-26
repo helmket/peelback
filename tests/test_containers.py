@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from unpack_formats import (MAX_NAME, MEI_MAGIC, FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream,
                             detect_format, find_archive, find_libarchive, lock_of, passwords_to_try, SAMPLE_PASSWORDS)
+from unpack_start import Start
 from unpack_triage import packer_evidence
 from unpack_wrappers import extract_asar, extract_pyinstaller
 
@@ -390,6 +391,23 @@ class ContainerTests(unittest.TestCase):
                     next(members)
                 opened.assert_not_called()
 
+    def test_what_yields_no_member_ends_at_the_deadline_too(self):
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.writestr("good", b"1")
+        now = [0]
+        with patch("unpack_formats.time.monotonic", lambda: now[0]):
+            members = archive_members(packed.getvalue() + b"trailing data" * 9, "zip", 100, None, [], deadline=1)
+            self.assertEqual(next(members), ("good", b"1"))
+            now[0] = 2
+            self.assertRaisesRegex(FormatError, "took too long", next, members)
+            from tests.test_cli import asar
+            blob = asar({"files": {"folder": {"files": {}}, "link": {"link": "folder"}}}, b"")
+            self.assertRaisesRegex(FormatError, "took too long", list, archive_members(blob, "asar", 100, None, [], deadline=1))
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertTrue(extract_asar(blob, Path(folder), warnings := [], deadline=0)["limit_reached"])
+        self.assertIn("took too long", warnings[0])
+
     def test_zstandard_streams(self):
         one, two = bytes.fromhex("28b52ffd045829000068656c6c6fa36d9f88"), bytes.fromhex("28b52ffd045821000020796f756df6e117")
         try:
@@ -518,6 +536,7 @@ class ContainerTests(unittest.TestCase):
         for names in ([name for name, _ in archive_members(blob, "asar", 10, None, [])], [item["name"] for item in items],
                       [name for name, _ in archive_members(packed.getvalue(), "tar", 10, None, [])]):
             self.assertEqual([(name.rsplit("/", 1)[1], len(name)) for name in names], [(name, MAX_NAME) for name in files])
+            self.assertEqual({Start.archive_path(name) for name in names}, {""})  # Two files could share the cut name.
 
 
 class TextAndNoteTests(unittest.TestCase):

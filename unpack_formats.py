@@ -528,10 +528,11 @@ def short_name(name):
     return name if len(name) <= MAX_NAME else "..." + name[3 - MAX_NAME:]
 
 
-def asar_files(data, *, external=None):
+def asar_files(data, *, external=None, late=lambda: False):
     """The files of an ASAR archive as (path, start, size).
 
     start is None for an entry that points outside of the archive. size can reach past the end of a truncated one.
+    late is called for each entry and says whether to stop.
     """
     if not is_asar(data):
         raise FormatError("Not a valid ASAR archive")
@@ -545,17 +546,20 @@ def asar_files(data, *, external=None):
         raise FormatError(f"Invalid ASAR JSON header: {exc}") from exc
     if not isinstance(tree, dict) or not isinstance(tree.get("files"), dict):
         raise FormatError("ASAR header is missing root 'files' object")
-    waiting = [("", tree["files"], False)]
+    waiting = [("", "", tree["files"], False)]
     reported_external = False
     while waiting:
-        prefix, folder, unpacked = waiting.pop()
+        parent, name, folder, unpacked = waiting.pop()
+        prefix = short_name(parent + name)  # Put together here, because a million folders can wait at once.
         for name, meta in folder.items():
+            if late():
+                return
             if not isinstance(meta, dict):
                 if external is not None:
                     external(f"Skipped ASAR member with invalid metadata: {short_name(prefix + name)}")
                 continue
             if isinstance(meta.get("files"), dict):
-                waiting.append((short_name(f"{prefix}{name}/"), meta["files"], unpacked or bool(meta.get("unpacked"))))
+                waiting.append((prefix, name + "/", meta["files"], unpacked or bool(meta.get("unpacked"))))
                 continue
             if "link" in meta:
                 continue
@@ -654,6 +658,7 @@ def data_behind(data, stop, limit, warnings, before=None):
 
     Zeros are padding, a signed cabinet ends in its signature, and further end records of a ZIP hold nothing.
     """
+    warnings.in_time()
     rest = data[PADDING.match(data, stop).end():before]
     signature = rest.startswith(b"\x30\x82") and len(rest) - 12 < int.from_bytes(rest[2:4], "big") <= len(rest) - 4
     if len(rest) < 16 or signature:  # libarchive can stop inside the last few bytes of an end record.
@@ -733,8 +738,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
                     yield from data_behind(data, stop, limit, warnings, before)
     elif kind == "asar":
         outside = 0
-        for name, start, size in asar_files(data, external=warnings.skip):
-            warnings.in_time()
+        for name, start, size in asar_files(data, external=warnings.skip, late=warnings.in_time):
             if start is None:
                 outside += 1
                 continue
