@@ -107,6 +107,7 @@ def mark_left_out(node, base, left_out):
         if isinstance(node.get(key), str) and base + node[key] in left_out:
             del node[key]
             node.pop(key + "_sha256", None)
+            node[key + "_omitted"] = True
     if isinstance(node.get("path"), str) and base + node["path"] in left_out:
         node["retained"] = False
     for key, value in node.items():

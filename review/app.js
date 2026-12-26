@@ -296,8 +296,9 @@ async function add(items, run) {
       if (items.length === 1 && !extracted) return openSession(row.doc);
       row.doc = undefined;
     }
-    const expected = next.get(path)?.sha256;
-    if (expected && row.sha256 !== expected) changed++;
+    const old = next.get(path);
+    if (old?.sha256 && row.sha256 !== old.sha256) changed++;
+    row.output = path === run?.report || !!old?.output && row.sha256 === old.sha256;
     next.set(path, row);
     bytes += file.size + 1;
   }
@@ -435,9 +436,9 @@ function unpackLocal(row, password = '', spent) {
 // What a report calls each file, by path.
 function fileLabels() {
   const labels = new Map();
-  for (const {path} of results) {
+  for (const {path,altered} of results) {
     const folder = path.slice(0,path.lastIndexOf('/') + 1), doc = rows.get(path).doc;
-    if (doc.format === 'integrity-v1') continue;
+    if (altered || doc.format === 'integrity-v1') continue;
     for (const {kind,path:file} of engine.references(doc)) labels.set(folder + file,CHECKED[kind] ?? kind);
     for (const run of engine.list(doc.backends)) {
       if (Object.hasOwn(TOOL_FILES,run?.backend)) {
@@ -448,7 +449,7 @@ function fileLabels() {
       }
     }
     for (const layer of engine.list(doc.layers)) {
-      if (!layer?.path || !layer.origin) continue;
+      if (typeof layer?.path !== 'string' || !layer.origin) continue;
       labels.set(folder + layer.path,layer.path.endsWith('/' + layer.name) ? layer.origin : layer.name + ', ' + layer.origin);
     }
   }
@@ -527,7 +528,7 @@ function previewFile(row, folder = '') {
     const token = ++revision;
     let file = current.file || new Blob([JSON.stringify(current.doc)]);
     let base = 0;
-    const owner = results.find(r => r.checks?.some(c => c.kind === 'Section map' &&
+    const owner = results.find(r => !r.altered && r.checks?.some(c => c.kind === 'Section map' &&
       c.state === 'Match' && r.path.slice(0,r.path.lastIndexOf('/')+1) + c.path === current.path));
     const ranges = engine.list(rows.get(owner?.path)?.doc?.section_map?.ranges).filter(r =>
       Number.isSafeInteger(r?.rva) && r.rva >= 0 && Number.isSafeInteger(r.size) &&
@@ -653,7 +654,8 @@ function reportsView() {
     results.find(r => rows.get(r.path).doc.format !== 'integrity-v1') || results[0];
   settings.report = item.path;
   const row = rows.get(item.path);
-  const doc = row.doc;
+  // What a changed report says is left to its raw view.
+  const doc = item.altered ? {input:row.doc.input} : row.doc;
   const folder = item.path.slice(0, item.path.lastIndexOf('/') + 1);
   const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension, locked} = engine.describeResult(doc,{...item,alone:results.length < 2});
   const header = panel(title(heading),text(messages.join(' ')));
@@ -696,7 +698,7 @@ function reportsView() {
     header.append(text('To enter the password, add the archive again and choose Unpack.'));
   }
   const checked = panel(title('Checks and details'));
-  const output = el('div','',header,...programPanels(row));
+  const output = el('div','',header,...item.altered ? [] : programPanels(row));
   const made = engine.list(doc.backends).flatMap(run => Object.hasOwn(TOOL_FILES,run?.backend) ?
     engine.list(run.artifacts).map(file => [rows.get(folder + file?.path),TOOL_FILES[run.backend]]).filter(([file]) => file) : []);
   if (made.length) {
@@ -706,7 +708,9 @@ function reportsView() {
   const layers = engine.layerRows(doc,item.checks,item.stopped);
   if (layers.length) output.append(layersPanel(layers,folder));
   output.append(checked);
-  if (item.checks) {
+  if (item.altered) {
+    checked.append(text('What the report says about the program is left out here. The raw report still has it.'));
+  } else if (item.checks) {
     // The rebuild checks must describe the file on offer, which can be a program further inside.
     const own = outputKind === 'Innermost program' && engine.list(doc.layers)[doc.final_result.analysis_layer ?? doc.final_result.layer];
     const inner = own && (own.result ? own.pe_report : undefined);
@@ -757,8 +761,11 @@ function reportsView() {
     if (doc[key] && (!Array.isArray(doc[key]) || doc[key].length)) technical.append(details(label,doc[key]));
   }
   const warnings = engine.list(item.warnings ?? doc.warnings);
-  if (warnings.length) checked.append(details('Warnings (' + warnings.length + ')',warnings));
-  checked.append(technical,button('View raw report', () => previewFile(row,folder),'link'));
+  if (!item.altered) {
+    if (warnings.length) checked.append(details('Warnings (' + warnings.length + ')',warnings));
+    checked.append(technical);
+  }
+  checked.append(button('View raw report', () => previewFile(row,folder),'link'));
   if (results.length > 1) {
     const common = results.every(r => r.path.startsWith(folder)) ? folder : '';
     const selector = dropdown('Open another report',results.map(r => r.path),item.path,
@@ -790,7 +797,7 @@ function programPanels(row) {
     fact('Date in the file',doc.about.built);
     fact('Copyright',doc.about.version_info?.LegalCopyright);
     fact('Built with',builtWith(doc).join(', '));
-    fact('Functions it offers to others',doc.exports?.exports?.length ? fmt(doc.exports.exports.length) : '');
+    fact('Functions it offers by name',doc.exports?.exports?.length ? fmt(doc.exports.exports.length) : '');
     fact('Web addresses in its text',hosts.slice(0,12).join(', ') + (hosts.length > 12 ? ' and ' + (hosts.length - 12) + ' more' : ''));
     const registry = engine.list(doc.iocs?.registry);
     fact('Registry paths in its text',registry.slice(0,6).join(', ') + (registry.length > 6 ? ' and ' + (registry.length - 6) + ' more' : ''));
@@ -805,7 +812,7 @@ function programPanels(row) {
       text('Peelback ran the code without Windows and without a network. Nothing here happened on your computer.') : unread ? '' :
       text('Peelback ran the code without Windows and without a network. Until the run ended, it saw no written files, no changes ' +
         'to the registry or to services, no started programs and no network contacts.'));
-    if (unread) did.append(text('Reports on some programs inside are missing or changed, so what those did is not shown here.'));
+    if (unread) did.append(text('Reports on some programs inside are missing or changed, so what those are and did is not shown here.'));
     for (const {name,groups} of lists.slice(0,12)) {
       if (lists.length > 1 || name !== doc.input?.name) did.append(el('h3','',name));
       const facts = el('dl','facts');

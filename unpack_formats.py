@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import bisect
 import bz2
 import ctypes as c
 from ctypes.util import find_library
@@ -40,6 +41,9 @@ CONTAINER_GUIDANCE = {
 ARCHIVE_FAILED = -25
 ARCHIVE_FORMATS = {"zip", "tar", "asar", "dotnet-bundle", *LIBARCHIVE_FORMATS, *CONTAINER_GUIDANCE}
 MAX_SETTINGS = 64 * 1024
+MAX_ZIP_RECORDS = 100_000
+MAX_JOINED_ZIPS = 32
+JOINED_ZIPS = "This file holds more than one ZIP archive. Many tools show the files of only one of them."
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
 INPUT_FORMATS = ("auto", "pe", "upx", "gzexe", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
 DECODER_ERRORS = (
@@ -601,7 +605,14 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
         try:
             archive = zipfile.ZipFile(zip_stream(data, end))
         except ZIP_ERRORS as exc:
-            raise FormatError(f"Damaged ZIP directory: {exc}") from exc
+            damage, others = f"Damaged ZIP directory: {exc}", False
+            for part, archive, members in joined_zips(data, end, [], warnings):
+                others = True
+                warnings.skip(f"{damage}. Peelback read an earlier directory in the file.")
+                yield from zip_members(part, archive, members, limit, password, warnings, archive_library)
+            if not others:
+                raise FormatError(damage) from exc
+            return
         with archive:
             if end >= 0 and end + 22 + int.from_bytes(data[end + 20:end + 22], "little") > len(data):
                 warnings.append("The ZIP archive comment is truncated.")
@@ -609,48 +620,11 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                 disk, directory_disk, count, total = struct.unpack_from("<4H", data, end + 4)
                 if disk or directory_disk or count != total:  # Malware also sets these in a whole archive.
                     warnings.skip("This ZIP says it is one part of a split archive. Files in the other parts are missing.")
-            for member in archive.infolist():
-                file_type = stat.S_IFMT(member.external_attr >> 16)
-                name = member.orig_filename
-                if name.endswith("/") or file_type not in (0, stat.S_IFREG) or (
-                        member.external_attr & 0x10 and not member.file_size):
-                    continue
-                if not name or "\0" in name:
-                    warnings.append(f"ZIP member has an invalid name: {name!r}")
-                    name = name.replace("\0", "_") or "member"
-                if member.file_size > limit:
-                    warnings.skip(f"Skipped ZIP member over output limit: {name}")
-                    continue
-                if member.compress_type == 99:  # Python does not read AES encryption.
-                    if find_libarchive(archive_library) is None:
-                        warnings.skip(f"Skipped ZIP member {name[:200]}: AES encryption requires libarchive", "unsupported")
-                        continue
-                    try:
-                        for _, contents in libarchive_members(zip_of_one(data, member), kind, limit, password, warnings,
-                                                              archive_library, name):
-                            yield name, contents
-                    except FormatError as exc:
-                        warnings.skip(f"Skipped ZIP member {name[:200]}: {exc}", lock_of(str(exc)))
-                    continue
-                encrypted, lock = member.flag_bits & 1, None
-                for guess in passwords_to_try(password) if encrypted else (None,):
-                    try:
-                        with archive.open(member, pwd=guess) as stream:
-                            contents = bounded_read(stream, limit)
-                        break
-                    except NotImplementedError as exc:  # Another password changes nothing.
-                        problem, contents = exc, None
-                        lock = "unsupported" if member.flag_bits & 0x40 else None
-                        break
-                    except ZIP_ERRORS as exc:
-                        problem, contents = exc, None
-                        lock = "password" if encrypted else None
-                if contents is None:
-                    if encrypted and isinstance(problem, (zipfile.BadZipFile, zlib.error)):
-                        problem = f"{problem}, probably because of a bad password"  # One in 256 passes the first check.
-                    warnings.skip(f"Skipped ZIP member {name[:200]}: {problem}", lock)
-                    continue
-                yield name, contents
+            members = archive.infolist()
+            yield from zip_members(data, archive, members, limit, password, warnings, archive_library)
+        for part, archive, members in joined_zips(data, end, members, warnings):
+            warnings.append(JOINED_ZIPS)
+            yield from zip_members(part, archive, members, limit, password, warnings, archive_library)
     elif kind == "asar":
         outside = 0
         for name, start, size in asar_files(data, external=warnings.skip):
@@ -702,6 +676,107 @@ def find_libarchive(archive_library):
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def merged(spans):
+    """Ranges in order, those that touch joined into one."""
+    result = []
+    for start, stop in sorted(spans):
+        if result and start <= result[-1][1]:
+            result[-1][1] = max(result[-1][1], stop)
+        else:
+            result.append([start, stop])
+    return result
+
+
+def joined_zips(data, end, members, warnings):
+    """Further ZIP archives in the same file, from the last one to the first: joined to the one that was read, or in its comment.
+
+    One that is itself a member comes out with the other members. The old directory of an updated archive counts
+    only for members that the new one leaves out.
+    """
+    def places(members, base=0):
+        """Where the members of one archive start and end in the file."""
+        return {base + m.header_offset: base + m.header_offset + 30 + len(m.orig_filename) + m.compress_size for m in members
+                if m.header_offset >= 0 and data.startswith(b"PK\x03\x04", base + m.header_offset)}
+
+    known = places(members)
+    spans, at, read = merged(known.items()), len(data), 0
+    for _ in range(MAX_ZIP_RECORDS):
+        at = data.rfind(b"PK\x05\x06", 0, at)
+        if at < 0:
+            return
+        place = bisect.bisect_right(spans, [at, len(data)]) - 1
+        if place >= 0 and spans[place][0] <= at < spans[place][1]:
+            at = spans[place][0] + 3  # Continue in front of this member.
+            continue
+        if at == end or at + 22 > len(data):
+            continue
+        size, offset = struct.unpack_from("<II", data, at + 12)
+        base = at - size - offset
+        if base < 0 or not data.startswith(b"PK\x01\x02", at - size):
+            continue
+        if read == MAX_JOINED_ZIPS:
+            break
+        read += 1
+        part = data[base:at + 22]
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(part))
+        except ZIP_ERRORS:
+            continue
+        with archive:
+            inside = archive.infolist()
+            new = {start: stop for start, stop in places(inside, base).items() if start not in known}
+            if new:
+                known.update(new)
+                spans = merged(known.items())
+                yield part, archive, [member for member in inside if base + member.header_offset in new]
+    warnings.skip("This file holds more ZIP archives than Peelback reads from one file.")
+
+
+def zip_members(data, archive, members, limit, password, warnings, archive_library):
+    for member in members:
+        file_type = stat.S_IFMT(member.external_attr >> 16)
+        name = member.orig_filename
+        if name.endswith("/") or file_type not in (0, stat.S_IFREG) or (
+                member.external_attr & 0x10 and not member.file_size):
+            continue
+        if not name or "\0" in name:
+            warnings.append(f"ZIP member has an invalid name: {name!r}")
+            name = name.replace("\0", "_") or "member"
+        if member.file_size > limit:
+            warnings.skip(f"Skipped ZIP member over output limit: {name}")
+            continue
+        if member.compress_type == 99:  # Python does not read AES encryption.
+            if find_libarchive(archive_library) is None:
+                warnings.skip(f"Skipped ZIP member {name[:200]}: AES encryption requires libarchive", "unsupported")
+                continue
+            try:
+                for _, contents in libarchive_members(zip_of_one(data, member), "zip", limit, password, warnings,
+                                                      archive_library, name):
+                    yield name, contents
+            except FormatError as exc:
+                warnings.skip(f"Skipped ZIP member {name[:200]}: {exc}", lock_of(str(exc)))
+            continue
+        encrypted, lock = member.flag_bits & 1, None
+        for guess in passwords_to_try(password) if encrypted else (None,):
+            try:
+                with archive.open(member, pwd=guess) as stream:
+                    contents = bounded_read(stream, limit)
+                break
+            except NotImplementedError as exc:  # Another password changes nothing.
+                problem, contents = exc, None
+                lock = "unsupported" if member.flag_bits & 0x40 else None
+                break
+            except ZIP_ERRORS as exc:
+                problem, contents = exc, None
+                lock = "password" if encrypted else None
+        if contents is None:
+            if encrypted and isinstance(problem, (zipfile.BadZipFile, zlib.error)):
+                problem = f"{problem}, probably because of a bad password"  # One in 256 passes the first check.
+            warnings.skip(f"Skipped ZIP member {name[:200]}: {problem}", lock)
+            continue
+        yield name, contents
 
 
 def zip_of_one(data, member):

@@ -197,6 +197,24 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(FormatError, "exceeds 128 MiB"):
             diff_reports(self.first, self.first)
 
+    def test_report_diff_refuses_fields_of_the_wrong_kind(self):
+        good = {"format": "pe", "input": {"name": "a.exe", "size": 1},
+                "section_entropies": [{"section": ".text", "entropy": 1.0, "raw_size": 5}]}
+        self.first.write_text(json.dumps(good))
+        for document in ({}, {"format": "pe"}, {"format": 5, "input": {}}, []):
+            self.second.write_text(json.dumps(document))
+            with self.assertRaisesRegex(FormatError, "Not a Peelback report"):
+                diff_reports(self.first, self.second)
+        for field, value in (("section_entropies", [None]), ("section_entropies", [{"section": ".text"}]),
+                             ("section_entropies", [{"section": ".text", "entropy": 9.0, "raw_size": "x"}]),
+                             ("input", {"name": "a.exe", "size": "x"}), ("tls_callbacks", ["x"]), ("yara_matches", [5]),
+                             ("capabilities", [{"abilities": [{}]}]), ("fingerprints", [["x"]]), ("iocs", {"urls": 5})):
+            with self.subTest(field=field, value=value):
+                self.second.write_text(json.dumps({**good, field: value}))
+                for pair in ((self.first, self.second), (self.second, self.first)):
+                    with self.assertRaisesRegex(FormatError, "Cannot compare these reports"):
+                        render_diff_markdown(diff_reports(*pair))
+
     def test_diff_session_hashes_the_reports_actually_compared(self):
         document = {"format": "pe", "input": {"name": "fixture.exe", "size": 10}}
         self.first.write_text(json.dumps(document))

@@ -47,7 +47,7 @@ The internal unpacker (`unpack.py`) refuses to run outside the worker. Container
 | .NET programs | Read without running them: metadata, Costura libraries, and compressed or hidden executables in resources. A resource that looks encrypted is reported, since only the program's own code can decrypt it. |
 | gzexe | Decompressed without running the shell wrapper |
 | .NET single-file bundle | Members extracted from manifest versions 1.0, 2.0 and 6.0 |
-| Archives | ZIP, ZIP self-extractors, TAR, gzip, bzip2, XZ, zlib, LZMA, Electron `.asar`, PyInstaller. Programs inside them are analyzed like any other layer and find the files that lie next to them. RAR, 7z, CAB, ar, CPIO and XAR use the bundled libarchive. Encrypted ZIP files open with the password you give, or with one of the usual sample passwords such as `infected`. |
+| Archives | ZIP, ZIP self-extractors, TAR, gzip, bzip2, XZ, zlib, LZMA, Electron `.asar`, PyInstaller. Programs inside them are analyzed like any other layer and find the files that lie next to them. RAR, 7z, CAB, ar, CPIO and XAR use the bundled libarchive. Encrypted ZIP files open with the password you give, or with one of the usual sample passwords such as `infected`. When one file holds several ZIP archives, Peelback reads all of them, while many tools show only the first or the last. |
 | Encodings | Base64, hex, PE overlays and single-byte XOR |
 
 Every PE also gets static triage: section entropy, packer fingerprints, imports and exports, TLS callbacks, Imphash, Rich header, crypto constants, resources, Authenticode signer, IOCs, stack strings, embedded drivers with BYOVD flags, .NET metadata and Costura resources, and the built-in YARA rules in `rules/`.

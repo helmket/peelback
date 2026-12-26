@@ -63,6 +63,7 @@ function reviewEngine() {
 
   // Keep only the documents that Peelback wrote. A JSON file from inside a sample can look like any of them, so below
   // the top of an output folder only what the reports there name counts, and in an archive only an output folder.
+  // A row marked `output` is the report of a run that was started from the page, wherever its input lies.
   function dropForeign(rows) {
     const named = new Set(), outputs = [];
     const read = folder => {
@@ -83,7 +84,8 @@ function reviewEngine() {
       .map(row => row.path.slice(0,-'report.json'.length)).sort((a,b) => a.length - b.length);
     for (const folder of folders) {
       // Another output folder may lie beside the files of this one. Peelback itself nests what it finds deeper.
-      if (named.has(folder + 'report.json') || place(folder)?.split('/').length > 2) continue;
+      if (named.has(folder + 'report.json') ||
+          !rows.get(folder + 'report.json').output && place(folder)?.split('/').length > 2) continue;
       outputs.push(folder);
       read(folder);
     }
@@ -239,7 +241,8 @@ function reviewEngine() {
     altered:list(saved).some(item => item?.path === row.path && item.altered) || undefined});
 
   // Whether a program inside has a report that is missing here or differs from the one Peelback wrote.
-  const unreadLayers = (row, rows) => list(row.doc.layers).some(layer => layer?.pe_report && !layerReport(row,layer,rows));
+  const unreadLayers = (row, rows) => list(row.doc.layers).some(layer => layer?.pe_report_omitted ||
+    layer?.pe_report && !layerReport(row,layer,rows));
 
   async function assess(row, rows, cache = new Map(), tick = () => {}) {
     const report = row.doc;
@@ -330,6 +333,8 @@ function reviewEngine() {
   const rebuildLimit = 'The unpacked program did not fit in the output limit';
 
   function describeResult(doc, item) {
+    if (item.altered) return {heading:'Report changed after the run', verifiedPath:null,
+      messages:['This report differs from the one Peelback wrote, so nothing in it is certain. Unpack the file again.']};
     const gaps = list(doc.sections_without_file_data);
     const missing = gaps.length;
     const partial = missing > 0 || doc.status === 'partial' || doc.extraction?.status === 'partial';
@@ -347,7 +352,7 @@ function reviewEngine() {
       ['Analysis image', doc.analysis_image, doc.analysis_image?.layout === 'file' ? 'Save analysis image' : 'Save memory image'],
       ['Section map', doc.section_map, 'Save section map']
     ].filter(([,ref]) => ref?.path && ref.retained !== false);
-    const output = !item.altered && candidates.find(([kind,ref]) => item.checks?.some(c =>
+    const output = candidates.find(([kind,ref]) => item.checks?.some(c =>
       c.kind === kind && c.path === ref.path && c.state === 'Match' && !c.range));
     const gapNames = gaps.map(g => g?.section || 'unnamed').join(', ');
     const stopped = stoppedEarly(doc);
@@ -363,10 +368,7 @@ function reviewEngine() {
     const full = list(item.warnings ?? doc.warnings).some(w => /output limit|payloads than Peelback keeps/.test(w));
     let extracted = 0;
     let heading;
-    if (item.altered) {
-      heading = 'Report changed after the run';
-      messages.push('This report differs from the one Peelback wrote, so nothing in it is certain. Unpack the file again.');
-    } else if (!item.checks) {
+    if (!item.checks) {
       heading = 'Saved report';
       messages.push('This snapshot contains the earlier results. Add the original output folder to check the files again.');
     } else if (doc.status === 'invalid') {
@@ -693,7 +695,10 @@ function reviewEngine() {
   // The report on the program that a result is about: the innermost one where Peelback analyzed it.
   function programReport(row, rows) {
     const doc = row.doc, final = doc?.final_result;
-    return layerReport(row,list(doc?.layers)[final?.analysis_layer ?? final?.layer],rows) ?? row;
+    const layer = list(doc?.layers)[final?.analysis_layer ?? final?.layer];
+    // What the outer file is does not describe the program inside, even if the report on that one is not here.
+    if (layer?.pe_report_omitted || layer?.pe_report) return layerReport(row,layer,rows) ?? {doc:{}};
+    return row;
   }
 
   // What each program did in the emulator, grouped by kind: the input first, then the programs inside it.
@@ -793,9 +798,9 @@ function reviewEngine() {
 
   function session(rows, assessments, settings, comparison, runtime) {
     const documents = Object.create(null);
-    const files = [...rows.values()].map(({path, size, sha256, doc, error}) => {
+    const files = [...rows.values()].map(({path, size, sha256, doc, error, output}) => {
       if (doc && sha256) documents[sha256] = doc;
-      return {path, size, sha256, error, document: !!doc};
+      return {path, size, sha256, error, document: !!doc, output: !!output};
     });
     return {schema: 'peelback-review/1', version, saved: new Date().toISOString(),
       runtime, settings, files, documents, assessments, comparison,
@@ -812,7 +817,9 @@ function reviewEngine() {
           !(digestPattern.test(f.sha256) || (f.error && !f.sha256))) throw Error('Invalid session file');
       const doc = f.document ? data.documents[f.sha256] : undefined;
       if (f.document && !(isReport(doc) || isLog(doc) || isRun(doc))) throw Error('Invalid saved document');
-      rows.set(path, {path, size: f.size, sha256: f.sha256, doc, error: f.error});
+      // Older sessions do not say which reports came from the page. Their folders were named like this.
+      const output = f.output ?? /\.unpacked(-\d+)?\/report\.json$/.test(path);
+      rows.set(path, {path, size: f.size, sha256: f.sha256, doc, error: f.error, output});
     }
     return dropForeign(rows);
   }

@@ -107,6 +107,34 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(list(archive_members(stream.getvalue() + bytes(7), "zip", 5, None, [])),
                          [("test.txt", b"hello")])
 
+    def test_every_zip_archive_in_a_file_is_read(self):
+        def archive_of(comment=b"", **files):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as archive:
+                for name, data in files.items():
+                    archive.writestr(name, data)
+                archive.comment = comment
+            return stream.getvalue()
+
+        one, two, empty = archive_of(a=b"1"), archive_of(b=b"2"), archive_of()
+        nested = archive_of(inner=one)
+        both = io.BytesIO(one)
+        with zipfile.ZipFile(both, "a") as archive:
+            archive.writestr("b", b"2")
+        fake = b"PK\x05\x06" + struct.pack("<4H2IH", 0, 0, 1, 1, 46, 7, 0)
+        for data, names, notes in (
+                (one + two, "ba", "more than one"), (one + b"junk" + two + empty, "ba", "more than one"),
+                (archive_of(two, a=b"1"), "ba", "more than one"), (archive_of(empty, a=b"1"), "a", "more than one"),
+                (one + fake, "a", "Damaged ZIP directory"), (both.getvalue(), "ab", ""), (nested, ["inner"], ""), (empty, "", ""),
+                (one * 40, "a" * 33, "more ZIP archives than")):
+            with self.subTest(names=names, notes=notes):
+                warnings = []
+                self.assertEqual([name for name, _ in archive_members(data, "zip", 1 << 20, None, warnings)], list(names))
+                self.assertIn(notes, " ".join(warnings))
+                self.assertEqual(bool(warnings), bool(notes))
+        with self.assertRaisesRegex(FormatError, "Damaged ZIP directory"):
+            list(archive_members(one[:-22] + fake, "zip", 1 << 20, None, []))
+
     def test_zip_dos_directory_and_split_archive(self):
         stream = io.BytesIO()
         with zipfile.ZipFile(stream, "w") as archive:

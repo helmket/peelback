@@ -34,7 +34,7 @@ from unpack_carve import (
 )
 import unpack_child
 from unpack_formats import (
-    ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, STREAM_FORMATS,
+    ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, JOINED_ZIPS, MAX_MEMBER, STREAM_FORMATS,
     FormatError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
     detect_format, find_archive, has_zip_directory, upx_decode,
 )
@@ -2168,7 +2168,7 @@ class LayerWalker:
                 return
             entry.update(status="partial" if len(self.layers) > before else "blocked", reason=str(exc))
         else:
-            entry["status"] = "partial" if len(self.warnings) != warnings_before else "decoded"
+            entry["status"] = "partial" if any(warning != JOINED_ZIPS for warning in self.warnings[warnings_before:]) else "decoded"
 
     def final_result(self):
         """The innermost program on the main path: through every packer around it and out of every loader.

@@ -280,7 +280,7 @@ def _summary(folder, stage, files, mismatches, password=""):
                                            "rebuild_omitted", "transport_limited") if report.get(key)}
     _add_list(result, "reservations", [_cut(item) for item in reservations(report)])
     layers = report.get("layers") or []
-    layer_keys = ("id", "parent", "name", "origin", "format", "run", "path", "pe_report", "status", "reason",
+    layer_keys = ("id", "parent", "name", "origin", "format", "run", "path", "pe_report", "pe_report_omitted", "status", "reason",
                   "launch_uncertain", "retained", "still_packed", "depth_limit", "not_emulated", "emulator_stopped")
     _add_list(result, "layers", [{k: item[k] for k in layer_keys if k in item and item[k] not in (None, "")}
                                  for item in layers])
@@ -303,7 +303,8 @@ def _summary(folder, stage, files, mismatches, password=""):
         result["final_result_note"] = _cut(note)
     warnings, packers, seen = [], {}, {}
     analyzed = final.get("analysis_layer", final.get("layer", final.get("id")))
-    program = next((item["pe_report"] for item in layers if item["id"] == analyzed and item.get("pe_report")), "report.json")
+    layer = next((item for item in layers if item["id"] == analyzed), {})
+    program = None if layer.get("pe_report_omitted") else layer.get("pe_report") or "report.json"
     nested = (item["pe_report"] for item in layers if item.get("pe_report"))
     for path in dict.fromkeys(("report.json", *nested)):
         if path not in files:
@@ -311,6 +312,7 @@ def _summary(folder, stage, files, mismatches, password=""):
         doc = report if path == "report.json" else _json(stage, path, files[path])
         warnings.extend(doc.get("warnings") or [])
         if path == program and doc.get("about"):
+            result["about_file"] = _cut(layer["name"] if program != "report.json" else doc["input"]["name"])
             result["about"] = [_cut(sentence) for sentence in doc["about"]["text"]]
             # What it links to, which does not prove that it does any of it.
             _add_list(result, "can", [ability["can"] for area in doc.get("capabilities", ()) for ability in area["abilities"]], 40)
@@ -579,7 +581,7 @@ def status(_arguments):
 
 TOOLS = [
     {"name": "unpack_file", "description": "Unpack one file with the local Peelback service and summarize verified findings: what the program "
-     "claims to be (about), what it did in the emulator (behavior) and what its linked functions allow (can), which is no proof of use.",
+     "claims to be (about, for about_file), what it did in the emulator (behavior) and what its linked functions allow (can), which is no proof of use.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "Local regular file path."},
        "output_dir": {"type": "string", "description": "Optional empty output folder."},
        "password": {"type": "string", "description": "Password of an encrypted ZIP; other encrypted archives cannot be opened. The usual ones for samples, such as infected, are tried anyway."}},

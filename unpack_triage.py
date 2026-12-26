@@ -1710,6 +1710,8 @@ def reservations(report):
     said += (report.get("resources") or {}).get("left_out", ())
     if report.get("transport_limited"):
         said.append("The full results exceeded the output limit. This report lists the results that fit.")
+    if any(layer.get("pe_report_omitted") for layer in layers):
+        said.append("Reports on some programs inside did not fit, so what those are and did is not listed.")
     if any(layer.get("emulator_stopped") for layer in layers) or unicorn.get("emulator_error") or (
             unicorn.get("status") == "failed" and unicorn.get("error")):
         said.append("The emulator stopped early with an error, so more may be hidden.")
@@ -1743,11 +1745,14 @@ def _saved(item):
 
 
 def _describe_program(report, read_report):
-    """What the program on offer is, did and can do. That is the innermost one where its own report is at hand."""
+    """What the program on offer is, did and can do. That is the innermost one if it has a report of its own."""
     final = report.get("final_result") or {}
     layer = next((layer for layer in report.get("layers") or ()
-                  if layer["id"] == final.get("analysis_layer", final.get("layer")) and layer.get("pe_report")), None)
-    program = read_report(layer["pe_report"]) if layer and read_report else report
+                  if layer["id"] == final.get("analysis_layer", final.get("layer"))), {})
+    if layer.get("pe_report_omitted"):
+        program = {}
+    else:
+        program = read_report(layer["pe_report"]) if layer.get("pe_report") and read_report else report
     lines = []
     if program.get("about"):
         # Peelback names what it restores itself, and that name says nothing.

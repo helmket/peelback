@@ -1,5 +1,6 @@
 """Report diff mode: compare two unpacker reports or output directories across builds."""
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -73,9 +74,18 @@ def load_report(path):
         data = json.loads(raw.decode("utf-8-sig"))
     except (OSError, ValueError, RecursionError) as exc:
         raise FormatError(f"Could not read JSON report {p}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise FormatError(f"Invalid report structure in {p}")
+    if not (isinstance(data, dict) and isinstance(data.get("format"), str) and isinstance(data.get("input"), dict)):
+        raise FormatError(f"Not a Peelback report: {p}")
     return data, p, sha256(raw).hexdigest()
+
+
+@contextmanager
+def _expected_fields():
+    """The reports come from the user, so any field in them can hold any kind of value."""
+    try:
+        yield
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as exc:
+        raise FormatError(f"Cannot compare these reports, a field is missing or of the wrong kind: {exc!r}") from exc
 
 
 def _set_diff(old_iter, new_iter):
@@ -105,7 +115,11 @@ def _sections(report):
 def diff_reports(old_path, new_path):
     old_rep, old_file, old_hash = load_report(old_path)
     new_rep, new_file, new_hash = load_report(new_path)
+    with _expected_fields():
+        return _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash)
 
+
+def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
     old_in = old_rep.get("input") or {}
     new_in = new_rep.get("input") or {}
 
@@ -213,6 +227,11 @@ def diff_reports(old_path, new_path):
 
 
 def render_diff_markdown(diff):
+    with _expected_fields():
+        return _diff_markdown(diff)
+
+
+def _diff_markdown(diff):
     lines = ["# Peelback Report Diff", ""]
     for label, item in (("Old", diff["old"]), ("New", diff["new"])):
         digest = (item.get("sha256") or "")[:16]

@@ -149,28 +149,6 @@ function serve() {
     });
     await page.getByRole('button',{name:'Unpack',exact:true}).waitFor();
     await savedLocally();
-    // A screen saver is a program, so it can be unpacked again like an .exe.
-    await page.route('**/api/unpack',route => route.fulfill({contentType:'application/zip',
-      body:Buffer.from('UEsDBBQAAAAAAAAAIQDrak5TjgAAAI4AAAALAAAAcmVwb3J0Lmpzb257ImZvcm1hdCI6InppcCIsImlucHV0Ijp7Im5hbWUiOiJkcm9wcGVkLnR4dCIsInNoYTI1NiI6IjlmODZkMDgxODg0YzdkNjU5YTJmZWFhMGM1NWFkMDE1YTNiZjRmMWIyYjBiODIyY2QxNWQ2YzE1YjBmMDBhMDgifSwic3RhdHVzIjoiZGVjb2RlZCJ9UEsDBBQAAAAAAAAAIQBdm7CPAgAAAAIAAAASAAAAbGF5ZXJzL2ludm9pY2Uuc2NyTVpQSwECFAMUAAAAAAAAACEA62pOU44AAACOAAAACwAAAAAAAAAAAAAAgAEAAAAAcmVwb3J0Lmpzb25QSwECFAMUAAAAAAAAACEAXZuwjwIAAAACAAAAEgAAAAAAAAAAAAAAgAG3AAAAbGF5ZXJzL2ludm9pY2Uuc2NyUEsFBgAAAAACAAIAeQAAAOkAAAAAAA==','base64')}));
-    await page.getByRole('button',{name:'Unpack',exact:true}).click();
-    await page.locator('nav button').filter({hasText:'Files'}).click();
-    await page.locator('.files tr').filter({hasText:'invoice.scr'}).getByRole('button',{name:'Unpack'}).waitFor();
-    await savedLocally();
-    await page.reload();
-    await page.getByRole('button',{name:'Delete dropped.txt'}).click();
-    await page.locator('#sessions').getByText('Cancel',{exact:true}).click();
-    await page.locator('#sessions .resume').filter({hasText:'dropped.txt'}).click();
-    await savedLocally();
-    await page.click('#reset');
-    await page.getByRole('button',{name:'Delete dropped.txt'}).click();
-    await page.getByText('Confirm delete').click();
-    await page.locator('#sessions .resume').filter({hasText:'dropped.txt'}).waitFor({state:'detached'});
-    await page.reload();
-    await page.locator('#recent').waitFor();
-    assert.equal(await page.locator('#sessions .resume').count(),6);
-    assert.equal(await page.locator('#sessions').getByText('dropped.txt').count(),0);
-    // A refused password is said, a new try replaces the empty one, and the download drops the archive ending.
-    const packed = Buffer.from('archive'), program = Buffer.from('program');
     const zip = files => {
       const parts = [], central = [];
       let at = 0;
@@ -195,6 +173,41 @@ function serve() {
       end.writeUInt32LE(at,16);
       return Buffer.concat([...parts,...central,end]);
     };
+    // A screen saver is a program, so it can be unpacked again like an .exe.
+    await page.route('**/api/unpack',route => route.fulfill({contentType:'application/zip',
+      body:Buffer.from('UEsDBBQAAAAAAAAAIQDrak5TjgAAAI4AAAALAAAAcmVwb3J0Lmpzb257ImZvcm1hdCI6InppcCIsImlucHV0Ijp7Im5hbWUiOiJkcm9wcGVkLnR4dCIsInNoYTI1NiI6IjlmODZkMDgxODg0YzdkNjU5YTJmZWFhMGM1NWFkMDE1YTNiZjRmMWIyYjBiODIyY2QxNWQ2YzE1YjBmMDBhMDgifSwic3RhdHVzIjoiZGVjb2RlZCJ9UEsDBBQAAAAAAAAAIQBdm7CPAgAAAAIAAAASAAAAbGF5ZXJzL2ludm9pY2Uuc2NyTVpQSwECFAMUAAAAAAAAACEA62pOU44AAACOAAAACwAAAAAAAAAAAAAAgAEAAAAAcmVwb3J0Lmpzb25QSwECFAMUAAAAAAAAACEAXZuwjwIAAAACAAAAEgAAAAAAAAAAAAAAgAG3AAAAbGF5ZXJzL2ludm9pY2Uuc2NyUEsFBgAAAAACAAIAeQAAAOkAAAAAAA==','base64')}));
+    await page.getByRole('button',{name:'Unpack',exact:true}).click();
+    await page.locator('nav button').filter({hasText:'Files'}).click();
+    const invoice = page.locator('.files tr').filter({hasText:'invoice.scr'});
+    await invoice.getByRole('button',{name:'Unpack'}).waitFor();
+    // Its own result lies inside the first one, and is still there in the saved session.
+    await page.unroute('**/api/unpack');
+    await page.route('**/api/unpack',route => route.fulfill({contentType:'application/zip',
+      body:zip([['report.json',Buffer.from(JSON.stringify({format:'pe',status:'decoded',
+        input:{name:'invoice.scr',sha256:hash(route.request().postDataBuffer())}}))]])}));
+    await invoice.getByRole('button',{name:'Unpack'}).click();
+    const inside = 'dropped.txt.unpacked/layers/invoice.scr.unpacked/report.json';
+    const reportNames = () => page.locator('#view select').first().evaluate(select => [...select.options].map(option => option.value));
+    await page.waitForFunction(value => document.querySelector('#view select')?.value === value,inside);
+    assert.deepEqual(await reportNames(),['dropped.txt.unpacked/report.json',inside]);
+    await savedLocally();
+    await page.reload();
+    await page.getByRole('button',{name:'Delete dropped.txt'}).click();
+    await page.locator('#sessions').getByText('Cancel',{exact:true}).click();
+    await page.locator('#sessions .resume').filter({hasText:'dropped.txt'}).click();
+    await page.waitForFunction(value => document.querySelector('#view select')?.value === value,inside);
+    assert.deepEqual(await reportNames(),['dropped.txt.unpacked/report.json',inside]);
+    await savedLocally();
+    await page.click('#reset');
+    await page.getByRole('button',{name:'Delete dropped.txt'}).click();
+    await page.getByText('Confirm delete').click();
+    await page.locator('#sessions .resume').filter({hasText:'dropped.txt'}).waitFor({state:'detached'});
+    await page.reload();
+    await page.locator('#recent').waitFor();
+    assert.equal(await page.locator('#sessions .resume').count(),6);
+    assert.equal(await page.locator('#sessions').getByText('dropped.txt').count(),0);
+    // A refused password is said, a new try replaces the empty one, and the download drops the archive ending.
+    const packed = Buffer.from('archive'), program = Buffer.from('program');
     const input = {name:'locked.zip',sha256:hash(packed)};
     const locked = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'partial',layers:[{id:0,parent:null,format:'zip',locked:'password'}],
       warnings:["Skipped ZIP member a.exe: Bad password for file 'a.exe'"]}))]]);
@@ -236,6 +249,68 @@ function serve() {
     await page.locator('.files .primary.unpack').click();
     await page.getByRole('heading',{name:'Protected by a password'}).waitFor();
     assert.equal(await page.getByRole('alert').count(),0);
+    // Every download holds the file its button names, and a layer opens its own report.
+    const pages = Buffer.from('line of text\n'.repeat(30000)), rebuilt = Buffer.from('rebuilt');
+    const about = (name,data) => ({path:name,size:data.length,sha256:hash(data)});
+    const outcome = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'decoded',layers:[
+      {id:0,parent:null,format:'zip',name:'locked.zip'},
+      {id:1,parent:0,depth:1,format:'pe',name:'tool.exe',status:'decoded',pe_report:'pe/0001/report.json',
+        result:about('pe/0001/rebuilt.exe',rebuilt),...about('layers/tool.exe',program)},
+      {id:2,parent:0,depth:1,name:'long.txt',status:'unsupported',...about('layers/long.txt',pages)}]}))],
+      ['layers/tool.exe',program],['layers/long.txt',pages],['pe/0001/rebuilt.exe',rebuilt],
+      ['pe/0001/report.json',Buffer.from(JSON.stringify({format:'pe',input:{name:'tool.exe',sha256:hash(program)},
+        status:'decoded',rebuilt_pe:about('rebuilt.exe',rebuilt)}))]]);
+    await page.unroute('**/api/unpack');
+    await page.route('**/api/unpack',route => route.fulfill({contentType:'application/zip',body:outcome}));
+    await page.click('#reset');
+    await page.setInputFiles('#files',{name:'locked.zip',mimeType:'application/zip',buffer:packed});
+    await page.locator('.files .primary.unpack').click();
+    const saves = async (button,name,data) => {
+      const [file] = await Promise.all([page.waitForEvent('download'),button.click()]);
+      assert.equal(file.suggestedFilename(),name);
+      const bytes = await fs.readFile(await file.path());
+      if (data) assert.ok(bytes.equals(data),name);
+      return bytes;
+    };
+    const layer = name => page.locator('.layers tr').filter({hasText:name});
+    await saves(page.getByRole('button',{name:'Download all (.zip)'}),'locked.zip.results.zip',outcome);
+    await saves(layer('tool.exe').getByRole('button',{name:'Save file'}),'tool.exe',program);
+    await saves(layer('tool.exe').getByRole('button',{name:'Save unpacked'}),'tool.unpacked.exe',rebuilt);
+    await saves(layer('long.txt').getByRole('button',{name:'Save file'}),'long.txt',pages);
+    await layer('tool.exe').getByRole('button',{name:'Open report'}).click();
+    assert.equal(await page.locator('#view select').first().inputValue(),'locked.zip.unpacked/pe/0001/report.json');
+    await page.locator('nav button').filter({hasText:'Files'}).click();
+    await page.locator('.files tr').filter({hasText:'long.txt'}).getByRole('button',{name:'Preview'}).click();
+    for (const [button,position] of [['#next','2 of 3'],['#next','3 of 3'],['#previous','2 of 3']]) {
+      await page.click(button);
+      await page.locator('#position').filter({hasText:position}).waitFor();
+    }
+    await page.click('#closePreview');
+    await page.locator('nav button').filter({hasText:'Compare'}).click();
+    await page.getByText('Compare files',{exact:true}).click();
+    const compared = await saves(page.getByRole('button',{name:'Download comparison'}),'comparison.json');
+    assert.equal(JSON.parse(compared).identical,false);
+    // A report that differs from its index backs no claim, neither about the program nor about its files.
+    await page.click('#reset');
+    const claims = {format:'pe',input:{name:'claims.exe'},about:{text:['A harmless program.']},actions:[{what:'Printed text',detail:'hello'}],
+      packer_candidates:[{family:'ASPack'}],capabilities:[{area:'Registry',count:1,abilities:[],functions:['RegOpenKeyA']}],
+      warnings:['A warning'],rebuilt_pe:about('a.exe',program),layers:[{path:5,origin:'x',name:'odd'}]};
+    const indexed = digest => [json('report.json',claims),{name:'a.exe',mimeType:'application/octet-stream',buffer:program},
+      json('integrity.json',{format:'integrity-v1',input:{name:'Output folder'},artifacts:[{path:'report.json',sha256:digest}]})];
+    const shown = async () => (await page.locator('#view').innerText()).match(/harmless|What it did|ASPack|RegOpenKeyA|Warnings|Technical/g) ?? [];
+    await page.setInputFiles('#files',indexed(hash(Buffer.from(JSON.stringify(claims)))));
+    await page.getByRole('heading',{name:'About claims.exe'}).waitFor();
+    assert.ok((await shown()).length > 4);
+    for (const open of [async () => { await page.click('#reset'); await page.setInputFiles('#files',indexed('0'.repeat(64))); },
+      async () => { await savedLocally(); await page.reload(); await page.locator('#sessions .resume').first().click(); }]) {
+      await open();
+      await page.locator('nav button').filter({hasText:'Results'}).click();
+      await page.getByRole('heading',{name:'Report changed after the run'}).waitFor();
+      assert.deepEqual(await shown(),[]);
+      await page.getByRole('button',{name:'View raw report',exact:true}).waitFor();
+      await page.locator('nav button').filter({hasText:'Files'}).click();
+      assert.equal(await page.locator('.files .found').count(),0);
+    }
     // Two results with files of the same name, long lists and a network log that was changed.
     await page.unroute('**/api/unpack');
     const exe = value => ({path:'images/rebuilt.exe',size:value.length,sha256:hash(value)});

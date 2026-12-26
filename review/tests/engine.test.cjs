@@ -150,6 +150,26 @@ test('a file from inside a sample never counts as a document of Peelback', () =>
   assert.ok(!engine.isReport({format:'x',input:'y'}));
 });
 
+test('a file from a result that was unpacked from the page keeps its own result', () => {
+  const report = extra => ({format:'pe',input:{name:'a'},...extra});
+  const nested = 'a.exe.unpacked/layers/0001-b.exe.unpacked/';
+  const docs = {'a.exe.unpacked/report.json':report(),[nested + 'report.json']:report({layers:[{pe_report:'pe/0001/report.json'}]}),
+    [nested + 'pe/0001/report.json']:report(),[nested + 'layers/x/report.json']:report(),
+    'a.exe.unpacked/layers/0002-c.exe.unpacked/report.json':report()};
+  const digits = [...'12345'];
+  const rows = () => new Map(Object.entries(docs).map(([path,doc],i) => [path,
+    {path,doc,size:1,sha256:digits[i].repeat(64),extracted:true,output:[0,1].includes(i)}]));
+  const kept = map => [...map.values()].filter(row => row.doc).map(row => row.path);
+  const wanted = Object.keys(docs).slice(0,3);
+  assert.deepEqual(kept(engine.dropForeign(rows())),wanted);
+  const saved = () => JSON.parse(JSON.stringify(engine.session(engine.dropForeign(rows()),[],{},null,'test')));
+  assert.deepEqual(kept(engine.restore(saved())),wanted);
+  assert.deepEqual(kept(engine.restore(JSON.parse(JSON.stringify(engine.session(engine.restore(saved()),[],{},null,'test'))))),wanted);
+  const older = saved();
+  for (const file of older.files) delete file.output;
+  assert.deepEqual(kept(engine.restore(older)),wanted);
+});
+
 test('the outermost report comes first and text is known by its bytes', () => {
   const doc = {format:'pe',input:{}};
   const rows = new Map(['out/pe/0001/report.json','out/integrity.json','out/a.bin','out/report.json'].map(path =>
@@ -510,9 +530,13 @@ test('the report of the innermost program describes it, and every program keeps 
     rows.get('run/pe/0001/report.json').sha256 = digest;
     outer.layers.length = 2;
     assert.equal(engine.actionLists(row,rows).length,used);
-    assert.equal(engine.programReport(row,rows).doc,used === 2 ? inner : outer);
+    assert.deepEqual(engine.programReport(row,rows).doc,used === 2 ? inner : {});
     assert.deepEqual((await engine.assess(row,rows)).checks.filter(check => check.kind === 'Child report').map(check => check.state),[state]);
   }
+  // One that did not fit in the output is not here, and the outer program is no stand-in for it.
+  const left = {...outer,layers:[outer.layers[0],{id:1,parent:0,pe_report_omitted:true}]};
+  assert.deepEqual(engine.programReport({path:'run/report.json',doc:left},rows).doc,{});
+  assert.ok(engine.unreadLayers({path:'run/report.json',doc:left},rows));
   inner.rebuilt_pe = {size:30,contents:[{kind:'Data',size:30}]};
   assert.deepEqual(engine.makeup(row,program).map(file => [file.label,file.size]),[['File as given',10],['Unpacked program',30]]);
   for (const bad of [{},{layers:'bad',actions:'bad',contents:7,final_result:{layer:9}}]) {

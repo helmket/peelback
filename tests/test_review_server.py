@@ -265,6 +265,37 @@ class QueueTests(unittest.TestCase):
                 self.assertIn("Request log not saved.", summary)
                 self.assertNotIn("[Request log]", summary)
 
+    def test_an_inner_report_that_does_not_fit_is_not_replaced_by_the_outer_one(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as target:
+            output, target = Path(folder), Path(target)
+            about = {"about": {"text": ["Outer program."]}, "capabilities": [{"area": "Files", "count": 1, "abilities": [{"can": "read files"}]}]}
+            inner = {"format": "pe", "input": {"name": "inner.dll"}, "about": {"text": ["Inner."]}, "warnings": ["w" * 5000]}
+            report = {"format": "pe", "input": {"name": "outer.exe", "size": 1}, "status": "payload-extracted", "warnings": [], **about,
+                      "final_result": {"layer": 1, "path": "inner.dll", "sha256": sha256(b"program").hexdigest(), "size": 7},
+                      "layers": [{"id": 0, "parent": None, "name": "outer.exe", "format": "pe", "status": "unpacked", "size": 1},
+                                 {"id": 1, "parent": 0, "name": "inner.dll", "format": "pe", "status": "inspected", "size": 7,
+                                  "pe_report": "pe/0001/report.json"}]}
+            (output / "pe/0001").mkdir(parents=True)
+            (output / "inner.dll").write_bytes(b"program")
+            (output / "summary.md").write_text("Stale")
+            (output / "pe/0001/report.json").write_text(json.dumps(inner))
+            (output / "report.json").write_text(json.dumps(report))
+            for limit, omitted in ((5000, True), (100_000, False)):
+                with self.subTest(limit=limit), self.limited_archive(output, limit) as bundle:
+                    result = target / str(limit)
+                    bundle.extractall(result)
+                    layer = json.loads((result / "report.json").read_text())["layers"][1]
+                    self.assertEqual((layer.get("pe_report_omitted"), "pe_report" in layer), (omitted or None, not omitted))
+                    text = (result / "summary.md").read_text()
+                    files = mcp_server._files(result)
+                    said = mcp_server._summary(result, result, files, mcp_server._integrity(result, files))
+                    self.assertEqual((said.get("about"), said.get("about_file"), said.get("can")),
+                                     (None, None, None) if omitted else (["Inner."], "inner.dll", None))
+                    for part in ("Outer program.", "read files"):
+                        self.assertNotIn(part, text)
+                    self.assertEqual("Reports on some programs inside did not fit" in text, omitted)
+                    self.assertEqual("Reports on some programs inside did not fit" in " ".join(said["reservations"]), omitted)
+
     def test_fallback_bundle_retains_input_identity_and_passes_mcp_integrity(self):
         with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)

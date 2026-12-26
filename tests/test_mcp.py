@@ -195,6 +195,7 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(folder.parent, Path(self.temp.name).resolve() / ".peelback" / "results")
         self.assertEqual(summary["packers"], ["FSG"])
         self.assertEqual(summary["behavior"], {"Started a program": ["sample command", "b.exe"], "Printed text": ["Hi"]})
+        self.assertEqual(summary["about_file"], "a.exe")
         self.assertEqual((summary["about"], summary["can"]), (["This is a 32-bit Windows desktop program."], ["read the registry"]))
         self.assertEqual(summary["final_result_note"], "A better program was not kept.")
         self.assertTrue(summary["final"]["loader_started"])
