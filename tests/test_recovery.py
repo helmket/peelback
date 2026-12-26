@@ -556,6 +556,14 @@ class LayerTests(unittest.TestCase):
         again = self.walker((None, "sections-recovered", {}), (0, "payload-extracted", {"origin": REPACKED, "run": "started"}),
                             *[(at, "inspected", {"run": "started", "sha256": "child"}) for at in (0, 1)])
         self.assertEqual((again.final_result()["layer"], "uncertain" in again.final_result()), (3, False))
+        # Only the one that the packed form started, with its own arguments, went on to another program.
+        inside = (2, "inspected", {"run": "started"})
+        further = self.walker(*[(layer["parent"], "payload-extracted", layer) for layer in again.layers], inside)
+        self.assertEqual((further.final_result()["layer"], "uncertain" in further.final_result()), (4, False))
+        # The packed form also started a library. That stays known when the unpacked form does nothing.
+        packed = (None, "sections-recovered", {}), (0, "inspected", {"origin": REPACKED, "run": "started"})
+        library = self.walker(*packed, (0, "inspected", {"run": "started", "dll": True}))
+        self.assertEqual(library.final_result()["layer"], 2)
         damaged = self.walker((None, "decoded", {"format": "zip"}), (0, "invalid", {}))
         self.assertIsNone(damaged.final_result())
 
@@ -635,6 +643,9 @@ class LayerTests(unittest.TestCase):
             ("Tried to reach", "http://sent.test/b"), ("Tried to reach", "ftp.test"),
             ("Prepared to contact, but sent nothing", "http://Only.test/a"), ("Prepared to contact, but sent nothing", "web.test"),
             ("This list is not complete", "Peelback lists 1 more download only in network.json")])
+        # An event that was not recorded may be the request.
+        said = unpack_describe.network_actions({"network": {"prepared": ["web.test"], "dropped_events": 1}})
+        self.assertEqual(said[0], {"what": "Prepared to contact", "detail": "web.test"})
 
     def test_many_copies_of_one_program_hide_no_other(self):
         found = [(None, b"", {"sha256": name}) for name in ["same"] * 600 + ["other"]]
@@ -655,6 +666,9 @@ class LayerTests(unittest.TestCase):
             self.assertFalse(budget.full)
         appended = [item.data for item in unpack.overlay_payloads(b"\1" * 64 + PROGRAM * 30 + other, "", Budget())]
         self.assertEqual([appended.count(PROGRAM), appended.count(other)], [1, 1])
+        with patch("unpack_carve.MAX_PLACES", 20):
+            list(unpack.overlay_payloads(b"\1" * 64 + PROGRAM * 30 + other, "", budget := Budget()))
+        self.assertTrue(budget.full)
 
     def test_a_layer_that_may_be_set_to_run_later_says_so(self):
         walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}))
@@ -770,6 +784,16 @@ class LayerTests(unittest.TestCase):
         found = walker.final_result()
         self.assertEqual((found["layer"], "uncertain" in found), (9, False))
 
+    def test_the_copy_that_was_unpacked_is_the_result(self):
+        inner, rebuilt = (0, "decoded", {"format": "zip"}), {"path": "rebuilt.exe", "size": 9, "sha256": "9"}
+        for first, second, layer in (({"still_packed": True}, {"result": rebuilt}, 4), ({"result": rebuilt}, {}, 3), ({}, {}, 3)):
+            walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner,
+                                 *[(at, "sections-recovered", {"sha256": "copy", **more}) for at, more in ((1, first), (2, second))])
+            for item in walker.layers[:3]:
+                del item["executable"]
+            found = walker.final_result()
+            self.assertEqual((found["layer"], "still_packed" in found, "uncertain" in found), (layer, False, False))
+
     def test_only_programs_on_the_way_count_for_a_copy(self):
         inner = (0, "decoded", {"format": "zip"})
         walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner, (1, "inspected", {"sha256": "copy"}),
@@ -779,6 +803,17 @@ class LayerTests(unittest.TestCase):
             del item["executable"]
         found = walker.final_result()
         self.assertEqual((found["layer"], "uncertain" in found), (8, False))
+        # Both copies start the same loader. What that one does next to other files decides.
+        for runs, layer, uncertain in ((("released", "scheduled"), 8, False), (("scheduled", "released"), 7, False),
+                                       (("scheduled", "scheduled"), 7, True)):
+            walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner,
+                                 *[(at, "payload-extracted", {"sha256": "copy"}) for at in (1, 2)],
+                                 *[(at, "payload-extracted", {"sha256": "loader", "run": "started"}) for at in (3, 4)],
+                                 *[(at, "inspected", {"run": run}) for at, run in zip((5, 6), runs)])
+            for item in walker.layers[:3]:
+                del item["executable"]
+            found = walker.final_result()
+            self.assertEqual((found["layer"], "uncertain" in found), (layer, uncertain), runs)
 
     def test_archives_that_share_their_contents_are_followed_once(self):
         layers, last = [(None, "decoded", {"format": "zip"})], [0]
@@ -803,7 +838,25 @@ class LayerTests(unittest.TestCase):
 
     def test_final_result_survives_a_file_that_contains_itself(self):
         walker = self.walker((None, "payload-extracted", {}), (0, "payload-extracted", {}), (1, "duplicate", {"duplicate_of": 0}))
-        self.assertIsNone(walker.final_result())
+        self.assertEqual(walker.final_result()["layer"], 1)
+        self.assertIn("lead back to each other", walker.final_note)
+        started = {"run": "started"}
+        # The packed program starts a changed copy of itself, which unpacks to the same program.
+        walker = self.walker((None, "sections-recovered", {}), (0, "sections-recovered", {**started, "unpacked": True}),
+                             (1, "payload-extracted", {**started, "origin": REPACKED, "sha256": "plain"}), (2, "inspected", started),
+                             (0, "duplicate", {**started, "origin": REPACKED, "duplicate_of": 2, "sha256": "plain"}))
+        found = walker.final_result()
+        self.assertEqual((found["layer"], "uncertain" in found, walker.final_note), (3, False, None))
+
+    def test_programs_that_all_start_each_other_do_not_take_long(self):
+        number = 14
+        layers = [(None, "payload-extracted", {})] + [(0, "payload-extracted", {"run": "started"}) for _ in range(number)]
+        layers += [(parent, "duplicate", {"run": "started", "duplicate_of": other, "sha256": str(other)})
+                   for parent in range(1, number + 1) for other in range(1, number + 1) if other != parent]
+        walker = self.walker(*layers)
+        started = time.monotonic()
+        self.assertTrue(walker.final_result()["uncertain"])
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_copies_of_one_program_are_visited_once(self):
         walker = self.walker((None, "payload-extracted", {"depth": 0, "name": "loader.exe"}))
@@ -982,6 +1035,19 @@ class EmulatedLayerTests(unittest.TestCase):
             report = self.report(self.PACKED, emulate, max_output=1)
         self.assertIn("rebuilt.exe: The network log did not fit in the output limit.", report["warnings"])
         self.assertIn("Tried to reach", [item["what"] for item in report["actions"]])
+        cut = {"destinations_left_out": 1, "dropped_events": 2, "retained": False}
+        self.assertEqual([item["detail"] for item in unpack_describe.network_actions({"network": cut})],
+                         ["Peelback leaves out 1 more place", "Peelback did not record 2 further network events"])
+
+    def test_a_merged_network_log_keeps_what_is_new(self):
+        busy = {"events": [{"api": "send", "host": "a.test"}] * 2048, "dropped_events": 0}
+        late = {"events": [{"api": "winhttp.dll!WinHttpConnect", "host": "b.test"}, {"api": "send", "host": "b.test"}], "dropped_events": 0}
+        with tempfile.TemporaryDirectory() as folder:
+            unpack_network.write_merged(Path(folder), [busy, late])
+            log = json.loads((Path(folder) / "network.json").read_text())
+        self.assertEqual((log["event_count"], log["dropped_events"]), (2048, 2))
+        self.assertEqual([(item["host"], item["run"], item["sequence"]) for item in log["events"][-3:]],
+                         [("a.test", 1, 2046), ("b.test", 2, 2047), ("b.test", 2, 2048)])
 
     def test_a_network_log_without_room_leaves_the_first_one_as_it_was(self):
         log = {"events": [{"api": "send", "host": "a.test"}], "dropped_events": 0}

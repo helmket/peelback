@@ -292,11 +292,16 @@ def network_actions(report):
     found += [("Tried to reach", place) for place in places
               if place.casefold() not in named and place not in {item["url"] for item in downloads}]
     prepared = network.get("prepared", ())
-    found += [("Prepared to contact, but sent nothing", place) for place in prepared]
+    # One of the events that were not recorded may be the request.
+    found += [("Prepared to contact" if network.get("dropped_events") else "Prepared to contact, but sent nothing", place)
+              for place in prepared]
     more = [(network.get("destinations_left_out", 0) + network.get("prepared_left_out", 0), "place"),
             (network.get("downloads_left_out", 0), "download")]
     if more := [f"{count} more {kind}{'s' if count != 1 else ''}" for count, kind in more if count]:
-        found.append(("This list is not complete", f"Peelback lists {' and '.join(more)} only in network.json"))
+        found.append(("This list is not complete", f"Peelback leaves out {' and '.join(more)}" if network.get("retained") is False else
+                      f"Peelback lists {' and '.join(more)} only in network.json"))
+    if lost := network.get("dropped_events"):
+        found.append(("This list is not complete", f"Peelback did not record {lost} further network event{'s' if lost != 1 else ''}"))
     return _entries(found)
 
 

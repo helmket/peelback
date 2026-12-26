@@ -54,14 +54,20 @@ def parse_inet_addr(text):
     return ipaddress.IPv4Address(sum(value << 24 - 8 * index for index, value in enumerate(head)) + last)
 
 
-# WinINet and WinHTTP contact a server only once the request is sent.
-SETUP = re.compile(r"(?:.*!)?(?:InternetConnect[AW]|HttpOpenRequest[AW]|HttpAddRequestHeaders[AW]|InternetCloseHandle|"
-                   r"WinHttp(?:Connect|OpenRequest|AddRequestHeaders|CloseHandle))")
+# The functions of NARGS that contact a server. The others prepare that, or read what came back.
+CONTACT = re.compile(r"(?:Win)?HttpSendRequest|InternetOpenUrl|URL|connect|WSAConnect|send|WSASend")
 
 
 def reaches_out(event):
     """Whether an event is an attempt to reach its place, and not only the preparation of one."""
-    return event.get("service") == "ftp" or not SETUP.fullmatch(event["api"])
+    name = event["api"].rpartition("!")[2]
+    return event.get("service") == "ftp" or name not in NARGS or CONTACT.match(name) is not None
+
+
+def news(event):
+    """What the report can take from an event: a place, whether the program tried to reach it, and where a download goes."""
+    place = event.get("url") or event.get("host")
+    return place and (place, reaches_out(event), event.get("file"))
 
 
 class NetworkCapture:
@@ -293,19 +299,28 @@ class NetworkCapture:
 
 
 def write_merged(destination, reports):
-    """One record of what several runs attempted, in their order and within the limits of a single run."""
+    """One record of what several runs attempted, in their order and within the limits of a single run.
+
+    Events that say something new come first, so that many of one run do not hide the only one of another.
+    """
     events, dropped, captured, runs = [], 0, 0, 0
     for report in reports:
         first, runs = runs, runs + max((event.get("run", 1) for event in report["events"]), default=1)
         dropped += report["dropped_events"]
-        for event in report["events"]:
-            size = sum(body["captured_bytes"] for body in (event.get("payload"), *event.get("payloads", ())) if body)
-            if len(events) >= NetworkCapture.MAX_EVENTS or captured + size > NetworkCapture.MAX_TOTAL:
-                dropped += 1
-                continue
-            captured += size
-            events.append({**event, "sequence": len(events) + 1, "run": first + event.get("run", 1)})
-    return _write(destination, events, dropped, captured)
+        events += [{**event, "run": first + event.get("run", 1)} for event in report["events"]]
+    known, new, more, kept = {None}, [], [], []
+    for index, event in enumerate(events):
+        (more if news(event) in known else new).append(index)
+        known.add(news(event))
+    for index in new + more:
+        event = events[index]
+        size = sum(body["captured_bytes"] for body in (event.get("payload"), *event.get("payloads", ())) if body)
+        if len(kept) >= NetworkCapture.MAX_EVENTS or captured + size > NetworkCapture.MAX_TOTAL:
+            dropped += 1
+            continue
+        captured += size
+        kept.append(index)
+    return _write(destination, [{**events[index], "sequence": number} for number, index in enumerate(sorted(kept), 1)], dropped, captured)
 
 
 def _write(destination, events, dropped, captured):

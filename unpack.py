@@ -5,7 +5,7 @@ import argparse
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property
 from hashlib import sha256
-from itertools import chain, groupby
+from itertools import chain, count, groupby
 import json
 import lzma
 import ntpath
@@ -68,6 +68,7 @@ MAX_QML = 1024 * 1024
 MAX_CANDIDATES = 512
 MAX_COPIES = 4  # Places of one embedded program that the report lists.
 MAX_OVERLAY_PES = 16
+MAX_WALKS = 5000  # Layers followed for the final result. Programs that start each other lead to many ways.
 MAX_INFLATED = 512 * 1024 * 1024  # Bytes that the compressed resources of one file may decompress to.
 MIN_SEARCH, MAX_SEARCH = 64 * 1024 * 1024, 384 * 1024 * 1024  # Bytes that the search for embedded files may copy.
 # How a payload showed up while the loader ran, from the strongest evidence to the weakest.
@@ -1001,6 +1002,8 @@ class Way:
     path: set = field(default_factory=set)  # The digests of all layers on it.
     uncertainty: dict = field(default_factory=dict)
     several: Optional[str] = None  # Why it ends in front of several programs.
+    loops: bool = False  # Whether it ends because everything further leads back to a layer before it.
+    turned: bool = False  # Whether something was passed over for that reason. From another layer the way can differ.
 
 
 @dataclass
@@ -2081,7 +2084,7 @@ class LayerWalker:
                     grown = later.merge_log(log, self.output_left)
                 if grown is None:
                     self.warnings.append(f"{name}: The network log did not fit in the output limit.")
-                    actions += network
+                    actions += unpack_describe.network_actions({"network": {**report["network"], "retained": False}})
                 else:
                     self.output_left -= grown
                     self.files_left -= new
@@ -2360,27 +2363,37 @@ class LayerWalker:
                     pending.extend(children.get(key, ()))
             return programs
 
+        def outcome(way):
+            """How well the last program of a way was analyzed."""
+            last = original(way.programs[-1]) if way.programs else {"status": "blocked"}
+            return last["status"] not in ("blocked", "partial") and not last.get("still_packed"), "result" in last
+
         def furthest(items, seen):
             """Of copies of one program, the one that leads to another that was seen to start, or to most programs.
 
-            They can lie next to different files, and then lead to different programs.
+            They can lie next to different files, and then lead to different programs. What all of them lead to tells
+            nothing about which one is right.
             """
-            ways = [(item, way) for item in items if (way := walk(item, seen))]
-            weights, leading = [], []
-            for _, way in ways:
+            found = [(item, way) for item in items if (way := walk(item, seen))]
+            turned = len(found) < len(items) or any(way.loops or way.turned for _, way in found)
+            found = [pair for pair in found if not pair[1].loops] or found
+            if not found:
+                return items[0], None, {}
+            weights, leading, shared = [], [], set.intersection(*({item["sha256"] for item in way.programs} for _, way in found))
+            for _, way in found:
                 proofs = {}
                 for program in way.programs:
                     # An unpacked program is what the file becomes. Nothing was seen to start another file.
                     proof = (RUN_RANK["released"], False) if program.get("origin") == REPACKED else evidence(program)
                     proofs[program["sha256"]] = max(proofs.get(program["sha256"], proof), proof)
-                strongest = max(proofs.values(), default=(0, False))
-                leading.append({digest for digest, proof in proofs.items() if proof == strongest})
-                weights.append((strongest, len(leading[-1]), len(proofs)))
-            if not ways:
-                return items[0], None, {}
+                own = {digest: proof for digest, proof in proofs.items() if digest not in shared}
+                strongest = max(own.values(), default=(0, False))
+                leading.append({digest for digest, proof in own.items() if proof == strongest})
+                weights.append((strongest, len(leading[-1]), len(proofs), max(proofs.values(), default=(0, False)), outcome(way)))
             best = weights.index(max(weights))
-            unsure = any(weight[0] == weights[best][0] and not found <= leading[best] for weight, found in zip(weights, leading))
-            return (*ways[best], {"uncertain": True} if unsure else {})
+            unsure = any(weight[0] == weights[best][0] and not digests <= leading[best] for weight, digests in zip(weights, leading))
+            following, way = found[best]
+            return following, replace(way, turned=turned), {"uncertain": True} if unsure else {}
 
         def undecided(layer, programs):
             return (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
@@ -2409,10 +2422,10 @@ class LayerWalker:
         for item in self.layers:
             children.setdefault(item["parent"], []).append(item)
 
-        ways = {}  # By layer, because many archives can hold the same one.
+        ways, walks = {}, count()  # The ways by layer, because many archives can hold the same one.
 
         def walk(selected, seen=frozenset(), earlier=()):
-            """The way from a layer to the innermost program, or None where the files contain each other.
+            """The way from a layer to the innermost program, or None for a layer that is on the way already.
 
             earlier is what the packed form of the selected program was seen to start. It is the same program.
             """
@@ -2420,14 +2433,41 @@ class LayerWalker:
             if layer["id"] in seen:
                 return None
             key = layer["id"], selected.get("origin") == REPACKED, tuple(item["id"] for item in earlier)
-            if key not in ways:
-                ways[key] = onward(selected, layer, seen | {layer["id"]}, earlier)
+            way = ways.get(key)
+            if way is None:
+                if next(walks) >= MAX_WALKS:
+                    return None
+                way = onward(selected, layer, seen | {layer["id"]}, earlier)
+                if not way.turned:
+                    ways[key] = way
             own = [selected] if runs(selected) and (selected["id"] == 0 or "path" in selected) else []
-            return ways[key] and replace(ways[key], programs=own + ways[key].programs)
+            return replace(way, programs=own + way.programs)
 
         def onward(selected, layer, seen, earlier):
-            way, uncertainty, several = None, {}, None
-            inside = [item for item in children.get(layer["id"], ()) if "path" in item or original(item)["id"] in children]
+            """The rest of the way. What leads back only counts where nothing else is left."""
+            passed, loop = set(), None
+            while True:
+                following, way, uncertainty, several, started = choose(selected, layer, seen, earlier, passed)
+                if following is not None and way is None:
+                    way = walk(following, seen, started if following.get("origin") == REPACKED else ())
+                if following is None or way is not None and not way.loops:
+                    break
+                passed.add(following["id"])
+                loop = loop or way and (following, way, uncertainty)
+            if following is None:
+                following, way, uncertainty = loop or (None, Way(several=several, loops=bool(passed)), {})
+            # Where nothing was chosen, a program that was seen on its way to run is missed, and any part of an archive.
+            bar = evidence(following) if following else (RUN_RANK["released"], False)
+            missed = [(digest, weight) for digest, weight in losses(layer)
+                      if weight >= bar or not following and layer["format"] != "pe"]
+            return replace(way, missed=missed + way.missed, path={layer["sha256"], *way.path}, turned=way.turned or bool(passed),
+                           uncertainty=uncertainty if "uncertain_layer" in uncertainty else way.uncertainty or uncertainty)
+
+        def choose(selected, layer, seen, earlier, passed):
+            """What to follow from a layer, its way if that is known, the uncertainty, why nothing was chosen, and what was started."""
+            way, uncertainty, several, started = None, {}, None, []
+            held = [item for item in children.get(layer["id"], ()) if item["id"] not in passed]
+            inside = [item for item in held if "path" in item or original(item)["id"] in children]
             if layer["format"] != "pe":
                 inside = unique(inside)
                 branches = [item for item in inside if contains_program(item)]
@@ -2449,8 +2489,8 @@ class LayerWalker:
                 if selected.get("origin") == REPACKED:
                     # An unpacked program is a result by itself. Only leave it for what it was seen to start.
                     inside = [item for item in inside if item.get("run") == "started"]
-                    own = {item["sha256"] for item in inside}
-                    inside += [item for item in earlier if original(item)["id"] not in seen and item["sha256"] not in own]
+                    inside += [item for item in earlier if item["id"] not in passed]
+                started = [item for item in inside if item.get("run") == "started" and item.get("origin") != REPACKED]
                 libraries = [item for item in inside if original(item).get("dll") or item.get("mapped_dll")]
                 started_libraries = [item for item in libraries if item.get("run") == "started"]
                 if started_libraries:
@@ -2471,7 +2511,11 @@ class LayerWalker:
                     # Follow what the loader was seen to start. Anything else it carries can be a decoy.
                     following = max(inside, key=evidence)
                     rivals = [item for item in inside if evidence(item) == evidence(following)]
-                    if len(rivals) > 1:
+                    copies = [item for item in rivals if item["sha256"] == following["sha256"]]
+                    if len(copies) > 1:  # Where they lead equally far, the one of this layer comes before the earlier one.
+                        copies.sort(key=lambda item: item["parent"] != layer["id"])
+                        following, way, uncertainty = furthest(copies, seen)
+                    if len(copies) < len(rivals):
                         uncertainty = {"uncertain": True, "uncertain_layer": selected["id"]}
                         if following.get("run"):
                             uncertainty["uncertain_run"] = following["run"]
@@ -2482,30 +2526,16 @@ class LayerWalker:
                     following, way, uncertainty = furthest(archives, seen)
                 if following is None and not inside and selected.get("origin") != REPACKED:
                     # A loader that only writes an archive still carries the programs in it.
-                    stored = unique(item for item in children.get(layer["id"], ()) if item["format"] in ARCHIVE_FORMATS
+                    stored = unique(item for item in held if item["format"] in ARCHIVE_FORMATS
                                     and item.get("run") == "released" and item.get("origin", "").startswith(WRITTEN_TO)
                                     and contains_program(item))
                     following = stored[0] if len(stored) == 1 else None
                 if following is None and archives:
                     several = undecided(layer, programs)
-            # Where nothing was chosen, a program that was seen on its way to run is missed, and any part of an archive.
-            bar = evidence(following) if following else (RUN_RANK["released"], False)
-            missed = [(digest, weight) for digest, weight in losses(layer)
-                      if weight >= bar or not following and layer["format"] != "pe"]
-            if following is None:
-                way = Way(several=several)
-            elif way is None:
-                started = [item for item in inside if item.get("run") == "started" and item.get("origin") != REPACKED]
-                way = walk(following, seen, started if following.get("origin") == REPACKED else ())
-                if way is None:
-                    return None
-            return Way(way.programs, missed + way.missed, {layer["sha256"], *way.path},
-                       uncertainty if "uncertain_layer" in uncertainty else way.uncertainty or uncertainty, way.several)
+            return following, way, uncertainty, several, started
 
         self.final_note = None
         way = walk(self.layers[0])
-        if way is None:
-            return None
         program, uncertainty = way.programs[-1] if way.programs else None, way.uncertainty
         found = program is not None and program["id"] != 0
         weights = [weight for digest, weight in way.missed if digest not in way.path]
@@ -2518,6 +2548,8 @@ class LayerWalker:
                 "this may not be the final program." if found else "the final program may be missing.")
         elif way.several:
             self.final_note = way.several
+        elif way.loops and found:
+            self.final_note = "The programs inside lead back to each other, so another one of them may be the main program."
         if not found:
             return None
         limited = set()

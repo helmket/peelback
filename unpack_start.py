@@ -197,6 +197,13 @@ SHELLS = {"call", "cmd"}
 MSI_ACTIONS = {"/i", "/package", "/a", "/x", "/uninstall", "/update", "/patch", "/p", "/j", "/ju", "/jm", "/f"}
 MANAGED_TARGET = {**{name: (".dll", ".exe") for name in ("installutil", "regasm", "regsvcs")},
                   "msbuild": (".proj", ".csproj", ".vbproj", ".fsproj", ".vcxproj", ".targets", ".sln", ".xml")}
+# These run the first file on their line. What follows it are its arguments. The options here take a value.
+FIRST_FILE = {"autoit3": (), "cmstp": (), "conhost": (), "explorer": (), "hh": (), "mshta": (), "pcalua": (), "runas": (),
+              "python": ("-W", "-X"), "pythonw": ("-W", "-X")}
+JAVA_FILE = ("-jar", "-cp", "-classpath", "--class-path")
+# System libraries with functions that open the file behind them. Any other library only gets it as an argument.
+OPENING_DLLS = {"advpack", "desk", "dfshim", "ieadvpack", "ieframe", "mshtml", "pcwutl", "setupapi", "shdocvw", "shell32",
+                "syssetup", "url", "zipfldr"}
 POWERSHELL = {"powershell", "pwsh"}
 # What runs a file in PowerShell, right in front of it or earlier in the same statement.
 POWERSHELL_STARTS = re.compile(r"^(?:invoke-item|ii|import-module|ipmo)\b", re.I)
@@ -555,6 +562,8 @@ def started_as(part, path, cwd=None, allow_relative=False):
                 if (not options or options[-1].casefold() not in MSI_ACTIONS
                         or ntpath.splitext(path)[1].casefold() not in (".msi", ".msp")):
                     continue
+            if not _runs_next(program, before):
+                continue
             if program in MANAGED_TARGET:
                 options = split_command_line(before.strip())[1:]
                 if (not all(option.startswith(("/", "-")) for option in options)
@@ -580,6 +589,28 @@ def started_as(part, path, cwd=None, allow_relative=False):
             scheduled = legacy or program in ("schtasks", "sc")
             return line, "scheduled" if scheduled else "started"
     return None
+
+
+def _runs_next(program, before):
+    """Whether one of the RUNNERS runs the file behind this text, and does not only hand it on to another one."""
+    words = [word.strip('"') for word in re.findall(r'"[^"]*"|[^\s"]+', before)]
+    words = words[next((index for index, word in enumerate(words) if _stem(word) == program), 0) + 1:]
+    if program in ("mshta", "rundll32") and any(word.casefold().startswith(("vbscript:", "javascript:", "about:")) for word in words):
+        return True  # The code on the line names the file.
+    if program in ("java", "javaw"):
+        return bool(words) and words[-1] in JAVA_FILE or all(word.startswith("-") for word in words)
+    if program == "rundll32":
+        files = [word for word in words if not word.startswith(("/", "-"))]
+        return not files or re.sub(r"\.(?:dll|cpl)$", "", _stem(files[0].partition(",")[0])) in OPENING_DLLS
+    if program not in FIRST_FILE:
+        return True
+    if program in ("python", "pythonw") and any(word in ("-m", "-c") for word in words):
+        return False
+    first = next((word for index, word in enumerate(words) if word and not word.startswith(("/", "-")) and
+                  (not index or words[index - 1] not in FIRST_FILE[program])), None)
+    if first is None or _stem(first) not in RUNNERS:
+        return first is None or _stem(first) in SHELLS
+    return _runs_next(_stem(first), " ".join(map('"{}"'.format, words[words.index(first):])))
 
 
 def _folder_start(text):

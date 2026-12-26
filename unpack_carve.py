@@ -282,6 +282,8 @@ def find_pes(data, limit=16, start=0, address=None, budget=None):
             continue
         found.add(sha256(result[0]).digest())
         places += 1
+        if places == MAX_PLACES and budget is not None:
+            budget.full = True
         yield position, result[0], result[2]
         position = data.find(b"MZ", position + max(result[1], 2))
 

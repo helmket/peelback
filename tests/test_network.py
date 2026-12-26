@@ -55,6 +55,11 @@ class NetworkTest(unittest.TestCase):
         for service in (1, 3):
             capture.handle("wininet.dll", "InternetConnectA", [0, 0, 0, 0, 0, service, 0, 0], 0)
         self.assertEqual([reaches_out(event) for event in capture.events], [True, False])
+        request = capture.new_handle({"url": "http://a.test/"})
+        for name in ("WinHttpReceiveResponse", "WinHttpReadData", "WinHttpCloseHandle"):
+            capture.handle("winhttp.dll", name, [request, 0, 0, 0], 0)
+        capture.lookup("ws2_32.dll!gethostbyname", "b.test", "PC")
+        self.assertEqual([reaches_out(event) for event in capture.events[2:]], [False, False, False, True])
 
     def test_socket_scatter_gather_and_limits(self):
         for bits in (32, 64):

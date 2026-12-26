@@ -380,6 +380,18 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(commands("go.ps1", "$p = 'C:\\Temp\\a.exe'\nStart-Process $p"), ["powershell Start-Process 'C:\\Temp\\a.exe'"])
         self.assertEqual(commands("go.txt", "C:\\Temp\\a.exe"), [])
 
+    def test_a_runner_starts_only_its_first_file(self):
+        for command, runs in (("mshta page.hta a.exe", False), ("mshta a.exe page.hta", True), ("cmd /c mshta page.hta a.exe", False),
+                              ("python -W ignore a.exe", True), ("python -W ignore tool.py a.exe", False), ("python -m tool a.exe", False),
+                              ("java -Xmx1g -jar a.exe one", True), ("java -jar tool.jar a.exe", False), ("java -cp a.exe Main", True),
+                              ("pcalua -a a.exe -c one", True), ("pcalua -a tool.exe -c a.exe", False), ("conhost cmd /c a.exe", True),
+                              ("conhost mshta page.hta a.exe", False), ("conhost mshta a.exe", True),
+                              ("rundll32 shell32.dll,ShellExec_RunDLL a.exe", True), ("rundll32 tool.dll,Main a.exe", False),
+                              ('mshta vbscript:Run("a.exe")', True),
+                              (r'rundll32 javascript:"\..\mshtml,RunHTMLApplication ";Run("a.exe")', True),
+                              ("cmstp /s a.exe", True), ("explorer a.exe", True), ("hh page.chm a.exe", False)):
+            self.assertEqual(bool(started_as(command, r"C:\Work\a.exe", r"C:\Work")), runs, command)
+
     def test_powershell_file_arguments_reach_the_program_it_starts(self):
         path = r"C:\Temp\launch.ps1"
         command, = command_parts(f'powershell -NoProfile -File "{path}" "two words"')
