@@ -123,12 +123,10 @@ def _sections(report):
 
 
 def diff_reports(old_path, new_path):
-    old_rep, old_file, old_hash = load_report(old_path)
-    new_rep, new_file, new_hash = load_report(new_path)
-    with _expected_fields():
-        return _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash)
+    return _diff_reports(*load_report(old_path), *load_report(new_path))
 
 
+@_expected_fields()
 def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
     old_in = old_rep.get("input") or {}
     new_in = new_rep.get("input") or {}
@@ -203,12 +201,8 @@ def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
     }
 
 
+@_expected_fields()
 def render_diff_markdown(diff):
-    with _expected_fields():
-        return _diff_markdown(diff)
-
-
-def _diff_markdown(diff):
     lines = ["# Peelback Report Diff", ""]
     for label, item in (("Old", diff["old"]), ("New", diff["new"])):
         digest = (item.get("sha256") or "")[:16]

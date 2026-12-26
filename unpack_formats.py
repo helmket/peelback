@@ -45,6 +45,8 @@ MAX_ZIP_RECORDS = 100_000
 MAX_JOINED_ZIPS = 32
 MAX_JOINED_DIRECTORIES = 8 * 1024 * 1024
 JOINED_ZIPS = "This file holds more than one ZIP archive. Many tools show the files of only one of them."
+DATA_BEHIND = "More data follows the end of the archive. It is listed as data-behind-the-archive.bin."
+QUIET_NOTES = {JOINED_ZIPS, DATA_BEHIND}  # They say what is in a file. Nothing is missing.
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
 INPUT_FORMATS = ("auto", "pe", "upx", "gzexe", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
 DECODER_ERRORS = (
@@ -143,6 +145,9 @@ def find_archive(data):
     place = data.find(b"Rar!\x1a\x07", 0, MAX_SETTINGS)
     if place >= 0:
         return place
+    place = data.find(b"MSCF\0\0\0\0", 0, MAX_SETTINGS)
+    if place >= 0 and data[place + 24:place + 26] == b"\3\1" and int.from_bytes(data[place + 8:place + 12], "little") <= len(data) - place:
+        return place
     return zip_start(data) or 0
 
 
@@ -227,7 +232,22 @@ def gzexe_offset(data):
     return None
 
 
+LZMA_ALONE = re.compile(rb"\x5d\0\0.[\0-\x08](?:\xff{8}|.{4}\0{4})\0", re.S)  # As the usual tools write it.
+
+
+def is_tar(data):
+    if len(data) < 512 or data[257:262] != b"ustar" and (data[257:265] != bytes(8) or data[148:149] not in b" 01234567"):
+        return False
+    try:  # V7 TAR has no magic, and the first file name can look like another format. Require a valid checksum.
+        tarfile.TarInfo.frombuf(data[:512], "utf-8", "surrogateescape")
+    except tarfile.HeaderError:
+        return False
+    return True
+
+
 def detect_format(data):
+    if is_tar(data):
+        return "tar"
     if gzexe_offset(data) is not None:
         return "gzexe"
     if data.startswith(b"MZ"):
@@ -268,16 +288,10 @@ def detect_format(data):
             return name
     if is_asar(data):
         return "asar"
-    if len(data) >= 512 and data[257:262] == b"ustar":
-        return "tar"
-    if len(data) >= 512 and data[257:265] == bytes(8) and data[148:149] in b" 01234567":
-        # V7 TAR has no magic. Require a valid header checksum.
-        try:
-            tarfile.TarInfo.frombuf(data[:512], "utf-8", "surrogateescape")
-        except tarfile.HeaderError:
-            pass
-        else:
-            return "tar"
+    if data[257:262] == b"ustar":
+        return "tar"  # Damaged, which the reader then says.
+    if LZMA_ALONE.match(data):
+        return "lzma-alone"
     if len(data) > 5 and data[0] == 0x78 and int.from_bytes(data[:2], "big") % 31 == 0:
         return "zlib"
     return "unknown"
@@ -320,7 +334,7 @@ def _decode_members(data, kind, limit):
     raise FormatError("Compressed stream count exceeds 256")
 
 
-def decode_stream(data, kind, limit):
+def decode_stream(data, kind, limit, archive_library=None):
     if kind == "gzexe":
         start = gzexe_offset(data)
         if start is None:
@@ -332,12 +346,9 @@ def decode_stream(data, kind, limit):
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
             return bounded_read(archive, limit)
     if kind == "zstd":
-        try:
-            from compression import zstd
-        except ImportError as exc:
-            raise FormatError("Zstandard requires Python 3.14 or newer") from exc
-        with zstd.ZstdFile(io.BytesIO(data), "rb") as archive:
-            return bounded_read(archive, limit)
+        for _, plain in libarchive_members(data, kind, limit, None, Notes(kind, None), archive_library):
+            return plain
+        raise FormatError("Decoded data exceeds the per-member or remaining output limit")
     if kind in {"xz", "bzip2"}:
         return _decode_members(data, kind, limit)
     if kind == "lzma-alone":
@@ -550,12 +561,15 @@ class Notes:
             self.more = 0
 
 
-def archive_members(data, kind, limit, password, warnings, archive_library=None, lost=None, locks=None):
+def archive_members(data, kind, limit, password, warnings, archive_library=None, lost=None, locks=None, beyond=True):
     """Yield the name and bytes of each member. lost gets an entry when some member could not be delivered, locks gets
-    "password" when the right password would open more, and "unsupported" for encryption that no password opens here."""
+    "password" when the right password would open more, and "unsupported" for encryption that no password opens here.
+
+    beyond adds what other tools do not show: further ZIP archives in the file, and data behind the archive.
+    """
     notes = Notes(kind, warnings)
     try:
-        yield from _archive_members(data, kind, limit, password, notes, archive_library)
+        yield from _archive_members(data, kind, limit, password, notes, archive_library, beyond)
     finally:
         notes.close()
         if notes.lost and lost is not None:
@@ -585,7 +599,23 @@ def lock_of(message):
     return "unsupported" if re.search("encrypt|decrypt|crypto", message, re.I) else None
 
 
-def _archive_members(data, kind, limit, password, warnings, archive_library):
+def data_behind(data, stop, limit, warnings):
+    """What follows the end of an archive, as one more member.
+
+    Zeros are padding, a signed cabinet ends in its signature, and a second end record of a ZIP was reported as damaged.
+    """
+    rest = data[stop:].lstrip(b"\0")
+    signature = rest.startswith(b"\x30\x82") and len(rest) - 12 < int.from_bytes(rest[2:4], "big") <= len(rest) - 4
+    if len(rest) < 16 or signature or rest.startswith(b"PK\x05\x06"):  # libarchive can stop inside the last few bytes of an end record.
+        return
+    if len(rest) > limit:
+        warnings.skip("More data follows the end of the archive. It is over the output limit.")
+        return
+    warnings.append(DATA_BEHIND)
+    yield "data-behind-the-archive.bin", rest
+
+
+def _archive_members(data, kind, limit, password, warnings, archive_library, beyond):
     if kind in CONTAINER_GUIDANCE:
         raise FormatError(CONTAINER_GUIDANCE[kind])
     if kind == "dotnet-bundle":
@@ -603,31 +633,49 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
             # tarfile stops without a word where a header is missing or damaged. A whole archive ends in zeros.
             if data[archive.offset:archive.offset + 512] != bytes(512):
                 warnings.skip("The TAR archive ends early or is damaged. Later members may be missing.")
+            elif beyond:
+                yield from data_behind(data, archive.offset, limit, warnings)
     elif kind == "zip":
         end = zip_end(data)
+        members, damage, stop = [], None, 0
         try:
             archive = zipfile.ZipFile(zip_stream(data, end))
         except ZIP_ERRORS as exc:
-            damage, others = f"Damaged ZIP directory: {exc}", False
-            for _, part, archive, members in joined_zips(data, end, [], warnings):
-                others = True
+            damage = f"Damaged ZIP directory: {exc}"
+        else:
+            with archive:
+                if end >= 0 and end + 22 + int.from_bytes(data[end + 20:end + 22], "little") > len(data):
+                    warnings.append("The ZIP archive comment is truncated.")
+                if 0 <= end <= len(data) - 22 and not data.startswith(b"PK\x06\x07", max(0, end - 20)):
+                    disk, directory_disk, count, total = struct.unpack_from("<4H", data, end + 4)
+                    if disk or directory_disk or count != total:  # Malware also sets these in a whole archive.
+                        warnings.skip("This ZIP says it is one part of a split archive. Files in the other parts are missing.")
+                members = archive.infolist()
+                yield from zip_members(data, archive, members, limit, password, warnings, archive_library)
+            if not beyond:
+                return
+        starts = {member.header_offset for member in members}
+        read = damage is None
+        if read:
+            stop = end + 22 + int.from_bytes(data[end + 20:end + 22], "little")
+        for number, (base, part, archive, members) in enumerate(joined_zips(data, end, members, warnings), int(read)):
+            if number:
+                warnings.append(JOINED_ZIPS)
+            else:
                 warnings.skip(f"{damage}. Peelback read an earlier directory in the file.")
-                yield from zip_members(part, archive, members, limit, password, warnings, archive_library)
-            if not others:
-                raise FormatError(damage) from exc
-            return
-        with archive:
-            if end >= 0 and end + 22 + int.from_bytes(data[end + 20:end + 22], "little") > len(data):
-                warnings.append("The ZIP archive comment is truncated.")
-            if 0 <= end <= len(data) - 22 and not data.startswith(b"PK\x06\x07", max(0, end - 20)):
-                disk, directory_disk, count, total = struct.unpack_from("<4H", data, end + 4)
-                if disk or directory_disk or count != total:  # Malware also sets these in a whole archive.
-                    warnings.skip("This ZIP says it is one part of a split archive. Files in the other parts are missing.")
-            members = archive.infolist()
-            yield from zip_members(data, archive, members, limit, password, warnings, archive_library)
-        for _, part, archive, members in joined_zips(data, end, members, warnings):
-            warnings.append(JOINED_ZIPS)
-            yield from zip_members(part, archive, members, limit, password, warnings, archive_library)
+            read = True
+            stop = max(stop, base + len(part) + int.from_bytes(part[-2:], "little"))
+            starts.update(base + member.header_offset for member in members)
+            # In a folder of its own, because both archives can hold a different file of the same name.
+            folder = f"earlier-zip-{number}/" if number else ""
+            for name, blob in zip_members(part, archive, members, limit, password, warnings, archive_library):
+                yield folder + name, blob
+        if not read:
+            raise FormatError(damage)
+        if data.startswith(b"PK\x03\x04") and 0 not in starts:
+            warnings.skip("No directory lists the first member of this ZIP file. The file may be cut off, and members may be missing.")
+        else:
+            yield from data_behind(data, stop, limit, warnings)
     elif kind == "asar":
         outside = 0
         for name, start, size in asar_files(data, external=warnings.skip):
@@ -656,14 +704,20 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
             end = start + size
             yield from libarchive_members(data[start:end], kind, limit, password, warnings, archive_library)
             start = end
+        if beyond:
+            yield from data_behind(data, start, limit, warnings)
     else:
+        stop = None
         if kind == "7z" and data.startswith(b"7z\xbc\xaf\x27\x1c"):
             # Some libarchive versions accept an unfinished start header as an empty archive.
             if len(data) < 32 or 32 + sum(struct.unpack_from("<QQ", data, 12)) > len(data):
                 raise FormatError("Truncated 7-Zip archive")
             if zlib.crc32(data[12:32]) != struct.unpack_from("<I", data, 8)[0]:
                 raise FormatError("Damaged 7-Zip start header")
-        yield from libarchive_members(data, kind, limit, password, warnings, archive_library)
+            stop = 32 + sum(struct.unpack_from("<QQ", data, 12))
+        used = yield from libarchive_members(data, kind, limit, password, warnings, archive_library)
+        if beyond and kind != "xar":  # Its members can lie in any order.
+            yield from data_behind(data, used if stop is None else stop, limit, warnings)
 
 
 def find_libarchive(archive_library):
@@ -813,6 +867,7 @@ def zip_of_one(data, member):
 
 
 def libarchive_members(data, kind, limit, password, warnings, archive_library, label=None):
+    """Yield the members, and return where the reading ended."""
     library = find_libarchive(archive_library)
     if library is None:
         raise FormatError(f"{kind} archive support requires libarchive. Pass its path with --libarchive.")
@@ -843,7 +898,11 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, l
             raise FormatError(message)
 
     try:
-        names = LIBARCHIVE_FORMATS[kind]
+        names = LIBARCHIVE_FORMATS.get(kind, ("raw",))
+        if kind == "zstd":
+            # Without its own decoder libarchive would start the zstd program.
+            if bind("archive_read_support_filter_zstd", c.c_int, pointer)(reader) != 0:
+                raise FormatError("Installed libarchive does not support zstd")
         installed = False
         for name in names:
             entry_point = f"archive_read_support_format_{name}"
@@ -863,6 +922,7 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, l
         utf8_name = hasattr(lib, "archive_entry_pathname_utf8") and bind("archive_entry_pathname_utf8", c.c_char_p, pointer)
         entry_type = bind("archive_entry_filetype", c.c_uint, pointer)
         entry_size = bind("archive_entry_size", c.c_int64, pointer)
+        position = bind("archive_filter_bytes", c.c_int64, pointer, c.c_int)
         hardlink = bind("archive_entry_hardlink", c.c_char_p, pointer)
         read = bind("archive_read_data", c.c_ssize_t, pointer, pointer, c.c_size_t)
         skip = bind("archive_read_data_skip", c.c_int, pointer)
@@ -871,7 +931,7 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, l
         while True:
             result = next_entry(reader, c.byref(entry))
             if result == 1:
-                return
+                return position(reader, 0)
             require_ok(result)
             raw = utf8_name and utf8_name(entry) or entry_name(entry) or b"member"
             name = label or raw.decode("utf-8", "replace")
@@ -904,7 +964,8 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, l
                 warnings.skip(f"Skipped {kind} member over output limit: {name}")
                 require_ok(skip(reader))
                 continue
-            yield name, bytes(contents)
+            # Some versions of libarchive add zeros to the members of a XAR archive.
+            yield name, bytes(contents[:size] if kind == "xar" else contents)
     finally:
         release(reader)
 

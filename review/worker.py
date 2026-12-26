@@ -146,6 +146,8 @@ def limited_reports(output, files, kept, nested, digests=None, fallback=None):
         base = relative[:relative.rfind("/") + 1]
         report = json.loads((output / relative).read_text(encoding="utf-8"))
         mark_left_out(report, base, left_out)
+        if (report.get("rebuilt_pe") or {}).get("retained") is False:
+            report["rebuild_omitted"] = True
         if "integrity" in report:
             report["integrity"]["matched"] = sum(1 for _ in references(report))
         quality = report.get("reconstruction_quality") or {}

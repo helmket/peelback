@@ -28,6 +28,13 @@ class ContainerTests(unittest.TestCase):
         header[148:156] = b" " * 8
         header[148:156] = b"%06o\0 " % sum(header)
         self.assertEqual(detect_format(bytes(header)), "tar")
+        self.assertEqual(detect_format(tarfile.TarInfo("MZtools.txt").tobuf()), "tar")
+
+    def test_lzma_streams_without_a_container(self):
+        for data in (b"MZ" * 40, b""):
+            packed = lzma.compress(data, format=lzma.FORMAT_ALONE)
+            self.assertEqual((detect_format(packed), decode_stream(packed, "lzma-alone", 80)), ("lzma-alone", data))
+        self.assertEqual(detect_format(b"]\0\0 some text that is no stream"), "unknown")
 
     def test_unfinished_seven_zip_header_is_not_an_empty_archive(self):
         magic = b"7z\xbc\xaf\x27\x1c\0\4"
@@ -133,11 +140,13 @@ class ContainerTests(unittest.TestCase):
                 (one + two, "ba", "more than one"), (one + b"junk" + two + empty, "ba", "more than one"),
                 (archive_of(two, a=b"1"), "ba", "more than one"), (archive_of(empty, a=b"1"), "a", "more than one"),
                 (with_zip64(one) + two, "ba", "more than one"), (one + with_zip64(two), "ba", "more than one"),
-                (with_zip64(one), "a", ""), (one + fake, "a", "Damaged ZIP directory"), (both.getvalue(), "ab", ""), (nested, ["inner"], ""), (empty, "", ""),
+                (with_zip64(one), "a", ""), (archive_of(z=b"0", i=one, y=bytes(200))[:-250], "a", "may be cut off"), (one + fake, "a", "Damaged ZIP directory"), (both.getvalue(), "ab", ""), (nested, ["inner"], ""), (empty, "", ""),
                 (one * 40, "a" * 33, "more ZIP end records than")):
             with self.subTest(names=names, notes=notes):
                 warnings = []
-                self.assertEqual([name for name, _ in archive_members(data, "zip", 1 << 20, None, warnings)], list(names))
+                found = [name for name, _ in archive_members(data, "zip", 1 << 20, None, warnings)]
+                self.assertEqual([name.rpartition("/")[2] for name in found], list(names))
+                self.assertEqual(len(set(found)), len(found))
                 self.assertIn(notes, " ".join(warnings))
                 self.assertEqual(bool(warnings), bool(notes))
         # Info-ZIP writes times into the local header that the directory does not repeat.
@@ -294,8 +303,57 @@ class ContainerTests(unittest.TestCase):
             return header + struct.pack("<IHH", block_at, 1, 0) + file + block
 
         data = cabinet(b"one.txt", b"one") + cabinet(b"two.txt", b"two")
-        self.assertEqual(list(archive_members(data, "cab", 1024, None, [])),
-                         [("one.txt", b"one"), ("two.txt", b"two")])
+        members = [("one.txt", b"one"), ("two.txt", b"two")]
+        self.assertEqual(list(archive_members(data, "cab", 1024, None, [])), members)
+        signature = b"\x30\x82" + struct.pack(">H", 300) + bytes(range(1, 151)) * 2 + bytes(4)
+        self.assertEqual(list(archive_members(data + signature, "cab", 1024, None, [])), members)
+        self.assertEqual(find_archive(b"Settings" + data), 8)
+        self.assertEqual(find_archive(b"Settings" + data[:60]), 0)
+
+    @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
+    def test_xar_members_come_without_padding(self):
+        files, heap = "", b""
+        for number, (name, data) in enumerate((("a", b"1"), ("b", b"2"), ("c", b"3" * 50))):
+            files += (f"<file id='{number}'><data><length>{len(data)}</length><offset>{len(heap)}</offset><size>{len(data)}</size>"
+                      f"<encoding style='application/octet-stream'/></data><type>file</type><name>{name}</name></file>")
+            heap += data
+        contents = f"<xar><toc>{files}</toc></xar>".encode()
+        packed = zlib.compress(contents)
+        data = struct.pack(">4sHHQQI", b"xar!", 28, 1, len(packed), len(contents), 0) + packed + heap
+        self.assertEqual(list(archive_members(data, "xar", 100, None, [])), [("a", b"1"), ("b", b"2"), ("c", b"3" * 50)])
+
+    def test_data_behind_an_archive_is_a_member(self):
+        packed, tape = io.BytesIO(), io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.writestr("a", b"1")
+        with tarfile.open(fileobj=tape, mode="w") as archive:
+            info = tarfile.TarInfo("a")
+            info.size = 1
+            archive.addfile(info, io.BytesIO(b"1"))
+        program, listed = b"MZ" + bytes(100) + b"end", [("a", b"1")]
+        cpio = b"".join(b"070701" + b"".join(b"%08x" % field for field in (1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name), 0)) +
+                        name + bytes(-(110 + len(name)) % 4) + data + bytes(-len(data) % 4)
+                        for name, mode, data in ((b"a\0", 0o100644, b"1"), (b"TRAILER!!!\0", 0, b"")))
+        for kind, data in (("zip", packed.getvalue()), ("tar", tape.getvalue()), ("cpio", cpio)):
+            if kind == "cpio" and not find_libarchive(None):
+                continue
+            with self.subTest(kind=kind):
+                found = lambda data, **options: list(archive_members(data, kind, 1 << 20, None, [], **options))
+                self.assertEqual(found(data + bytes(1000)), listed)
+                self.assertEqual(found(data + bytes(8) + program), [*listed, ("data-behind-the-archive.bin", program)])
+                self.assertEqual(found(data + program, beyond=False), listed)
+
+    def test_zstandard_streams(self):
+        one, two = bytes.fromhex("28b52ffd045829000068656c6c6fa36d9f88"), bytes.fromhex("28b52ffd045821000020796f756df6e117")
+        try:
+            self.assertEqual(decode_stream(one + two, "zstd", 9), b"hello you")
+        except FormatError as exc:
+            if "support" not in str(exc):  # The libarchive of macOS has no decoder for it.
+                raise
+            self.skipTest(str(exc))
+        for data, limit in ((one, 4), (one[:-5], 100)):
+            with self.assertRaises(FormatError):
+                decode_stream(data, "zstd", limit)
 
     def test_incomplete_and_outside_members_are_named(self):
         data = bytes(range(256)) * 64

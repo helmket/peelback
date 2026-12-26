@@ -151,6 +151,8 @@ def capabilities(imports):
     for dll, functions in imports.items():
         for function in functions:
             name = function_name(dll, function)
+            if name.startswith("ord") and name[3:].isdigit():  # The same number is another function in each library.
+                name = f"{dll} function {name[3:]}"
             known.setdefault(name, (plain_name(name), dll.lower().partition(".")[0] + "!"))
             libraries.setdefault(name, dll)
     abilities = {}

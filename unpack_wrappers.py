@@ -43,10 +43,10 @@ class MemberBudget:
         self.kept = []
         self.limit = None
 
-    def add(self, blob, item):
+    def add(self, blob, item, program=None):
         """Return the limit that cost a member, if any."""
         size = len(blob)
-        program = blob[:2] == b"MZ"
+        program = blob[:2] == b"MZ" if program is None else program
         limit = "file" if len(self.kept) >= self.count else "output byte" if size > self.room else None
         if limit and program:
             room = self.room + sum(len(other) for is_program, other, _ in self.kept if not is_program) - size

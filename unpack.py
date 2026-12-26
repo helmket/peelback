@@ -5,6 +5,7 @@ import argparse
 from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from hashlib import sha256
+import io
 from itertools import chain, groupby
 import json
 import lzma
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import traceback
+import zipfile
 import zlib
 
 import unpack_backends
@@ -34,7 +36,7 @@ from unpack_carve import (
 )
 import unpack_child
 from unpack_formats import (
-    ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, JOINED_ZIPS, MAX_MEMBER, STREAM_FORMATS,
+    ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, QUIET_NOTES, STREAM_FORMATS, ZIP_ERRORS,
     FormatError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
     detect_format, find_archive, has_zip_directory, upx_decode,
 )
@@ -60,6 +62,7 @@ MAX_REGION = 128 * 1024 * 1024
 MAX_DICTIONARY = 32 * 1024 * 1024
 MAX_QML = 1024 * 1024
 MAX_CANDIDATES = 512
+MAX_OVERLAY_PES = 16
 MAX_INFLATED = 512 * 1024 * 1024  # Bytes that the compressed resources of one file may decompress to.
 MIN_SEARCH, MAX_SEARCH = 64 * 1024 * 1024, 384 * 1024 * 1024  # Bytes that the search for embedded files may copy.
 # How a payload showed up while the loader ran, from the strongest evidence to the weakest.
@@ -795,7 +798,7 @@ def automatic_mergen(pe, allow_lift, packed_entry=False):
 def resource_payloads(items, stage):
     for item in items:
         if item.get("path") and item["format"] not in FINAL_FORMATS:
-            yield Payload(Path(item["path"]).name, f"resource {item['id']}", (stage / item["path"]).read_bytes())
+            yield Payload(Path(item["path"]).name, f"resource {item['id']}", (stage / item["path"]).read_bytes(), saved=item["path"])
 
 
 def overlay_payloads(overlay, saved, budget):
@@ -807,7 +810,10 @@ def overlay_payloads(overlay, saved, budget):
     if detect_format(overlay) not in FINAL_FORMATS:
         yield Payload("overlay.bin", "data appended to the file", overlay, saved=saved)
         return
-    for offset, blob, _ in find_pes(overlay):
+    for number, (offset, blob, _) in enumerate(find_pes(overlay, MAX_OVERLAY_PES + 1)):
+        if number == MAX_OVERLAY_PES:
+            budget.full = True
+            break
         yield Payload(f"overlay-{offset:08x}.exe", "data appended to the file", blob)
     for offset, blob, method, _ in unpack_decode.find_encoded(overlay, budget=budget):
         yield Payload(f"overlay-{offset:08x}.exe", f"data appended to the file, {method}", blob)
@@ -815,8 +821,21 @@ def overlay_payloads(overlay, saved, budget):
         yield Payload(f"overlay-{offset:08x}.exe", f"data appended to the file, {method}", blob)
 
 
+def holds_program(data):
+    """Whether an archive has a program in it. The ones that belong to Python or a web page only hold modules or pictures."""
+    if data.startswith((b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07")):
+        return True
+    if not data.startswith(b"PK\x03\x04"):
+        return False
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return any(name.lower().endswith((".exe", ".scr", ".com")) for name in archive.namelist())
+    except ZIP_ERRORS:
+        return False
+
+
 def member_payloads(wrapper, kind, stage):
-    """The programs among the files of a PyInstaller or ASAR archive. Libraries belong to its runtime."""
+    """The programs among the files of a PyInstaller or ASAR archive, and archives with one. Libraries belong to its runtime."""
     label = {"asar": "ASAR", "pyinstaller": "PyInstaller"}[kind]
     files, disk = [], {}
     for item in wrapper["items"]:
@@ -827,6 +846,8 @@ def member_payloads(wrapper, kind, stage):
             disk[path.casefold()] = Start.archive_file(path, blob)
         if blob.startswith(b"MZ"):
             files.append((item, blob, path, saved))
+        elif not item.get("incomplete") and holds_program(blob):
+            yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved)
     for item, blob, path, saved in files:
         try:
             library = PE.parse(blob).is_dll
@@ -1548,16 +1569,17 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             found += member_payloads(wrappers[kind], kind, stage)
         if appended and not archives:
             found += overlay_payloads(appended, wrappers["overlay"].get("path", ""), budget)
-        found += [Payload(Path(item["path"]).name, "Costura resource", (stage / item["path"]).read_bytes())
+        found += [Payload(Path(item["path"]).name, "Costura resource", (stage / item["path"]).read_bytes(), saved=item["path"])
                   for item in (report.get("dotnet") or {}).get("costura_extracted") or () if item.get("path")]
         managed = report.get("dotnet") or {}
         found += [Payload(Path(item["path"]).name + ".dll", f".NET resource {item['resource']}, {item['method']}",
-                          (stage / item["path"]).read_bytes())
+                          (stage / item["path"]).read_bytes(), saved=item["path"])
                   for item in (*(managed.get("inflated") or ()), *(managed.get("embedded_images") or ())) if item.get("path")]
         found += embedded_payloads
         for item in report["gzip_resources"]:
             if "path" in item:
-                found.append(Payload(Path(item["path"]).name, "compressed resource", (stage / item["path"]).read_bytes()))
+                found.append(Payload(Path(item["path"]).name, "compressed resource", (stage / item["path"]).read_bytes(),
+                                     saved=item["path"]))
         # A complete file beats an image that the loader has already changed.
         released = sorted((item for item in uni_dumped_payloads if item.get("retained") is not False),
                           key=lambda item: item["origin"].startswith(LOADED_ORIGINS))
@@ -1589,8 +1611,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 kept = report["rebuilt_pe"]
                 found.append(Payload(program_name("rebuilt", program), REPACKED, program, "started",
                                      kept["path"] if kept["size"] == len(program) else None, start.of(program)))
-    if budget.exhausted:
-        warnings.append("The search for hidden executables reached its time or size limit. Some may be missing.")
+    if budget.exhausted or budget.full:
+        warnings.append("The search for hidden executables reached a limit of time, size or number. Some may be missing.")
 
     if done := unpack_describe.actions(report):
         report["actions"] = done
@@ -1719,7 +1741,7 @@ class LayerWalker:
         if payloads and not deepest:
             self.follow(payloads, entry)
             if report["status"] == "inspected" and any(
-                    child["parent"] == entry["id"] and child["format"] in ARCHIVE_FORMATS
+                    child["parent"] == entry["id"] and child["format"] in ARCHIVE_FORMATS | STREAM_FORMATS
                     and child["status"] in ("blocked", "partial") for child in self.layers):
                 entry["status"] = report["status"] = "partial"
                 changed = True
@@ -1955,7 +1977,8 @@ class LayerWalker:
         archive_error = None
         try:
             for name, blob in outputs:
-                budget.add(blob, (name, Start.archive_path(name)))
+                # Most files of a .NET bundle are libraries, so there only the program itself comes first.
+                budget.add(blob, (name, Start.archive_path(name)), managed_entry(blob) if kind == "dotnet-bundle" else None)
                 if budget.count <= 0 or budget.passed_over > unpack_wrappers.MAX_PASSED_OVER:
                     break
         except DECODER_ERRORS as exc:
@@ -2121,6 +2144,7 @@ class LayerWalker:
             return
         if depth >= self.opts.max_depth:
             self.limit_depth(entry)
+            self.lose(layer_id)
             entry.update(status="partial", reason="Depth or decoded-byte limit reached")
             return
 
@@ -2143,7 +2167,7 @@ class LayerWalker:
                     table = bytes(value ^ self.opts.decode_xor for value in range(256))
                     plain = data.translate(table)
                 elif kind in STREAM_FORMATS or kind == "gzexe":
-                    plain = decode_stream(data, kind, limit)
+                    plain = decode_stream(data, kind, limit, self.opts.libarchive)
                 elif automatic is not None:
                     plain = automatic
                 else:
@@ -2168,7 +2192,7 @@ class LayerWalker:
                 return
             entry.update(status="partial" if len(self.layers) > before else "blocked", reason=str(exc))
         else:
-            entry["status"] = "partial" if any(warning != JOINED_ZIPS for warning in self.warnings[warnings_before:]) else "decoded"
+            entry["status"] = "partial" if set(self.warnings[warnings_before:]) - QUIET_NOTES else "decoded"
 
     def final_result(self):
         """The innermost program on the main path: through every packer around it and out of every loader.
@@ -2205,6 +2229,24 @@ class LayerWalker:
                     pending.extend(children.get(key, ()))
             return programs
 
+        def undecided(layer, programs):
+            return (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
+                    "is the main one. The layers list each of them.")
+
+        def losses(layer):
+            """What a limit left out of a layer, and out of the containers next to the one that was followed."""
+            pending, checked = [layer], set()
+            while pending:
+                item = pending.pop()
+                if item["id"] in checked:
+                    continue
+                checked.add(item["id"])
+                inside = children.get(item["id"], ())
+                yield from self.lost.get(item["id"], ())
+                yield from ((child["sha256"], evidence(child)) for child in inside if child.get("reason") == LAYER_LIMIT and runs(child))
+                if layer["format"] != "pe":
+                    pending.extend(child for child in map(original, inside) if child["format"] != "pe")
+
         children = {}
         for item in self.layers:
             children.setdefault(item["parent"], []).append(item)
@@ -2228,12 +2270,11 @@ class LayerWalker:
                 programs = set().union(*map(contains_program, branches))
                 following = inside[0] if len(inside) == 1 else branches[0] if len(programs) == 1 else None
                 if following is None and branches:
-                    several = (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
-                               "is the main one. The layers list each of them.")
+                    several = undecided(layer, programs)
             else:
                 archives = unique(item for item in inside if (
                     item.get("origin") in ("file in the PyInstaller archive", "file in the ASAR archive") or
-                    item["format"] in ARCHIVE_FORMATS and
+                    item["format"] in ARCHIVE_FORMATS | STREAM_FORMATS and
                     item.get("origin") in ("archive appended to the file", "data appended to the file")) and contains_program(item))
                 # Programs in another format, such as UPX, count too. Their contents come next.
                 inside = [item for item in inside if runs(item) or item["format"] in ARCHIVE_FORMATS and
@@ -2265,7 +2306,9 @@ class LayerWalker:
                         uncertainty = {"uncertain": True, "uncertain_layer": selected["id"]}
                         if following.get("run"):
                             uncertainty["uncertain_run"] = following["run"]
-                if following is None and selected.get("origin") != REPACKED and not layer.get("unpacked") and len(archives) == 1:
+                if selected.get("origin") == REPACKED or layer.get("unpacked"):
+                    archives = []
+                if following is None and len(archives) == 1:
                     following = archives[0]
                 if following is None and not inside and selected.get("origin") != REPACKED:
                     # A loader that only writes an archive still carries the programs in it.
@@ -2273,13 +2316,12 @@ class LayerWalker:
                                     and item.get("run") == "released" and item.get("origin", "").startswith(WRITTEN_TO)
                                     and contains_program(item))
                     following = stored[0] if len(stored) == 1 else None
+                if following is None and archives:
+                    several = undecided(layer, set().union(*map(contains_program, archives)))
             path.add(layer["sha256"])
-            left_out = self.lost.get(layer["id"], []) + [
-                (item["sha256"], evidence(item)) for item in children.get(layer["id"], ())
-                if item.get("reason") == LAYER_LIMIT and runs(item)]
             # Where nothing was chosen, a program that was seen on its way to run is missed, and any part of an archive.
             bar = evidence(following) if following else (RUN_RANK["released"], False)
-            missed += [(digest, weight) for digest, weight in left_out
+            missed += [(digest, weight) for digest, weight in losses(layer)
                        if weight >= bar or not following and layer["format"] != "pe"]
             if following is None:
                 break

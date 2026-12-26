@@ -64,6 +64,18 @@ def endpoint(timeout):
     return conn, address
 
 
+def _upload_name(name):
+    """The name under which the web service takes a file. It has to be valid on Windows."""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name.encode("utf-8", "replace").decode())
+    if re.match(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", name, re.I):
+        name = "_" + name
+    end = (re.search(r"\.[^. ]{1,12}$", name) or [""])[0]
+    stem = name[:len(name) - len(end)]
+    while len((stem + end).encode()) > 240:
+        stem = stem[:-1]
+    return (stem + end).rstrip(" .") or "file"
+
+
 def _http_unpack(path, stream, size, password):
     deadline = time.monotonic() + 125
     while True:
@@ -76,7 +88,7 @@ def _http_unpack(path, stream, size, password):
                 try:
                     conn.request("POST", "/api/unpack", body=_chunks(stream, size), headers={
                         "Host": host, "Origin": f"http://{host}", "Content-Type": "application/octet-stream",
-                        "X-Peelback-File": urllib.parse.quote(path.name), "Content-Length": str(size),
+                        "X-Peelback-File": urllib.parse.quote(_upload_name(path.name)), "Content-Length": str(size),
                         "X-Peelback-Password": urllib.parse.quote(password, safe=""),
                     })
                 except (BrokenPipeError, ConnectionResetError):
@@ -357,6 +369,9 @@ def unpack_file(arguments):
         if not 0 < size <= LIMIT:
             raise ValueError("Select a nonempty regular file up to 128 MiB.")
         password = arguments.get("password", "")
+        digest = hashlib.sha256()
+        for block in _chunks(stream, size):
+            digest.update(block)
         data = _http_unpack(path, stream, size, password)
     folder.parent.mkdir(parents=True, exist_ok=True)
     folder = folder.parent.resolve(strict=True) / folder.name
@@ -364,6 +379,8 @@ def unpack_file(arguments):
         stage = Path(scratch)
         _extract(data, stage)
         files = _files(stage)
+        if "report.json" in files and (_json(stage, "report.json", files["report.json"]).get("input") or {}).get("sha256") != digest.hexdigest():
+            raise ValueError("The returned report does not match the selected file. Try unpacking again.")
         summary = _summary(folder, stage, files, _integrity(stage, files), password)
         if folder.is_symlink():
             raise ValueError("Use an empty or new output_dir.")

@@ -1230,7 +1230,7 @@ class BatchFiles:
             if kind not in allowed:
                 raise FormatError("Archive format is unsupported by this tool")
             cuts = self.world.cuts
-            with closing(archive_members(data, kind, limit, password, [], lost=lost)) as members:
+            with closing(archive_members(data, kind, limit, password, [], lost=lost, beyond=False)) as members:
                 for name, item in self.world.limit(members, MAX_MENTIONS):
                     name = name.replace("/", "\\")
                     if ntpath.splitdrive(name)[0] or name.startswith("\\") or ".." in name.split("\\") or ":" in name:

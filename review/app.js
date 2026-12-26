@@ -35,6 +35,7 @@ const TOOL_FILES = {ilspy:'C# source from ILSpy', mergen:'Code at the entry poin
   novmp:'Routine as VTIL, from NoVmp', vmpunpack:'Unpacked by vmpunpack'};
 // The endings a program can have, so that an unpacked library is saved as a library.
 const programName = /\.(exe|dll|sys|scr|ocx|cpl|com)$/i;
+const archiveName = /\.(zip|7z|rar|cab|tar|gz|tgz|bz2|xz|zst)$/i;
 // The report whose password was just refused, only while the page is open.
 let refused;
 const empty = (name, detail) => el('div', 'panel empty', title(name), text(detail));
@@ -74,11 +75,9 @@ function table(headings, entries, cells, cls = '') {
   const more = button('Show more', () => {
     const first = count;
     append();
-    // A hidden button would leave keyboard users at the top of the page.
-    if (more.hidden) {
-      body.rows[first].tabIndex = -1;
-      body.rows[first].focus({preventScroll:true});
-    }
+    // The button moves below the new rows, or is hidden. Keyboard users go on where the new rows begin.
+    body.rows[first].tabIndex = -1;
+    body.rows[first].focus();
   });
   function append() {
     for (const row of entries.slice(count, count + 150)) {
@@ -110,7 +109,7 @@ function download(name, obj) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 const defaults = () => ({tab:'Files', filesFilter:'', eventFilter:'', grouped:true, working:false});
-let rows = new Map(), results = [], settings = defaults(), comparison, archive, sessionId;
+let rows = new Map(), results = [], settings = defaults(), comparison, archive;
 let busy = false, cancelled = false, activeRequest;
 
 // Keep the list and view preferences separate so switching tabs never rewrites file data.
@@ -149,6 +148,8 @@ async function transact(mode, action) {
 
 let saveNumber = 0;
 let needsFiles = false;
+let stored = {};  // The id of the open session, and the mark of its last save, to notice when another tab changes it.
+let saving = Promise.resolve();
 async function saveLocal(filesChanged = false) {
   const number = ++saveNumber;
   const status = $('saved');
@@ -157,14 +158,27 @@ async function saveLocal(filesChanged = false) {
   status.textContent = 'Saving session…';
   needsFiles ||= filesChanged;
   try {
-    sessionId ??= crypto.randomUUID();
-    const record = {id:sessionId, name:$('sessionName').textContent, count:rows.size,
+    const session = stored, withFiles = needsFiles, data = {rows,results,archive};
+    const record = {name:$('sessionName').textContent, count:rows.size,
       updated:Date.now(), settings:{...settings}, comparison};
-    const data = needsFiles ? {rows,results,archive} : null;
-    await transact('readwrite', (sessions, contents) => {
-      if (data) contents.put(data, record.id);
-      return [sessions.put(record)];
+    const done = saving.then(async () => {
+      let id = session.id ?? crypto.randomUUID(), apart = false;
+      const mark = crypto.randomUUID();
+      await transact('readwrite', (sessions, contents) => {
+        const last = sessions.get(id);
+        last.onsuccess = () => {
+          apart = !!session.mark && last.result?.mark !== session.mark;
+          if (apart) id = crypto.randomUUID();
+          if (withFiles || apart) contents.put(data, id);
+          sessions.put({...record,id,mark});
+        };
+        return [];
+      });
+      Object.assign(session,{id,mark});
+      if (apart) notice('Another tab changed or deleted this session, so this version was saved as a session of its own.');
     });
+    saving = done.catch(() => {});
+    await done;
     if (number !== saveNumber) return;
     needsFiles = false;
     status.textContent = 'Session saved';
@@ -199,7 +213,7 @@ function sessionItem({id, name, updated, count}) {
       await refreshSessions();
       throw Error('This session is no longer available.');
     }
-    sessionId = id;
+    stored = {id, mark:record.mark};
     needsFiles = false;
     ({rows, results, archive} = data);
     ({settings, comparison} = record);
@@ -263,6 +277,7 @@ $('cancel').onclick = () => { cancelled = true; activeRequest?.abort(); };
 const all = () => [...rows.values()];
 const logs = () => all().filter(r => engine.isLog(r.doc));
 function openSession(data) {
+  if (cancelled) throw Error('Cancelled. Previous results retained.');
   const next = engine.restore(data);
   if (!next.size) throw Error('Session has no files');
   const prefs = defaults();
@@ -273,7 +288,7 @@ function openSession(data) {
   archive = data;
   settings = prefs;
   rows = next;
-  sessionId = undefined;
+  stored = {};
   comparison = null;
   results = engine.reports(rows).map(r => engine.archived(r,rows,data.assessments));
   render(true);
@@ -287,6 +302,12 @@ async function add(items, run) {
   const total = items.reduce((n,item) => n + item.file.size + 1, 0);
   const start = performance.now();
   items = items.map(item => ({...item, path:engine.safePath(item.path,incoming)}));
+  // An output folder that is added again replaces what it held before. A file that is gone from it is missing.
+  for (const {path, extracted} of items) {
+    if (extracted || !path.endsWith('/report.json') || !next.has(path)) continue;
+    const folder = path.slice(0,-'report.json'.length);
+    for (const old of next.values()) if (!old.extracted && old.path.startsWith(folder) && !incoming.has(old.path)) next.delete(old.path);
+  }
   let read = 0;
   for (const {file, path, extracted} of items) {
     progress('Reading ' + ++read + ' of ' + items.length + ': ' + path, bytes, total, start);
@@ -299,6 +320,7 @@ async function add(items, run) {
     const old = next.get(path);
     if (old?.sha256 && row.sha256 !== old.sha256) changed++;
     row.output = path === run?.report || !!old?.output && row.sha256 === old.sha256;
+    if (old?.bundle && row.sha256 === old.sha256) row.bundle = old.bundle;
     next.set(path, row);
     bytes += file.size + 1;
   }
@@ -488,8 +510,8 @@ function filesView() {
       if (labels.has(r.path)) name.append(el('small','found',labels.get(r.path)));
       if (r.error) name.append(text(r.error));
       const actions = el('div','actions file-actions');
-      if (unpackEndpoint && r.file && !r.doc && r.sha256 &&
-          (!r.extracted || programName.test(r.path) || r.program && !engine.workingFile(r.path))) {
+      if (unpackEndpoint && r.file && !r.doc && r.sha256 && (!r.extracted || programName.test(r.path) ||
+          (r.program || r.archive || archiveName.test(r.path)) && !engine.workingFile(r.path))) {
         actions.append(button('Unpack', () => unpackLocal(r), r.extracted ? 'unpack' : 'primary unpack'));
       } else if (r.file && r.sha256 && (r.archive || /\.(zip|gz|tgz)$/i.test(r.path))) {
         if (r.archive) name.append(text(r.archive.kind));
@@ -587,7 +609,9 @@ function previewFile(row, folder = '') {
           const mark = new Uint8Array(await file.slice(0,2).arrayBuffer());
           if (token !== revision) return;
           const order = mark[0] === 255 && mark[1] === 254 ? 'le' : mark[0] === 254 && mark[1] === 255 ? 'be' : '';
-          output = order ? new TextDecoder('utf-16' + order).decode(bytes.subarray(0,pageSize)) :
+          // A character of two UTF-16 units belongs to the page where it begins.
+          const low = i => i + 1 < bytes.length && (bytes[i + (order === 'le' ? 1 : 0)] & 252) === 220 ? 2 : 0;
+          output = order ? new TextDecoder('utf-16' + order).decode(bytes.subarray(start ? low(0) : 0,pageSize + low(pageSize))) :
             new TextDecoder().decode(bytes.subarray(start ? boundary(0) : 0,boundary(pageSize)));
           if (json && pages === 1) {
             try { output = JSON.stringify(JSON.parse(output),null,2); }
@@ -945,13 +969,16 @@ function compareView() {
   return el('div','', el('div','grid',side('left'),side('right')),out);
 }
 
+// The files that differ from what a report or an index recorded for them.
+const changedFiles = () => new Set(results.flatMap(({path,checks}) => engine.list(checks)
+  .filter(c => !engine.fine(c) && !c.range).map(c => path.slice(0,path.lastIndexOf('/') + 1) + c.path)));
+
 function networkView() {
   const sources = logs();
   if (!sources.length) return empty('No network activity saved',
     'This list fills when a program tries to connect while Peelback unpacks it, or when you add a network.json file.');
   const summary = engine.logSummary(sources);
-  const differs = new Set(results.flatMap(({path,checks}) => engine.list(checks)
-    .filter(c => c.kind === 'Network log' && !engine.fine(c)).map(c => path.slice(0,path.lastIndexOf('/') + 1) + c.path)));
+  const differs = changedFiles();
   const events = sources.flatMap(r => r.doc.events.map(e => ({e, path:r.path, mode:r.doc.mode})));
   const {input,content} = searchable('eventFilter','Search hosts, URLs or APIs', q => {
     const filtered = events.filter(({e}) => [e?.api, e?.method, e?.host, e?.url].join(' ').toLowerCase().includes(q));
@@ -964,7 +991,8 @@ function networkView() {
   return panel(line(title('Recorded events'),input),
     text(fmt(summary.events) + (summary.events === 1 ? ' event, ' : ' events, ') + size(summary.capturedBytes) + ' captured, ' +
       summary.dropped + ' dropped, ' + summary.truncated + (summary.truncated === 1 ? ' truncated buffer' : ' truncated buffers')),
-    button('Export counts only', () => download('network-counts.json',summary),'link'), content);
+    button('Export counts only', () => download('network-counts.json',{...summary,
+      changed_after_the_run:sources.filter(r => differs.has(r.path)).map(r => r.path)}),'link'), content);
 }
 function sessionView() {
   const recovered = archive ? panel(title('Saved session'),text('Saved ' + archive.saved),
@@ -987,8 +1015,10 @@ function sessionView() {
     const changed = [...names].filter(n => new Set(indexes.map(r => r.doc.versions?.[n])).size > 1);
     versions.append(text(changed.length ? 'Version differences: ' + changed.join(', ') : 'All recorded versions agree.'));
   }
+  const differs = changedFiles();
   const runs = all().filter(r => engine.isRun(r.doc)).map(({path,doc}) =>
-    panel(title('CLI session: ' + path), text('Mode: ' + doc.mode + ', ' + doc.inputs.length + (doc.inputs.length === 1 ? ' input' : ' inputs')),
+    panel(title('CLI session: ' + path), differs.has(path) ? text('This file changed after the run, so its contents are not certain.') : '',
+      text('Mode: ' + doc.mode + ', ' + doc.inputs.length + (doc.inputs.length === 1 ? ' input' : ' inputs')),
       details('Inputs',doc.inputs), details('Analysis settings',doc.options),
       details('Command template',doc.command_template),
       details('External requirements',doc.external), details('Recorded environment',doc.versions),
@@ -1063,7 +1093,7 @@ $('reset').onclick = () => {
   results = [];
   settings = defaults();
   archive = comparison = null;
-  sessionId = undefined;
+  stored = {};
   notice();
   $('view').replaceChildren();
   $('nav').replaceChildren();

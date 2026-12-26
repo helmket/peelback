@@ -1893,7 +1893,7 @@ def render_summary_markdown(report, read_report=None):
             ai = report["analysis_image"]
             lines.append(
                 f"- **Analysis Image:** {_code(ai.get('name'))} ({_text(ai.get('origin'))}, layout={_text(ai.get('layout'))}, "
-                f"entry RVA=`{ai.get('entry_rva', 0):#x}`)"
+                f"entry RVA=`{ai.get('entry_rva', 0):#x}`{', not saved' if ai.get('retained') is False else ''})"
             )
         if report.get("rebuilt_pe"):
             lines.append(f"- **Rebuilt IDA/Ghidra PE:** {_saved(report['rebuilt_pe'])}" + (

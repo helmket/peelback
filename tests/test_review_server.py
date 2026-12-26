@@ -253,6 +253,7 @@ class QueueTests(unittest.TestCase):
                     report = json.loads(bundle.read(path + "report.json"))
                     quality = report["reconstruction_quality"]
                     self.assertFalse(report["rebuilt_pe"]["retained"])
+                    self.assertTrue(report["rebuild_omitted"])
                     self.assertFalse(report["recovered_sections"][0]["retained"])
                     self.assertFalse(quality["criteria"]["rebuilt_file_matches"])
                     self.assertFalse(quality["criteria"]["all_sections_match"])

@@ -23,7 +23,7 @@ SERVER = ROOT / "review" / "mcp_server.py"
 
 def make_zip(extra=None, mismatch=None, final_path="data.bin", locked=None, actions=()):
     sample = b"Hello\x1b\xc2\x85\n" + "Wide\0écho\0".encode("utf-16le")
-    report = {"format": "pe", "status": "decoded", "input": {"name": "a.exe"},
+    report = {"format": "pe", "status": "decoded", "input": {"name": "a.exe", "sha256": hashlib.sha256(b"input").hexdigest()},
               "layers": [{"id": 3, "name": "a.exe", "format": "pe", "status": "decoded",
                           "run": "started", "path": "data.bin", "pe_report": "pe/3/report.json",
                           "reason": "Skipped ZIP member over output limit: bad password, header is encrypted.iso",
@@ -209,6 +209,17 @@ class MCPTests(unittest.TestCase):
         self.client = Client(self.env)
         files = self.value("list_files", result=summary["result"])["files"]
         self.assertEqual(next(item["sha256"] for item in files if item["path"] == "data.bin"), summary["final"]["sha256"])
+
+    def test_the_result_must_be_about_the_file_that_was_sent(self):
+        self.source.write_bytes(b"another input")
+        result = self.call("unpack_file", {"path": str(self.source)})
+        self.assertTrue(result["isError"])
+        self.assertIn("does not match the selected file", result["content"][0]["text"])
+        self.assertEqual(list((Path(self.temp.name) / ".peelback" / "results").iterdir()), [])
+        from review.mcp_server import _upload_name
+        for name, sent in (("a.exe", "a.exe"), ("é" * 120 + ".exe", "é" * 118 + ".exe"), ("a:b?.exe", "a_b_.exe"), ("nul.txt", "_nul.txt"),
+                           ("a. ", "a"), ("\udce9.exe", "?.exe".replace("?", "_"))):
+            self.assertEqual(_upload_name(name), sent)
 
     def test_long_commands_stay_apart_and_show_that_they_were_cut(self):
         commands = ["x" * 1000 + end for end in "ab"]

@@ -240,11 +240,27 @@ test('only a matching whole output can be saved directly from Results', () => {
   const check = {path:'one',kind:'layers',state:'Match'};
   const item = {checks:[check]};
   assert.equal(engine.describeResult(doc,item).heading,'Peelback extracted one file');
+  const twice = {format:'zip',layers:[{id:0,parent:null},{id:1,parent:0,path:'one',status:'inspected'},
+    {id:2,parent:0,path:'one',status:'duplicate',duplicate_of:1}]};
+  assert.equal(engine.describeResult(twice,item).heading,'Peelback extracted 2 files');
   assert.equal(engine.describeResult(doc,item).verifiedPath,'one');
   assert.equal(engine.describeResult(doc,{checks:[{...check,range:[0,3]}]}).verifiedPath,null);
   assert.equal(engine.describeResult({...doc,status:'blocked'},item).verifiedPath,null);
   assert.equal(engine.describeResult({status:'failed',error:'stop'},item).heading,'Unpacking stopped');
   assert.equal(engine.describeResult({status:'unsupported'},item).heading,'No files extracted');
+});
+
+test('a program that only lay in an archive is not called unpacked', () => {
+  const doc = {format:'zip',final_result:{layer:2,path:'c.exe',status:'inspected'},layers:[
+    {id:0,parent:null,format:'zip'},{id:1,parent:0,format:'gzip',depth:1},{id:2,parent:1,format:'pe',executable:true,status:'inspected',depth:2}]};
+  const item = {checks:[{kind:'Innermost program',path:'c.exe',state:'Match'}]};
+  const said = () => { const {heading,saveLabel} = engine.describeResult(doc,item); return [heading,saveLabel]; };
+  assert.deepEqual(said(),['Program extracted','Save inner program']);
+  doc.layers[2].unpacked = true;
+  assert.deepEqual(said(),['Program unpacked','Save unpacked program']);
+  delete doc.layers[2].unpacked;
+  doc.layers[1].format = 'upx';
+  assert.deepEqual(said(),['Program unpacked','Save unpacked program']);
 });
 
 test('a damaged program and an unknown entry point are named', () => {
@@ -313,7 +329,9 @@ test('nested layers lead to the innermost program and list every step', async ()
   assert.equal(result.heading,'Program unpacked');
   assert.equal(result.verifiedPath,inner.path);
   assert.match(result.messages[0],/2 layers/);
-  const steps = engine.layerRows(doc);
+  // A saved report has nothing to check a file against that is added later.
+  assert.deepEqual(engine.layerRows(doc).map(s => s.result ?? s.path),[null,null,null]);
+  const steps = engine.layerRows(doc,[]);
   assert.deepEqual(steps.map(s => [s.name,s.inside,s.depth]),[['b.exe','a.exe',1],['c.exe','b.exe',2],['d.bin','c.exe',3]]);
   assert.equal(steps[1].result,inner.path);
   assert.equal(steps[2].path,null);

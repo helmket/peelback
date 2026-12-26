@@ -35,6 +35,7 @@ class Budget:
 
     def __init__(self, size=4 * MAX_SCAN, seconds=SEARCH_SECONDS):
         self.left, self.seconds, self.exhausted = size, seconds, False
+        self.full = False  # Whether a search stopped because it had found enough.
         self.deadline = math.inf  # Set while a search runs.
 
     def spend(self, size=0):
@@ -186,8 +187,9 @@ def _find_encoded(data, limit, budget):
 
     for base in range(0, size if size >= 0x200 else 0, MAX_SCAN):
         if len(found) >= limit or not budget.spend():
-            return
+            break
         yield from search(base)
+    budget.full = budget.full or len(found) >= limit
 
 
 def _starts_pe(head):
@@ -302,6 +304,7 @@ def _find_packed(data, limit, budget):
                 yield match.start(), plain if result[2] == "file" else result[0], method
                 found += 1
                 if found >= limit:
+                    budget.full = True
                     return
 
 

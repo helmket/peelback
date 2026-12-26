@@ -28,7 +28,8 @@ function serve() {
   const server = await serve();
   const origin = `http://127.0.0.1:${server.address().port}`;
   try {
-    const page = await browser.newPage({viewport:{width:1280,height:820}});
+    const context = await browser.newContext({viewport:{width:1280,height:820}});
+    const page = await context.newPage();
     const errors = [];
     page.on('pageerror',e => errors.push(e.message));
     page.on('request',r => {if (/^https?:/.test(r.url()) && !r.url().startsWith(origin)) errors.push('Unexpected network request');});
@@ -121,6 +122,33 @@ function serve() {
     await page.locator('#previewBody').filter({hasText:/^Hi$/}).waitFor();
     await page.keyboard.press('Escape');
     await page.click('#reset');
+    // A character of two units that lies on the page limit is shown once, on the page where it begins.
+    await page.setInputFiles('#files',{name:'faces.txt',mimeType:'text/plain',
+      buffer:Buffer.from('\ufeff' + 'a'.repeat(64 * 1024 - 2) + '\u{1f600}end','utf16le')});
+    await page.getByRole('button',{name:'Preview',exact:true}).click();
+    await page.locator('#previewBody').filter({hasText:/a\u{1f600}$/u}).waitFor();
+    await page.locator('#next').click();
+    await page.locator('#previewBody').filter({hasText:/^end$/}).waitFor();
+    await page.keyboard.press('Escape');
+    await savedLocally();
+    // The same session open in two tabs: the one that saves last does not replace the other one's work.
+    const second = await context.newPage();
+    await second.goto(page.url());
+    await second.locator('#sessions .resume').filter({hasText:'faces.txt'}).click();
+    await second.locator('#saved').filter({hasText:'Session saved'}).waitFor();
+    await page.locator('nav button').filter({hasText:'Compare'}).click();
+    await page.getByText('Another tab changed or deleted this session').waitFor();
+    await second.close();
+    await savedLocally();
+    await page.click('#reset');
+    const faces = left => page.waitForFunction(count => [...document.querySelectorAll('#sessions .resume')]
+      .filter(item => item.textContent.includes('faces.txt')).length === count,left);
+    for (const left of [2,1]) {
+      await faces(left);
+      await page.getByRole('button',{name:'Delete faces.txt'}).first().click();
+      await page.getByText('Confirm delete').click();
+    }
+    await faces(0);
     await page.setInputFiles('#session',{name:'session.json',mimeType:'application/json',
       buffer:Buffer.from(JSON.stringify({schema:'peelback-session/1',mode:'batch',inputs:[{},{}]}))});
     await page.getByText('Mode: batch, 2 inputs',{exact:true}).waitFor();
@@ -345,6 +373,11 @@ function serve() {
     await page.locator('nav button').filter({hasText:'Network'}).click();
     await page.getByText('This log differs from what its report recorded.').waitFor();
     await page.getByText(/1 event, .* 0 truncated buffers/).waitFor();
+    // Added again, the folder replaces what it held before.
+    await fs.unlink(path.join(out,'b','network.json'));
+    await page.setInputFiles('#folder',out);
+    await page.getByText(/0 events, /).waitFor({state:'detached'});
+    assert.equal(await page.locator('#view').getByText('two/b/network.json').count(),0);
     // Only so many programs are listed, and the page says how many are not.
     await page.click('#reset');
     const many = Array.from({length:14},(_,i) => ['p' + i + '/report.json',

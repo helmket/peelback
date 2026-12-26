@@ -23,6 +23,8 @@ class DescribeTests(unittest.TestCase):
             "Other programs and services": ["write into other programs or run code inside them"]})
         self.assertEqual(areas["Files and folders"]["functions"], ["CreateFileW", "DeleteFileA"])
         self.assertEqual(sum(area["count"] for area in found), 11)
+        found = capabilities({"one.dll": ["Ordinal#7", "Ordinal#8"], "two.dll": ["Ordinal#7"]})
+        self.assertEqual(sum(area["count"] for area in found), 3)
         self.assertEqual(capabilities({}), [])
 
     def test_an_ability_can_need_several_functions(self):

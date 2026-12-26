@@ -10,6 +10,7 @@ import re
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -206,6 +207,44 @@ class CliTest(unittest.TestCase):
         self.source.write_bytes(bytes(pe_fixture()) + archive.read_bytes())
         output, report = self.run_unpack(self.source, "overlay program", "--recursive", "--no-backends")
         self.assertEqual((output / report["final_result"]["path"]).read_bytes(), program)
+
+    def test_programs_in_containers_around_and_behind_programs_are_found(self):
+        def archive_of(**files):
+            stream = BytesIO()
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+                for name, data in files.items():
+                    archive.writestr(name.replace("_", "."), data)
+            return stream.getvalue()
+
+        host, program, other = bytes(pe_fixture()), bytes(pe_fixture(b".program")), bytes(pe_fixture(b".other"))
+        tape = BytesIO()
+        with tarfile.open(fileobj=tape, mode="w") as archive:
+            info = tarfile.TarInfo("MZtools.exe")
+            info.size = len(program)
+            archive.addfile(info, BytesIO(program))
+        inner, big = archive_of(app_exe=program), program + bytes(1 << 20)
+        flags = "--recursive", "--no-backends"
+        for name, data, expected, note, options in (
+                ("compressed archive behind a program", archive_of(host_exe=host + gzip.compress(tape.getvalue())), program, None, ()),
+                ("program behind an archive", archive_of(readme_txt=b"text") + program, program, None, ()),
+                ("archive in PyInstaller", host + pyinstaller([(b"base_library.zip", archive_of(os_pyc=b"1")), (b"pkg.zip", inner)]),
+                 program, None, ()),
+                ("two programs in PyInstaller", host + pyinstaller([(b"first.exe", other), (b"pkg.zip", inner)]),
+                 None, "holds 2 programs", ()),
+                ("loss beside the program", archive_of(small_exe=other, more_zip=archive_of(big_exe=big)),
+                 other, "may not be the final", ("--max-output", "1")),
+                ("depth beside the program", archive_of(small_exe=other, more_zip=archive_of(big_exe=program)),
+                 other, "may not be the final", ("--max-depth", "1"))):
+            with self.subTest(name=name):
+                self.source.write_bytes(data)
+                output, report = self.run_unpack(self.source, name, *flags, *options)
+                final = report.get("final_result")
+                self.assertEqual(final and (output / final["path"]).read_bytes(), expected)
+                self.assertRegex(report.get("final_result_note") or "", note or "^$")
+        self.source.write_bytes(host + b"prefix" + b"".join(bytes(pe_fixture(b".s%d" % number)) for number in range(17)))
+        _, report = self.run_unpack(self.source, "many", *flags)
+        self.assertEqual(len(report["layers"]), 17)
+        self.assertIn("reached a limit", " ".join(report["warnings"]))
 
     def test_nested_archive_program_sees_its_sibling_in_either_member_order(self):
         members = [("app/setup.exe", bytes(pe_fixture())), ("app/input.dat", b"payload")]
@@ -616,6 +655,15 @@ class CliTest(unittest.TestCase):
         self.assertEqual(inner["pe_report_sha256"], sha256((out / inner["pe_report"]).read_bytes()).hexdigest())
         self.assertEqual(report["layers"][2]["status"], "extracted")
         self.assertEqual(report["final_result"]["layer"], 1)
+        # The program is what stays when not everything fits.
+        import unpack
+        with patch.object(unpack, "archive_members", return_value=((name, bytes(image).ljust(500_000, b"\0")) for name, image in
+                                                                   (("Library.dll", library), ("App.dll", main)))):
+            opts = SimpleNamespace(recursive=True, max_output=1, max_depth=2, time_limit=10, libarchive=None)
+            walker = LayerWalker(self.root / "small bundle", opts, None)
+            with patch.object(walker, "analyze_pe"):
+                walker.visit(self.source.read_bytes(), "bundle.exe")
+        self.assertEqual([layer["name"] for layer in walker.layers[1:]], ["App.dll"])
 
     def test_dotnet_resource_limit_is_reported(self):
         from tests.test_recovery import DotNetTests
@@ -623,6 +671,12 @@ class CliTest(unittest.TestCase):
         _, report = self.run_unpack(self.source, "resources", "--no-backends")
         self.assertEqual((report["status"], report["dotnet"]["resources_omitted"]), ("partial", 1))
         self.assertIn("128 of 129", " ".join(report["warnings"]))
+        # What is saved once needs no second copy to be a layer.
+        library = bytes(pe_fixture(b".lib")).ljust(540_000, b"\0")
+        self.source.write_bytes(DotNetTests.assembly(self, {"costura.a.dll.compressed": zlib.compress(library)[2:-4]}))
+        output, report = self.run_unpack(self.source, "costura", "--no-backends", "--recursive", "--max-output", "1")
+        self.assertIn("pe_report", report["layers"][1])
+        self.assertEqual((output / report["layers"][1]["path"]).read_bytes(), library)
         self.source.write_bytes(DotNetTests.assembly(self, {"costura.a.dll.compressed": b"broken"}))
         _, report = self.run_unpack(self.source, "bad costura", "--no-backends")
         self.assertEqual((report["status"], report["dotnet"]["resources_omitted"]), ("partial", 1))

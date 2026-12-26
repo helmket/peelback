@@ -350,9 +350,14 @@ function reviewEngine() {
     const analyzed = list(doc.layers)[final?.analysis_layer ?? final?.layer];
     // Only a rebuild can be incomplete. Without one, the file on offer is the program as Peelback found it.
     const rebuiltPart = !!final?.appended_omitted || final?.status === 'partial' && !final.not_emulated && !!analyzed?.result;
+    // A program that only lay in archives was never packed.
+    let plain = !!own && !analyzed?.result && !analyzed?.unpacked;
+    for (let up = list(doc.layers)[own?.parent], steps = 0; up && steps < list(doc.layers).length; up = list(doc.layers)[up.parent], steps++) {
+      if (up.executable || ['pe','upx','gzexe'].includes(up.format)) plain = false;
+    }
     const candidates = [
       ['Innermost program', final, rebuiltPart ? 'Save partial executable' :
-        final?.not_emulated || final?.depth_limit || final?.still_packed || ['extracted','partial'].includes(final?.status) ?
+        plain || final?.not_emulated || final?.depth_limit || final?.still_packed || ['extracted','partial'].includes(final?.status) ?
           'Save inner program' : final?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked program'],
       ['Rebuilt file', doc.rebuilt_pe, partial ? 'Save partial executable' : 'Save rebuilt file'],
       ['layers', doc.extraction, 'Save unpacked file'],
@@ -427,10 +432,12 @@ function reviewEngine() {
         messages.push('Peelback reached the program inside this file and recovered its sections.');
       } else {
         const unpacked = analyzed?.result || analyzed?.unpacked || doc.format !== 'pe';
-        heading = unpacked || doc.status === 'payload-extracted' ? 'Program unpacked' : 'Inner program found';
+        heading = plain ? 'Program extracted' :
+          unpacked || doc.status === 'payload-extracted' ? 'Program unpacked' : 'Inner program found';
         messages.push(count > 1 && final.analysis_layer === undefined ? 'Peelback followed the program through ' + count + ' layers.' :
           doc.status !== 'payload-extracted' && run === 'started' ? 'Peelback saved the program that was started.' :
-          doc.status !== 'payload-extracted' ? 'Peelback saved the program inside this file.' :
+          doc.status !== 'payload-extracted' ? 'Peelback saved the program inside this file.' +
+            (plain && analyzed?.status === 'inspected' ? ' It found no packing in it.' : '') :
           final.uncertain ? 'This file is a loader.' :
           run === 'started' ? 'This file is a loader. Peelback saved the program it starts.' :
           run === 'scheduled' || stopped || own?.launch_uncertain ? 'This file is a loader. Peelback saved the program inside it.' :
@@ -570,8 +577,7 @@ function reviewEngine() {
       const inside = directLayers(doc);
       const parents = new Set(inside.map(layer => layer.parent));
       const files = inside.filter(layer => layer.retained !== false && (layer.executable || !parents.has(layer.id)));
-      const paths = new Set(files.map(layer => layer.path).filter(Boolean));
-      extracted = paths.size || (output ? 1 : 0);
+      extracted = files.filter(layer => layer.path).length || (output ? 1 : 0);
       heading = !extracted ? locked || unreadable ? 'Protected by a password' : 'No files extracted' :
         extracted === 1 ? 'Peelback extracted one file' : 'Peelback extracted ' + extracted + ' files';
       if (!(locked || unreadable || extracted && full)) messages.push(!extracted ? reason ||
@@ -661,7 +667,7 @@ function reviewEngine() {
     const layers = list(doc.layers);
     // Offer no download for a file that is missing or differs from what the report describes.
     const changed = new Set(list(checks).filter(c => !fine(c)).map(c => c.path));
-    const file = path => changed.has(path) ? null : localPath(path);
+    const file = path => !checks || changed.has(path) ? null : localPath(path);
     const parents = new Set(layers.map(layer => layer?.parent));
     const states = {duplicate:'Same as an earlier layer',extracted:'Saved, not analyzed',decoded:'Unpacked',
       'sections-recovered':'Unpacked','payload-extracted':'Loader, payload saved',partial:'Partly unpacked',
@@ -694,7 +700,8 @@ function reviewEngine() {
           states[layer.status] ?? (analyzed.still_packed ? 'Possibly still packed' :
             parents.has(analyzed.id) ? 'Contains other files' : 'No packing found'),
         size:layer.size, path:layer.retained === false ? null : file(layer.path), result:file(result?.path),
-        resultLabel:result?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked', report:file(analyzed.pe_report)
+        resultLabel:result?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked',
+        report:changed.has(analyzed.pe_report) ? null : localPath(analyzed.pe_report)
       };
     });
   }
