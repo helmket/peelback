@@ -54,6 +54,8 @@ CLASSES = {
 CHARSETS = {"unicode": "utf-16le", "utf-16": "utf-16le", "utf-16le": "utf-16le", "utf-8": "utf-8", "us-ascii": "ascii",
             "ascii": "ascii", "iso-8859-1": "latin-1", "windows-1252": "cp1252", "437": "cp437", "windows-1251": "cp1251"}
 MARKS = {"utf-16le": b"\xff\xfe", "utf-8": b"\xef\xbb\xbf"}
+LINE_SEPARATORS = {-1: "\r\n", 10: "\n", 13: "\r"}
+TEXT_NEWLINE = re.compile(r"\r\n?|\n")
 VBS_CONSTANTS = {"vbcrlf": "\r\n", "vbcr": "\r", "vblf": "\n", "vbtab": "\t", "vbnewline": "\r\n", "vbnullstring": "",
                  "vbnullchar": "\0", "vbformfeed": "\f", "vbback": "\b", "vbhide": 0, "vbnormalfocus": 1,
                  "vbminimizedfocus": 2, "vbmaximizedfocus": 3, "vbnormalnofocus": 4, "vbminimizednofocus": 6,
@@ -63,7 +65,8 @@ VBS_CONSTANTS = {"vbcrlf": "\r\n", "vbcr": "\r", "vblf": "\n", "vbtab": "\t", "v
 JS_GLOBALS = {"String", "Array", "Object", "Number", "Boolean", "Math", "Date", "RegExp", "Function", "Error", "Enumerator",
               "ActiveXObject", "GetObject", "WScript", "WSH", "eval", "parseInt", "parseFloat", "unescape", "escape",
               "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "isNaN", "setTimeout",
-              "setInterval", "execScript", "window", "document", "self", "getResource", "VBArray", "ScriptEngine"}
+              "setInterval", "clearTimeout", "clearInterval", "execScript", "window", "document", "self", "getResource",
+              "VBArray", "ScriptEngine"}
 
 
 class _Unknown(Exception):
@@ -94,12 +97,14 @@ class Obj:
 
     def __init__(self, kind, name="", **props):
         self.kind, self.name, self.props = kind, name, props
+        self.prototype = None
 
 
 class Func:
     def __init__(self, name, parameters, body, scope, vbs):
         self.name, self.parameters, self.body, self.scope, self.vbs = name, parameters, body, scope, vbs
         self.called = False
+        self.prototype = None if vbs else Obj("any", "prototype")
 
 
 class Scope:
@@ -242,7 +247,7 @@ def replacement(match, template):
 
 
 class Runner:
-    def __init__(self, shell, resources=None, elements=None):
+    def __init__(self, shell, resources=None, elements=None, page=False):
         self.shell, self.world = shell, shell.world
         self.resources, self.elements = resources or {}, elements or {}
         self.left = self.world.turns = min(MAX_STEPS, getattr(self.world, "turns", MAX_STEPS))
@@ -252,6 +257,9 @@ class Runner:
         self.activity = 0  # Changes and starts, by which a loop that only waits is told.
         self.sleeps = 0
         self.streams = []  # Text files that are written and not yet on the disk.
+        self.registry = {}
+        self.page, self.onload, self.timers, self.pending = page, {}, {}, {}
+        self.timer_id = self.timer_time = 0
         self.line = ""
         self.scopes = {kind: Scope(kind == "vbs") for kind in ("vbs", "js")}
         self.functions = {"vbs": {}, "js": {}}
@@ -427,11 +435,13 @@ class Runner:
             if kind == "expr":
                 yield from self.value(node[2], scope)
             elif kind == "var":
+                variables = scope.state.get("vars", scope.vars)
                 for name, value in node[2]:
                     if value is not None:
-                        self.put(scope.vars, name, (yield from self.value(value, scope)))
-                    elif name not in scope.vars:
-                        self.put(scope.vars, name, None)
+                        target = scope.vars if name in scope.vars else variables
+                        self.put(target, name, (yield from self.value(value, scope)))
+                    elif name not in variables:
+                        self.put(variables, name, None)
             elif kind == "dim":
                 for name, sizes in node[2]:
                     value = None
@@ -595,8 +605,8 @@ class Runner:
             return
         started = self.left
         try:
-            if not statements:
-                value = end + stride
+            if not statements and all(type(bound) is int for bound in (value, end, stride)) and stride:
+                value += max(0, (end - value) // stride + 1) * stride
             while value <= end if stride >= 0 else value >= end:
                 self.step()
                 self.assign_name(name, value, scope)
@@ -679,22 +689,25 @@ class Runner:
         _, _, statements, name, handler, final = node
         caught, error = False, UNKNOWN
         try:
-            yield from self.block(statements, scope)
+            try:
+                yield from self.block(statements, scope)
+            except Signal as signal:
+                if signal.kind != "throw" or handler is None:
+                    raise
+                caught, error = True, signal.value
+            if handler is not None and (caught or "throw" in self.maybe):
+                self.maybe.discard("throw")
+                inner = Scope(False, scope, {name: error}) if name else scope
+                if name:
+                    inner.state["vars"] = scope.state.get("vars", scope.vars)
+                if caught:
+                    yield from self.block(handler, inner)
+                else:
+                    yield from self.either(inner, self.block(handler, inner), iter(()))
         except Signal as signal:
-            if signal.kind != "throw" or handler is None:
+            if signal.kind != "cut":
                 yield from self.block(final, scope)
-                raise
-            caught, error = True, signal.value
-        maybe = "throw" in self.maybe and handler is not None
-        if maybe:
-            self.maybe.discard("throw")
-        if handler is not None and (caught or maybe):
-            if name:
-                self.put(scope.vars, name, error if error is not None else Obj("any", "error"))
-            if caught:
-                yield from self.block(handler, scope)
-            else:
-                yield from self.either(scope, self.block(handler, scope), iter(()))
+            raise
         yield from self.block(final, scope)
 
     # Names
@@ -849,8 +862,8 @@ class Runner:
             known(value)
             if operator == "not":
                 return not value if isinstance(value, bool) else ~integer(value)
-            if operator == "!":
-                truth = self.truth(value, False)
+            if operator in ("!", "until"):
+                truth = self.truth(value, vbs)
                 return UNKNOWN if truth is None else not truth
             if operator == "-":
                 return whole(-number(value, vbs))
@@ -1089,6 +1102,8 @@ class Runner:
                 return None if found is MISSING else found
             if owner.kind == "environment":
                 return (yield from self.method(owner, "item", [key], scope))
+            if owner.kind == "namedarguments":
+                return (yield from self.on_namedarguments(owner, "item", [key], scope))
             if isinstance(key, str):
                 return (yield from self.get(owner, key, scope, None))
             found = owner.props.get("list")
@@ -1131,8 +1146,10 @@ class Runner:
         if callee[0] == "member":
             owner = yield from self.value(callee[1], scope)
             name = callee[2]
-            if isinstance(owner, Obj) and isinstance(owner.props.get(name.casefold()), Func):
-                return (yield from self.call(owner.props[name.casefold()], nodes, scope, owner))
+            if isinstance(owner, Obj):
+                target = self.property_of(owner, name.casefold())
+                if isinstance(target, Func):
+                    return (yield from self.call(target, nodes, scope, owner))
             values = yield from self.arguments(nodes, scope)
             if isinstance(owner, Obj) and owner.kind == "instance":
                 method = owner.props["methods"].get(name)
@@ -1248,6 +1265,7 @@ class Runner:
         target = yield from self.value(callee, scope)
         if isinstance(target, Func):
             this = Obj("any", "object")
+            this.prototype = target.prototype
             result = yield from self.call(target, node[2], scope, this)
             return result if isinstance(result, (Obj, list, Func)) else this
         values = yield from self.arguments(node[2], scope)
@@ -1287,17 +1305,20 @@ class Runner:
         statements = self.parse(values[-1], "js")[0]
         return Func("", [(name, False) for name in names], statements, self.scopes["js"], False)
 
-    def parse(self, code, kind):
+    def parse(self, code, kind, scope=None):
         self.step(1 + len(code) // 64)
         statements, parser = parse(code, kind)
         self.declared[kind] |= parser.declared
         if parser.tokens.cut:
             self.world.within(False)
+        if scope is None:
+            scope = self.scopes[kind]
         for name, function in parser.functions.items():
-            made = Func(name, *function, self.scopes[kind], kind == "vbs")
-            self.functions[kind][name] = made
+            made = Func(name, *function, scope, kind == "vbs")
+            if scope is self.scopes[kind]:
+                self.functions[kind][name] = made
             if kind == "js":
-                self.put(self.scopes["js"].vars, name, made)
+                self.put(scope.state.get("vars", scope.vars), name, made)
         self.classes.update(parser.classes)
         return [statement for statement in statements if statement[0] != "function"], parser
 
@@ -1309,7 +1330,7 @@ class Runner:
         line = self.line
         self.evals += 1
         try:
-            statements, _ = self.parse(code, kind)
+            statements, _ = self.parse(code, kind, scope if kind == "js" else None)
             result = None
             if statements and statements[-1][0] == "expr" and kind == "js":
                 yield from self.block(statements[:-1], scope)
@@ -1407,7 +1428,10 @@ class Runner:
         known(value)
         return len(value) if isinstance(value, (str, bytes)) else len(text_of(value))
 
-    vbs_lenb = vbs_len
+    @staticmethod
+    def vbs_lenb(value):
+        value = known(value)
+        return len(value) if isinstance(value, bytes) else len(text_of(value).encode("utf-16le", "surrogatepass"))
 
     @staticmethod
     def vbs_instr(*values):
@@ -1446,7 +1470,7 @@ class Runner:
     def vbs_split(self, value, separator=" ", count=None, compare=None):
         value, separator = text_of(known(value)), text_of(known(separator))
         count = -1 if count is None else integer(known(count))
-        if not value:
+        if not value or count == 0:
             return []
         if not separator:
             return [value]
@@ -1466,7 +1490,12 @@ class Runner:
     @staticmethod
     def vbs_filter(items, what, include=True, compare=None):
         what = text_of(known(what))
-        return [item for item in known(items) if (what in text_of(known(item))) == bool(known(include))]
+        folded = compare is not None and integer(known(compare))
+        include = True if include is None else bool(known(include))
+        if folded:
+            what = what.casefold()
+        texts = ((item, text_of(known(item))) for item in known(items))
+        return [item for item, text in texts if (what in (text.casefold() if folded else text)) == include]
 
     @staticmethod
     def vbs_array(*values):
@@ -1656,7 +1685,7 @@ class Runner:
         elif kind == "arraylist":
             made.props["list"] = []
         elif kind == "adodb":
-            made.props.update(data=b"", position=0, type=2, charset="unicode", lines="\r\n")
+            made.props.update(data=b"", position=0, type=2, charset="unicode", lineseparator=-1)
         elif kind == "builder":
             made.props["text"] = ""
         return made
@@ -1669,12 +1698,22 @@ class Runner:
         if "win32_processstartup" in low:
             return Obj("wmiclass", "win32_processstartup")
         if low.startswith("winmgmts:") or low.startswith("\\\\.\\root"):
-            if match := re.search(r":\s*(win32_\w+)\s*$", low):
+            if match := re.search(r":\s*(win32_\w+|stdregprov)\s*$", low):
                 return Obj("wmiclass", match[1])
             return Obj("wmi")
         if low in CLASSES:
             return self.create(low)
         return Obj("any", low)
+
+    @staticmethod
+    def property_of(owner, name):
+        for _ in range(MAX_CALLS):
+            if not isinstance(owner, Obj):
+                break
+            if name in owner.props:
+                return owner.props[name]
+            owner = owner.prototype
+        return MISSING
 
     def get(self, owner, name, scope, node):
         """A property. Some methods without arguments read like one."""
@@ -1686,8 +1725,8 @@ class Runner:
         if isinstance(owner, (list, bytes)):
             return len(owner) if low == "length" else Builtin(name, owner)
         if isinstance(owner, (int, float)) or isinstance(owner, Func):
-            if isinstance(owner, Func) and low == "prototype":
-                return Obj("any", "prototype")
+            if isinstance(owner, Func) and name == "prototype":
+                return owner.prototype
             return Builtin(name, owner)
         if isinstance(owner, Builtin):
             if owner.name == "Math" and low == "pi":
@@ -1701,8 +1740,10 @@ class Runner:
                 return props["fields"][low]
             method = props["methods"].get(low)
             return (yield from self.call(method, [], scope, owner)) if method else UNKNOWN
-        if kind == "any" and low in props:
-            return props[low]
+        if kind == "any":
+            found = self.property_of(owner, low)
+            if found is not MISSING:
+                return found
         if kind == "err":
             return props["state"].get({"number": "number", "description": "description"}.get(low, low),
                                       0 if low == "number" else "")
@@ -1735,6 +1776,8 @@ class Runner:
                 data = self.shell.read_file(path)
                 return UNKNOWN if data is None else len(data)
         if kind == "window":
+            if low == "onload" and self.page:
+                return self.onload.get("callback", None)
             if low in ("location", "href", "pathname"):
                 if low == "location":
                     return Obj("window", "location")
@@ -1777,7 +1820,7 @@ class Runner:
                 return list(props["items"])
             if low == "items":
                 return [props["values"].get(key, UNKNOWN) for key in props["items"]]
-        if kind in ("arraylist", "arguments") and low in ("count", "length"):
+        if kind in ("arraylist", "arguments", "namedarguments") and low in ("count", "length"):
             return len(props["list"])
         if kind == "namespace" and low in ("self", "path", "title"):
             path = props.get("path", UNKNOWN)
@@ -1818,7 +1861,11 @@ class Runner:
         if isinstance(owner, list) and low == "length" and isinstance(value, int) and 0 <= value <= len(owner):
             self.reshape(owner)
             del owner[value:]
-        if isinstance(owner, Builtin) or isinstance(owner, Func) or not isinstance(owner, Obj):
+        if isinstance(owner, Func):
+            if name == "prototype":
+                self.put(vars(owner), name, value)
+            return
+        if isinstance(owner, Builtin) or not isinstance(owner, Obj):
             return
         kind, props = owner.kind, owner.props
         if kind == "instance":
@@ -1831,8 +1878,11 @@ class Runner:
         if low == "currentdirectory" and kind in ("wsh", "any"):
             self.shell.location(value if isinstance(value, str) else "$unknown", self.doubtful())
             return
-        if kind == "window" and low in ("onload",) and isinstance(value, Func):
-            yield from self.call(value, [], scope)
+        if kind == "window" and low == "onload":
+            if self.page:
+                self.put(self.onload, "callback", value)
+            elif isinstance(value, Func):
+                yield from self.call(value, [], scope)
             return
         if kind == "adodb":
             if low == "position" and not (isinstance(value, int) and 0 <= value <= MAX_TEXT):
@@ -1844,7 +1894,7 @@ class Runner:
                 value = value.casefold() if isinstance(value, str) else UNKNOWN
         self.put(props, low, value)
 
-    def start(self, method, values, scope):
+    def start(self, method, values, scope, directory=None):
         """What Run, Exec, ShellExecute and Create start."""
         yield from self.flush()
         values = list(values[:MAX_SCRIPT_STARTS]) or [UNKNOWN]
@@ -1858,8 +1908,11 @@ class Runner:
             yield "$unknown " + self.line, True, self.shell.cwd
             return
         folder = self.shell.cwd
-        if method == "shellexecute" and len(values) > 2 and values[2] not in ("", None):
-            folder = shell_path(values[2] if isinstance(values[2], str) else "$unknown", folder)
+        if method == "shellexecute":
+            directory = 2
+        if directory is not None and len(values) > directory and values[directory] not in ("", None):
+            path = self.expand(values[directory])
+            folder = shell_path(path, folder) if isinstance(path, str) else None
         command = _method_command(method, [values[0], *(value if isinstance(value, str) else "" for value in values[1:2])])
         command = self.expand(command.strip())
         yield command, self.doubtful() or bool(re.search(r"%[\w()]+%", command)), folder
@@ -1879,11 +1932,11 @@ class Runner:
         yield (list2cmdline(["schtasks", "/create", "/tn", name, "/f", "/sc", "once", "/tr", run]), self.doubtful(),
                self.shell.cwd)
 
-    def failed(self, success, scope):
+    def failed(self, success, scope, number=UNKNOWN):
         """An operation on files that Windows would refuse raises an error."""
         if success is False:
             if scope.vbs:
-                self.put(scope.state, "number", UNKNOWN)
+                self.put(self.scopes["vbs"].state, "number", number)
             raise Signal("throw", UNKNOWN)
 
     def method(self, owner, name, values, scope, node=None):
@@ -1943,6 +1996,17 @@ class Runner:
                     return UNKNOWN
                 return first
             return (yield from self.evaluate(first, "js", scope))
+        if self.page and name in ("setTimeout", "setInterval"):
+            self.timer_id += 1
+            if self.world.within(self.timer_id <= MAX_STARTS):
+                delay = values[1] if len(values) > 1 and isinstance(values[1], (int, float)) else 0
+                self.timers[self.timer_id] = (self.timer_time + max(0, delay), first, values[2:])
+                self.put(self.pending, self.timer_id, True)
+            return self.timer_id
+        if self.page and name in ("clearTimeout", "clearInterval"):
+            if isinstance(first, (int, float)) and first in self.timers:
+                self.put(self.pending, first, False)
+            return None
         if name in ("setTimeout", "setInterval", "execScript"):
             if isinstance(first, Func):
                 yield from self.call(first, [], scope)
@@ -2232,8 +2296,15 @@ class Runner:
         if name in ("item", "") and values:
             at = values[0]
             return items[at] if isinstance(at, int) and 0 <= at < len(items) else UNKNOWN
-        if name in ("named", "unnamed"):
-            return owner
+        if name == "named":
+            named = {}
+            for item in items:
+                if item.startswith("/") and len(item) > 1:
+                    key, marked, value = item[1:].partition(":")
+                    named.setdefault(key.casefold(), value if marked else UNKNOWN)
+            return Obj("namedarguments", list=named)
+        if name == "unnamed":
+            return Obj("arguments", list=[item for item in items if item == "/" or not item.startswith("/")])
         if name in ("count", "length"):
             return len(items)
         if name == "exists":
@@ -2241,12 +2312,28 @@ class Runner:
         return MISSING
         yield
 
+    def on_namedarguments(self, owner, name, values, scope):
+        if name in ("count", "length"):
+            return len(owner.props["list"])
+        if values and isinstance(values[0], str):
+            key = values[0].casefold()
+            if name == "exists":
+                return key in owner.props["list"]
+            if name in ("item", ""):
+                return owner.props["list"].get(key, UNKNOWN)
+        return UNKNOWN
+        yield
+
     def on_err(self, owner, name, values, scope):
         state = owner.props["state"]
         if name == "clear":
             self.put(state, "number", 0)
+            self.put(state, "description", "")
+            self.put(state, "source", "")
         elif name == "raise":
             self.put(state, "number", values[0] if values else UNKNOWN)
+            for at, key in enumerate(("source", "description"), 1):
+                self.put(state, key, values[at] if at < len(values) and values[at] is not None else UNKNOWN)
             raise Signal("throw", UNKNOWN)
         return None
         yield
@@ -2272,23 +2359,44 @@ class Runner:
             return self.expand(found) if found else UNKNOWN
         if name == "createshortcut":
             return Obj("shortcut", path=self.expand(first))
-        if name in ("regwrite", "regdelete"):
-            if isinstance(first, str):
-                key, _, value_name = first.rpartition("\\")
-                if key and name == "regdelete":
-                    yield from self.flush()
-                    args = ["reg", "delete", key, *(("/v", value_name) if value_name else ("/f",))]
-                    yield list2cmdline(args), self.doubtful(), self.shell.cwd
-                elif key and len(values) > 1 and isinstance(values[1], (str, int)):
-                    yield from self.flush()
-                    args = ["reg", "add", key, *(("/v", value_name) if value_name else ("/ve",))]
-                    if len(values) > 2 and isinstance(values[2], str):
-                        args += ["/t", values[2]]
-                    yield list2cmdline(args + ["/d", str(values[1])]), self.doubtful(), self.shell.cwd
-            return None
-        if name in ("popup", "regread", "appactivate", "sendkeys", "logevent"):
+        if name in ("regwrite", "regdelete", "regread") and isinstance(first, str):
+            key, _, value_name = first.rpartition("\\")
+            if key:
+                value = values[1] if len(values) > 1 else UNKNOWN
+                kind = values[2] if len(values) > 2 else None
+                return (yield from self.registry_method(name, key, value_name, value, kind))
+        if name in ("popup", "appactivate", "sendkeys", "logevent"):
             return UNKNOWN
         return MISSING
+
+    def registry_method(self, name, key, value_name, value=UNKNOWN, kind=None):
+        root, separator, rest = key.casefold().partition("\\")
+        root = {"hkey_current_user": "hkcu", "hkey_local_machine": "hklm", "hkey_classes_root": "hkcr",
+                "hkey_users": "hku", "hkey_current_config": "hkcc"}.get(root, root)
+        identity = (root + separator + rest, value_name.casefold())
+        if name == "regread":
+            return self.registry.get(identity, UNKNOWN)
+        if name == "regdelete":
+            if value_name:
+                if identity in self.registry:
+                    self.put(self.registry, identity, UNKNOWN)
+            else:
+                for existing in self.registry:
+                    if existing[0] == identity[0] or existing[0].startswith(identity[0] + "\\"):
+                        self.put(self.registry, existing, UNKNOWN)
+            args = ["reg", "delete", key, *(("/v", value_name) if value_name else ("/f",))]
+        else:
+            if self.world.within(identity in self.registry or len(self.registry) < 4096):
+                self.put(self.registry, identity, value if not self.shell.doubtful else UNKNOWN)
+            if not isinstance(value, (str, int)):
+                return UNKNOWN
+            args = ["reg", "add", key, *(("/v", value_name) if value_name else ("/ve",))]
+            if isinstance(kind, str):
+                args += ["/t", kind]
+            args += ["/d", str(value)]
+        yield from self.flush()
+        yield list2cmdline(args), self.doubtful(), self.shell.cwd
+        return None
 
     def expand(self, value):
         if not isinstance(value, str):
@@ -2306,6 +2414,8 @@ class Runner:
         return self.shell.expand(reference) if value is MISSING else reference if value is None else value
 
     def on_environment(self, owner, name, values, scope):
+        if name == "item" and not values:
+            return owner
         if name in ("item", "") and values and isinstance(values[0], str):
             found = self.variable(f"%{values[0]}%")
             return UNKNOWN if found == f"%{values[0]}%" else found
@@ -2438,7 +2548,7 @@ class Runner:
             self.failed(success, scope)
             return None
         if name in ("createtextfile", "opentextfile"):
-            return self.text_file(path, name, values)
+            return self.text_file(path, name, values, scope)
         if name in ("fileexists", "folderexists", "driveexists"):
             yield from self.flush()
             found = self.shell.exists(path, directory=name == "folderexists") if isinstance(path, str) else None
@@ -2466,10 +2576,16 @@ class Runner:
                 return shell_path(path, self.shell.cwd) or UNKNOWN
         return UNKNOWN
 
-    def text_file(self, path, name, values):
+    def text_file(self, path, name, values, scope):
         opening = name == "opentextfile"
-        mode = values[1] if opening and len(values) > 1 else 1 if opening else 2
+        mode = values[1] if opening and len(values) > 1 and values[1] is not None else 1 if opening else 2
         unicode = values[3 if opening else 2] if len(values) > (3 if opening else 2) else False
+        there = self.shell.exists(path) if isinstance(path, str) else None
+        create = not opening or len(values) > 2 and values[2] is not None and bool(values[2])
+        if there is True and not opening and len(values) > 1 and values[1] in (False, 0):
+            self.failed(False, scope, 58)
+        if there is False and opening and not create:
+            self.failed(False, scope, 53)
         stream = Obj("textstream", path=path, parts=[], reading=None, mode=mode,
                      encoding="utf-16le" if unicode in (True, -1) else "cp1252", at=0, open=True)
         if opening and mode == 1:
@@ -2530,22 +2646,22 @@ class Runner:
                 self.streams.remove(owner)
             return None
         text = props["reading"]
-        if name == "readall":
-            return UNKNOWN if text is None else text[props["at"]:]
-        if name in ("readline", "read", "skip", "skipline", "atendofstream", "atendofline"):
+        if name in ("readall", "readline", "read", "skip", "skipline", "atendofstream", "atendofline"):
             if text is None:
                 return UNKNOWN
             at = props["at"]
+            if name == "readall":
+                self.put(props, "at", len(text))
+                return text[at:]
             if name.startswith("atend"):
-                return at >= len(text)
+                return at >= len(text) or name == "atendofline" and text[at] in "\r\n"
             if name in ("read", "skip"):
                 count = values[0] if values and isinstance(values[0], int) else 0
                 self.put(props, "at", at + count)
                 return text[at:at + count]
-            end = text.find("\n", at)
-            end = len(text) if end < 0 else end
-            self.put(props, "at", end + 1)
-            return text[at:end].rstrip("\r")
+            end = TEXT_NEWLINE.search(text, at)
+            self.put(props, "at", end.end() if end else len(text))
+            return text[at:end.start() if end else len(text)]
         return MISSING
         yield
 
@@ -2561,7 +2677,8 @@ class Runner:
                                                 recurse=folder), scope)
             return None
         if name == "openastextstream" and isinstance(path, str):
-            return self.text_file(path, "opentextfile", [path, first if isinstance(first, int) else 1])
+            return self.text_file(path, "opentextfile",
+                                  [path, first if isinstance(first, int) else 1, False, *values[1:2]], scope)
         return MISSING
 
     on_folder = on_file
@@ -2608,7 +2725,7 @@ class Runner:
                         raise _Unknown
                     new = text_of(known(first), scope.vbs).encode(encoding, "replace")
                     if len(values) > 1 and values[1] == 1:
-                        new += "\r\n".encode(encoding)
+                        new += LINE_SEPARATORS.get(props["lineseparator"], "\r\n").encode(encoding)
                     if not data:
                         new = MARKS.get(encoding, b"") + new
                 if data is None or self.doubt or max(position, len(data)) + len(new) > MAX_TEXT:
@@ -2646,27 +2763,47 @@ class Runner:
             mark = MARKS.get(encoding, b"")
             start = len(mark) if not position and mark and data.startswith(mark) else position
             text = data[start:].decode(encoding, "replace")
-            text = text if count < 0 else text[:count]
+            if count == -2:
+                separator = LINE_SEPARATORS.get(props["lineseparator"], "\r\n")
+                text, ended, _ = text.partition(separator)
+                consumed = text + ended
+            else:
+                text = text if count < 0 else text[:count]
+                consumed = text
             self.charge(len(text))
-            self.put(props, "position", len(data) if count < 0 else start + len(text.encode(encoding, "replace")))
+            self.put(props, "position", min(len(data), start + len(consumed.encode(encoding, "replace"))))
             return text
         if name == "copyto" and isinstance(first, Obj) and first.kind == "adodb":
             other = first.props
             if data is None or other["data"] is None:
                 self.put(other, "data", None)
                 return None
-            part = data[position:]
-            if other["type"] == 2 and props["type"] == 2 and props["charset"] != other["charset"]:
-                target = CHARSETS.get(other["charset"])
+            count = values[1] if len(values) > 1 and isinstance(values[1], int) else -1
+            part = data[position:] if count else b""
+            if props["type"] == 2 and (count >= 0 or other["type"] == 2 and props["charset"] != other["charset"]):
+                target = CHARSETS.get(other["charset"]) if other["type"] == 2 else encoding
                 if encoding is None or target is None:
                     self.put(other, "data", None)
                     return None
-                part = data[position:].decode(encoding, "replace").lstrip("\ufeff").encode(target, "replace")
-            self.charge(len(part))
+                mark = MARKS.get(encoding, b"")
+                marked = bool(mark and position == 0 and part.startswith(mark))
+                text = part[len(mark) if marked else 0:].decode(encoding, "replace")
+                text = text if count < 0 else text[:count]
+                source_end = position + (len(mark) if marked else 0) + len(text.encode(encoding, "replace"))
+                part = (MARKS.get(target, b"") if marked and text else b"") + text.encode(target, "replace")
+            else:
+                part = part if count < 0 else part[:count]
+                source_end = position + len(part)
+            if not part:
+                return None
             at = other["position"]
-            self.put(other, "data", other["data"][:at].ljust(at, b"\0") + part)
+            if at + len(part) > MAX_TEXT:
+                self.put(other, "data", None)
+                return None
+            self.charge(len(part))
+            self.put(other, "data", other["data"][:at].ljust(at, b"\0") + part + other["data"][at + len(part):])
             self.put(other, "position", at + len(part))
-            self.put(props, "position", len(data))
+            self.put(props, "position", min(source_end, len(data)))
             return None
         if name == "savetofile":
             yield from self.flush()
@@ -2674,7 +2811,9 @@ class Runner:
             if isinstance(path, str):
                 if (len(values) < 2 or values[1] in (None, 1)) and self.shell.exists(path) is True:
                     self.failed(False, scope)
-                self.shell.write_file(path, [props["data"]], self.doubtful())
+                success = self.shell.write_file(path, [props["data"]], self.doubtful())
+                self.failed(success, scope)
+                self.put(props, "position", 0)
             return None
         return MISSING
 
@@ -2808,11 +2947,22 @@ class Runner:
             if owner.name == "win32_scheduledjob":
                 yield from self.scheduled("wmi-job", values[0] if values else UNKNOWN)
             elif owner.name == "win32_process":
-                yield from self.start(name, values, scope)
+                yield from self.start(name, values, scope, directory=1)
             else:
                 yield from self.unknown_start(name, values, scope)
             return UNKNOWN
         if name in ("methods_", "execmethod_", "inparameters"):
+            return UNKNOWN
+        if owner.name == "stdregprov" and len(values) > 1 and isinstance(values[0], int) and isinstance(values[1], str):
+            roots = ("HKCR", "HKCU", "HKLM", "HKU")
+            hive = (values[0] & 0xffffffff) - 0x80000000
+            root = roots[hive] if 0 <= hive < len(roots) else "HKCC" if hive == 5 else None
+            if root:
+                key = root + "\\" + values[1].strip("\\")
+                kind = {"setstringvalue": "REG_SZ", "setexpandedstringvalue": "REG_EXPAND_SZ",
+                        "setdwordvalue": "REG_DWORD", "setqwordvalue": "REG_QWORD"}.get(name)
+                if kind and len(values) > 3 and isinstance(values[2], str):
+                    yield from self.registry_method("regwrite", key, values[2], values[3], kind)
             return UNKNOWN
         return MISSING
 
@@ -2905,8 +3055,9 @@ class Runner:
                 for kind, code, _, _ in page_parts(first):
                     yield from self.evaluate(code, kind, self.scopes[kind])
             return None
-        if name in ("settimeout", "setinterval", "execscript"):
-            spelled = {"settimeout": "setTimeout", "setinterval": "setInterval", "execscript": "execScript"}[name]
+        if name in ("settimeout", "setinterval", "cleartimeout", "clearinterval", "execscript"):
+            spelled = {"settimeout": "setTimeout", "setinterval": "setInterval", "cleartimeout": "clearTimeout",
+                       "clearinterval": "clearInterval", "execscript": "execScript"}[name]
             return (yield from self.js_global(spelled, values, self.scopes["js"] if not scope.vbs else scope))
         if name == "open" and isinstance(first, str):
             return UNKNOWN
@@ -2927,6 +3078,13 @@ class Runner:
             onload = self.functions["vbs"].get("window_onload")
             if onload:
                 yield from self.call(onload, [], self.scopes["vbs"])
+            callback = self.onload.get("callback")
+            if isinstance(callback, Func):
+                yield from self.call(callback, [], self.scopes["js"], Obj("window"))
+            elif callback is UNKNOWN:
+                self.world.within(False)
+            if self.timers:
+                yield from self.run_timers()
         except Signal as signal:
             if signal.kind not in ("quit", "throw", "cut", "return", "break", "continue"):
                 raise
@@ -2935,6 +3093,27 @@ class Runner:
                 return
         yield from self.flush()
         yield from self.unreached(parsed)
+
+    def run_timers(self):
+        while self.timers:
+            if not self.world.within(self.timer_id <= MAX_STARTS):
+                return
+            ticket = min(self.timers, key=lambda key: (self.timers[key][0], key))
+            self.timer_time, callback, args = self.timers.pop(ticket)
+            pending = self.pending.pop(ticket, False)
+            if pending is UNKNOWN:
+                yield from self.either(self.scopes["js"], self.run_timer(callback, args), iter(()))
+            elif pending:
+                yield from self.run_timer(callback, args)
+
+    def run_timer(self, callback, args):
+        if isinstance(callback, Func):
+            yield from self.call(callback, None, self.scopes["js"], Obj("window"), args)
+        elif isinstance(callback, str):
+            kind = "vbs" if args and isinstance(args[0], str) and args[0].casefold() == "vbscript" else "js"
+            yield from self.evaluate(callback, kind, self.scopes[kind])
+        elif callback is UNKNOWN:
+            self.world.within(False)
 
     def unreached(self, parsed):
         """What nothing called may still run, through an event or a way that the model does not see."""
@@ -2972,7 +3151,7 @@ def script_text(data):
 def elements_of(text):
     """The elements of a page that have an id, with the text they hold."""
     found = {}
-    for tag, given, empty, end in open_tags(text, ELEMENT):
+    for tag, given, empty, end in open_tags(text, ELEMENT, skip_comments=True):
         if "id" in given and len(found) < 256:
             follows = text.find("<", end)
             content = given.get("value", "" if empty else text[end:follows if follows >= 0 else len(text)])
@@ -3011,14 +3190,14 @@ def run_script(extension, text, shell, jobs=()):
     elif extension in PAGE_KINDS:
         first = "vbs" if extension == ".htm" else "js"
         parts = [one for found in page_parts(text, extension in (".sct", ".wsc"), first) for one in part(*found)]
-        yield from _run_parts(shell, parts, {}, elements_of(text), {})
+        yield from _run_parts(shell, parts, {}, elements_of(text), {}, page=extension in (".hta", ".htm", ".html"))
     else:
         yield from _run_parts(shell, [("vbs" if extension in ("vbs", ".vbs", ".vbe") else "js", text, True)], {}, {}, {})
 
 
-def _run_parts(shell, parts, resources, elements, objects):
+def _run_parts(shell, parts, resources, elements, objects, page=False):
     """What the scripts of one page or job start. They share their names."""
-    runner = Runner(shell, resources, elements)
+    runner = Runner(shell, resources, elements, page)
     for name, progid in objects.items():
         made = runner.create(progid)
         runner.scopes["vbs"].vars[name.casefold()] = runner.scopes["js"].vars[name] = made

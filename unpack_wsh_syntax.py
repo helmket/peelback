@@ -56,13 +56,21 @@ ELEMENT = re.compile(r"<(?!script\b)([a-z][\w:-]*)(?=[\s/>])", re.I)
 CDATA, CDATA_END = re.compile(r"<!\[CDATA\["), re.compile(r"\]\]>")
 
 
-def open_tags(text, opening, strict=False):
+def open_tags(text, opening, strict=False, skip_comments=False):
     """The tags whose begin the expression finds, as (match, its attributes, whether it closes itself, where it ends).
 
     A caller that has read on sends where to go on. Tags that never end are left out, and only so many of them are tried.
     """
+    if skip_comments:
+        opening = re.compile(opening.pattern + r"|(?P<comment><!--)", opening.flags)
     at = broken = 0
     while broken < MAX_SOURCE and (found := opening.search(text, at)):
+        if skip_comments and found["comment"]:
+            end = text.find("-->", found.end())
+            if end < 0:
+                return
+            at = end + 3
+            continue
         at, given = found.end(), {}
         while (part := TAG_PART.match(text, at)) and not (part[1] or strict and part[6]):
             at = part.end()
@@ -76,10 +84,10 @@ def open_tags(text, opening, strict=False):
             at = found.end()
 
 
-def elements(text, name, to_the_end=True):
+def elements(text, name, to_the_end=True, skip_comments=False, xml=False):
     """The elements of that name, as (its begin, its attributes, what it holds, its end)."""
-    closing = re.compile(rf"</{name}\s*>", re.I)
-    tags, position = open_tags(text, re.compile(rf"<{name}\b", re.I)), None
+    closing = re.compile(rf"</{name}\s*>" + (r"|(?P<cdata><!\[CDATA\[)" if xml else ""), re.I)
+    tags, position = open_tags(text, re.compile(rf"<{name}\b", re.I), skip_comments=skip_comments), None
     while True:
         try:
             found, given, empty, start = tags.send(position)
@@ -88,6 +96,9 @@ def elements(text, name, to_the_end=True):
         inner = position = start
         if not empty:
             close = closing.search(text, start)
+            while xml and close and close["cdata"]:
+                end = CDATA_END.search(text, close.end())
+                close = closing.search(text, end.end()) if end else None
             if not close and not to_the_end:
                 return
             inner, position = (close.start(), close.end()) if close else (len(text), len(text))
@@ -95,8 +106,10 @@ def elements(text, name, to_the_end=True):
 
 
 def language(name, default):
-    name = name.casefold()
-    return "vbs" if "vb" in name else "js" if "script" in name or "javas" in name or "ecma" in name else default
+    name = name.partition(";")[0].strip().casefold()
+    match = re.fullmatch(r"(?:(?:text|application)/(?:x-)?)?(?:(vbs|vbscript)|js|jscript|javascript|livescript|ecmascript)"
+                         r"(?:[\d.]+|\.encode)?", name)
+    return ("vbs" if match[1] else "js") if match else default
 
 
 def _body(text, xml):
@@ -110,15 +123,18 @@ def _body(text, xml):
 def page_parts(text, xml=False, first="js"):
     """The scripts of a page, in order, as (language, code, source attribute, whether it runs by itself)."""
     parts, default, outside, last = [], None, [], 0
-    for start, given, body, end in elements(text, "script"):
+    for start, given, body, end in elements(text, "script", skip_comments=True, xml=xml):
         outside.append(text[last:start])
         last = end
-        kind = language(given.get("language") or given.get("type") or "", default or first)
+        declared = given.get("type") or given.get("language")
+        kind = language(declared, None) if declared else default or first
+        if kind is None:
+            continue
         default = default or kind
         runs = given.get("event", "onload").casefold().startswith("onload")
         parts.append((kind, _body(body, xml), given.get("src"), runs))
     outside.append(text[last:])
-    for found, given, _, _ in open_tags(" ".join(outside), ELEMENT, strict=True):
+    for found, given, _, _ in open_tags(" ".join(outside), ELEMENT, strict=True, skip_comments=True):
         for name, value in given.items():
             prefix = re.match(r"\s*(vbscript|javascript)\s*:", value, re.I)
             if name.startswith("on") or prefix and name in ("href", "src", "action"):
@@ -147,11 +163,11 @@ def without_comments(text):
 def wsf_jobs(text):
     """Each job of a Windows Script File as (its id, scripts, resources by id, objects by id)."""
     text = without_comments(text)
-    for head, block in [(given, body) for _, given, body, _ in elements(text, "job")] or [({}, text)]:
+    for head, block in [(given, body) for _, given, body, _ in elements(text, "job", xml=True)] or [({}, text)]:
         resources = {given.get("id", ""): _body(value, True).strip() for _, given, value, _ in
-                     elements(block, "resource", to_the_end=False)}
-        objects = {given["id"]: given.get("progid", "") for _, given, _, _ in
-                   open_tags(block, re.compile(r"<object\b", re.I)) if "id" in given}
+                     elements(block, "resource", to_the_end=False, xml=True)}
+        objects = {given["id"]: given.get("progid") or ("new:" + given["clsid"] if "clsid" in given else "")
+                   for _, given, _, _ in open_tags(block, re.compile(r"<object\b", re.I)) if "id" in given}
         yield head.get("id", ""), page_parts(block, xml=True), resources, objects
 
 
@@ -531,13 +547,13 @@ class Parser:
         if tokens.word() in ("while", "until"):
             until = tokens.next()[1].casefold() == "until"
             test = self.expression()
-            first = ("unary", "not", test) if until else test
+            first = ("unary", "until", test) if until else test
         body = self.block(("loop",))
         self.expect("loop")
         if tokens.word() in ("while", "until"):
             until = tokens.next()[1].casefold() == "until"
             test = self.expression()
-            last = ("unary", "not", test) if until else test
+            last = ("unary", "until", test) if until else test
         return ("loop", self.source(start), None, first, None, body, True, last)
 
     def vbs_for(self, start):

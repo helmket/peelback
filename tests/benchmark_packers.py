@@ -98,8 +98,8 @@ def measure(packed, original, timeout):
     # Packers move resources around, so compare what the program would find instead of the section.
     before, after = resources(base, old), resources(data, new)
     row["resources"] = [sum(after.get(key) == blob for key, blob in before.items()), len(before)]
-    row["lost_resources"] = [f"{kind}/{name} {len(before[kind, name])} {len(after.get((kind, name), b''))}"
-                             for kind, name in before if after.get((kind, name)) != before[kind, name]][:4]
+    row["lost_resources"] = [f"{'/'.join(key)} {len(blob)} {len(after.get(key, b''))}"
+                             for key, blob in before.items() if after.get(key) != blob][:4]
     want, have = import_set(base, old), import_set(data, new)
     row["imports"] = [len(want & have), len(want), len(have - want)]
     row["missing_imports"] = sorted(map(list, want - have))[:8]

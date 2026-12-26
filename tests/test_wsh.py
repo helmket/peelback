@@ -78,6 +78,11 @@ class WindowsScriptHostTests(unittest.TestCase):
                 ["?$unknown w.Run p", "c.exe"],
             f'{SHELL}.Run "v" & 123456789 * 987654321 & "-" & (5&3) & "-" & (0.1 + 0.2) & "-" & TypeName(7)':
                 ["v1.21932631112635E+17-53-0.3-Integer"],
+            f'{SHELL}.Run CStr(UBound(Split("a,b", ",", 0))) & ".exe"': ["-1.exe"],
+            f'{SHELL}.Run Join(Filter(Array("A","B"), "a", True, vbTextCompare), "") & ".exe"': ["A.exe"],
+            f'{SHELL}.Run CStr(LenB("abc")) & ".exe"': ["6.exe"],
+            f'Do Until 1\n {SHELL}.Run "wrong.exe"\n Exit Do\nLoop\n{SHELL}.Run "right.exe"': ["right.exe"],
+            f'For i = 10 To 2\nNext\n{SHELL}.Run CStr(i) & ".exe"': ["10.exe"],
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -100,6 +105,14 @@ class WindowsScriptHostTests(unittest.TestCase):
             f"var s = {JSHELL}, u;\ns.Run([typeof null, u === null, null + '', 123456789 * 987654321,\n"
             "  String.fromCharCode(67.9), encodeURI('h://x/a b')].join(' '))":
                 ["object false null 121932631112635260 C h://x/a%20b"],
+            f"var s = {JSHELL}; function p() {{ try {{ throw 'a.exe' }} catch(e) {{ return e }} "
+            "finally { s.Run('cleanup.exe') } } s.Run(p());": ["cleanup.exe", "a.exe"],
+            f"var s = {JSHELL}, e = 'a.exe'; try {{ throw 'b.exe' }} catch(e) {{ s.Run(e) }} s.Run(e);":
+                ["b.exe", "a.exe"],
+            f"var s = {JSHELL}; function Tool(name) {{ this.name = name }} "
+            "Tool.prototype.path = function() { return this.name + '.exe' }; s.Run(new Tool('a').path());": ["a.exe"],
+            f"var s = {JSHELL}; function p() {{ var name = 'a'; "
+            '''eval("function path(){return name+'.exe'}"); return path() } s.Run(p());''': ["a.exe"],
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
@@ -154,6 +167,59 @@ class WindowsScriptHostTests(unittest.TestCase):
         self.assertEqual(starts("jse", encoded(jrun % "j.exe")), ["j.exe"])
         self.assertEqual(starts("vbs", (run % "wide.exe").encode("utf-16")), ["wide.exe"])
         self.assertEqual(starts("js", b"\xef\xbb\xbf" + (jrun % "bom.exe").encode()), ["bom.exe"])
+        for kind in ("hta", "sct"):
+            with self.subTest(kind=kind):
+                self.assertEqual(starts(kind, "<!-- <script>" + jrun % "no.exe" + "</script> -->" +
+                                        "<script>" + jrun % "yes.exe" + "</script>"), ["yes.exe"])
+        self.assertEqual(starts("hta", '<script type="text/plain">' + jrun % "no.exe" + "</script>"), [])
+        self.assertEqual(starts("hta", '<script language="VBS">' + run % "yes.exe" + "</script>"), ["yes.exe"])
+        self.assertEqual(starts("hta", f"<script>window.onload = function() {{ {JSHELL}.Run(path) }};</script>"
+                                "<script>var path = 'a.exe';</script>"), ["a.exe"])
+        self.assertEqual(starts("hta", f"<script>var s = {JSHELL}; setTimeout(function() {{ s.Run(path) }}, 0); "
+                                "var path = 'a.exe';</script>"), ["a.exe"])
+        self.assertEqual(starts("hta", f"<script>var s = {JSHELL}; var ticket = setTimeout(function() {{ s.Run('later.exe') }}, 0); "
+                                "if (Math.random()) clearTimeout(ticket);</script>"), ["?later.exe"])
+        self.assertEqual(starts("hta", f'''<script>window.setTimeout('Set s = {SHELL}: s.Run "a.exe"', 0, 'VBScript');</script>'''),
+                         ["a.exe"])
+        self.assertEqual(starts("wsf", '<job><object id="s" clsid="{72C24DD5-D70A-438B-8A42-98424B88AFB8}"/>'
+                                '<script language="VBScript">s.Run s.ExpandEnvironmentStrings("%TEMP%\\a.exe")</script></job>'),
+                         [r"C:\T\a.exe"])
+        self.assertEqual(starts("wsf", '<job><script><![CDATA[var endTag = "</script>"; ' + jrun % "a.exe" +
+                                "]]></script></job>"), ["a.exe"])
+
+    def test_script_errors_and_arguments(self):
+        for source, command, expected in (
+                ('On Error Resume Next\nErr.Raise 9, "setup", "failed"\ns.Run Err.Description & ".exe"\n'
+                 'Err.Clear\nIf Err.Number <> 0 Or Err.Description <> "" Then s.Run "wrong.exe"', "", ["failed.exe"]),
+                ('If WScript.Arguments.Named.Exists("tool") Then s.Run WScript.Arguments.Named.Item("tool")',
+                 "go.vbs /tool:a.exe", ["a.exe"]),
+                ('s.Run WScript.Arguments.Unnamed.Item(0)', "go.vbs /quiet a.exe", ["a.exe"])):
+            with self.subTest(source=source):
+                self.assertEqual(starts("vbs", f"Set s = {SHELL}\n" + source, command=command), expected)
+
+    def test_text_streams_and_adodb_positions(self):
+        fso = 'Set f = CreateObject("Scripting.FileSystemObject")\n'
+        ado = 'Set a = CreateObject("ADODB.Stream")\na.Open\n'
+        path = r"C:\T\x.txt"
+        for source, files, expected in (
+                (fso + 'Set t = f.OpenTextFile("x.txt")\np = t.ReadAll\nIf t.AtEndOfStream Then s.Run p',
+                 {path: b"a.exe"}, ["a.exe"]),
+                (fso + 'Set t = f.OpenTextFile("x.txt")\np = t.Read(5)\nIf t.AtEndOfLine Then s.Run p',
+                 {path: b"a.exe\r\nb.exe"}, ["a.exe"]),
+                (fso + 'Set t = f.GetFile("x.txt").OpenAsTextStream(1, -1)\ns.Run t.ReadAll',
+                 {path: "a.exe".encode("utf-16le")}, ["a.exe"]),
+                (ado + 'a.WriteText "a.exe"\na.SaveToFile "x.txt", 2\ns.Run a.ReadText', {}, ["a.exe"]),
+                (ado + 'a.WriteText "a.exe", 1\na.WriteText "b.exe", 1\na.Position = 0\n'
+                 's.Run a.ReadText(-2)\ns.Run a.ReadText(-2)', {}, ["a.exe", "b.exe"]),
+                (ado + ado.replace("Set a", "Set b").replace("\na.Open", "\nb.Open") +
+                 'a.WriteText "a.exeextra"\na.Position = 0\nb.WriteText "shortb.exe"\nb.Position = 0\n'
+                 'a.CopyTo b, 5\nb.Position = 0\ns.Run b.ReadText\ns.Run a.ReadText', {}, ["a.exeb.exe", "extra"])):
+            with self.subTest(source=source):
+                self.assertEqual(starts("vbs", f"Set s = {SHELL}\n" + source, files=files), expected)
+        source = (f'Set s = {SHELL}\nOn Error Resume Next\n' + fso + 'Set t = f.CreateTextFile("x.txt", False)\n'
+                  'If Err.Number = 58 Then s.Run "fallback.exe"\nt.Write "new"')
+        self.assertEqual(scan(r"C:\T\go.vbs", source.encode(), files={path: b"old"})[:2],
+                         (["fallback.exe"], {path.casefold(): b"old"}))
 
     def test_script_code_on_a_command_line(self):
         jrun = "new ActiveXObject('WScript.Shell').Run('a.exe')"
@@ -182,6 +248,19 @@ class WindowsScriptHostTests(unittest.TestCase):
         self.assertEqual(starts("vbs", source),
                          ["one.exe", "two.exe", 'schtasks /create /tn wmi-job /f /sc once /tr job.exe',
                           'schtasks /create /tn Upd /f /sc once /tr "C:\\T\\task.exe -k"', '"three.exe" /q', '"four.exe"'])
+        source = (r'Set p = GetObject("winmgmts:root\cimv2:Win32_Process")' + "\n"
+                  r'p.Create "a.exe", "C:\Tools"')
+        self.assertEqual(list(script_contexts(r"C:\T\go.vbs", source.encode(), World(), cwd=r"C:\T")),
+                         [("a.exe", False, r"C:\Tools")])
+        self.assertEqual(starts("vbs", r'Set p = GetObject("winmgmts:root\default:StdRegProv")' + "\n"
+                                r'p.SetStringValue &H80000001, "Software\Example", "Mode", "a"'),
+                         [r"reg add HKCU\Software\Example /v Mode /t REG_SZ /d a"])
+        self.assertEqual(starts("vbs", f"Set s = {SHELL}\n"
+                                'Set e = s.Environment("Process")\ne.Item("MODE") = "a"\ns.Run e("MODE") & ".exe"'), ["a.exe"])
+        self.assertEqual(starts("vbs", f"Set s = {SHELL}\n"
+                                r's.RegWrite "HKCU\Software\Example\Mode", "a", "REG_SZ"' + "\n"
+                                r's.Run s.RegRead("hkey_current_user\software\example\mode") & ".exe"'),
+                         [r"reg add HKCU\Software\Example /v Mode /t REG_SZ /d a", "a.exe"])
 
     def test_requested_addresses_are_kept(self):
         world = World()
