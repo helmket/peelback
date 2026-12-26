@@ -120,4 +120,4 @@ To check the real sample gate through a running deployment:
 python3 tests/validate_real_samples.py SAMPLES_DIR OUTPUT_DIR --endpoint http://localhost:8275
 ```
 
-GitHub Actions runs the Python tests on Windows and macOS, the packer and container tests on Linux, and the browser tests on Windows and macOS.
+GitHub Actions runs the Python and browser tests on Windows and Linux, and the packer and container tests on Linux.
