@@ -279,22 +279,24 @@ class QueueTests(unittest.TestCase):
             (output / "inner.dll").write_bytes(b"program")
             (output / "summary.md").write_text("Stale")
             (output / "pe/0001/report.json").write_text(json.dumps(inner))
-            (output / "report.json").write_text(json.dumps(report))
-            for limit, omitted in ((5000, True), (100_000, False)):
+            unreported = {**report, "layers": [report["layers"][0], {**report["layers"][1], "status": "extracted"}]}
+            del unreported["layers"][1]["pe_report"]
+            for limit, omitted, contents in ((5000, True, report), (100_000, False, report), (100_001, None, unreported)):
+                (output / "report.json").write_text(json.dumps(contents))
                 with self.subTest(limit=limit), self.limited_archive(output, limit) as bundle:
                     result = target / str(limit)
                     bundle.extractall(result)
                     layer = json.loads((result / "report.json").read_text())["layers"][1]
-                    self.assertEqual((layer.get("pe_report_omitted"), "pe_report" in layer), (omitted or None, not omitted))
+                    self.assertEqual((layer.get("pe_report_omitted"), "pe_report" in layer), (omitted or None, omitted is False))
                     text = (result / "summary.md").read_text()
                     files = mcp_server._files(result)
                     said = mcp_server._summary(result, result, files, mcp_server._integrity(result, files))
                     self.assertEqual((said.get("about"), said.get("about_file"), said.get("can")),
-                                     (None, None, None) if omitted else (["Inner."], "inner.dll", None))
+                                     (None, None, None) if omitted is not False else (["Inner."], "inner.dll", None))
                     for part in ("Outer program.", "read files"):
                         self.assertNotIn(part, text)
-                    self.assertEqual("Reports on some programs inside did not fit" in text, omitted)
-                    self.assertEqual("Reports on some programs inside did not fit" in " ".join(said["reservations"]), omitted)
+                    self.assertEqual("Reports on some programs inside did not fit" in text, bool(omitted))
+                    self.assertEqual("Reports on some programs inside did not fit" in " ".join(said["reservations"]), bool(omitted))
 
     def test_fallback_bundle_retains_input_identity_and_passes_mcp_integrity(self):
         with tempfile.TemporaryDirectory() as folder:

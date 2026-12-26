@@ -183,6 +183,18 @@ test('the outermost report comes first and text is known by its bytes', () => {
   for (const data of [Uint8Array.of(77,90,144,0),Uint8Array.of(233,65),bytes('a\0')]) assert.ok(!engine.isText(data));
 });
 
+test('a Windows program is known by its bytes', async () => {
+  const bytes = new Uint8Array(72);
+  bytes.set([77,90]);
+  bytes[60] = 68;
+  assert.equal((await engine.inspect(new Blob([bytes]),'decoded.bin')).program,false);
+  bytes.set([80,69],68);
+  assert.equal((await engine.inspect(new Blob([bytes]),'decoded.bin')).program,true);
+  for (const cut of [bytes.slice(0,70),bytes.slice(0,63),bytes.slice(1),new Uint8Array(0)]) {
+    assert.equal((await engine.inspect(new Blob([cut]),'decoded.bin')).program,false);
+  }
+});
+
 test('malformed JSON is isolated to its file',async () => {
   const row = await engine.inspect(new Blob(['{']),'invalid.json');
   assert.ok(row.error);
@@ -534,9 +546,13 @@ test('the report of the innermost program describes it, and every program keeps 
     assert.deepEqual((await engine.assess(row,rows)).checks.filter(check => check.kind === 'Child report').map(check => check.state),[state]);
   }
   // One that did not fit in the output is not here, and the outer program is no stand-in for it.
-  const left = {...outer,layers:[outer.layers[0],{id:1,parent:0,pe_report_omitted:true}]};
-  assert.deepEqual(engine.programReport({path:'run/report.json',doc:left},rows).doc,{});
-  assert.ok(engine.unreadLayers({path:'run/report.json',doc:left},rows));
+  for (const [mark,unread] of [[{pe_report_omitted:true},true],[{status:'extracted'},false]]) {
+    const left = {path:'run/report.json',doc:{...outer,layers:[outer.layers[0],{id:1,parent:0,...mark}]}};
+    assert.deepEqual(engine.programReport(left,rows).doc,{});
+    assert.equal(engine.unreadLayers(left,rows),unread);
+    left.doc.final_result = {layer:1,analysis_layer:0};
+    assert.equal(engine.programReport(left,rows),left);
+  }
   inner.rebuilt_pe = {size:30,contents:[{kind:'Data',size:30}]};
   assert.deepEqual(engine.makeup(row,program).map(file => [file.label,file.size]),[['File as given',10],['Unpacked program',30]]);
   for (const bad of [{},{layers:'bad',actions:'bad',contents:7,final_result:{layer:9}}]) {

@@ -74,7 +74,8 @@ def load_report(path):
         data = json.loads(raw.decode("utf-8-sig"))
     except (OSError, ValueError, RecursionError) as exc:
         raise FormatError(f"Could not read JSON report {p}: {exc}") from exc
-    if not (isinstance(data, dict) and isinstance(data.get("format"), str) and isinstance(data.get("input"), dict)):
+    if not (isinstance(data, dict) and isinstance(data.get("input"), dict) and
+            isinstance(data.get("format"), str) and data["format"] != "integrity-v1"):
         raise FormatError(f"Not a Peelback report: {p}")
     return data, p, sha256(raw).hexdigest()
 
@@ -88,9 +89,18 @@ def _expected_fields():
         raise FormatError(f"Cannot compare these reports, a field is missing or of the wrong kind: {exc!r}") from exc
 
 
+def _items(record, key):
+    value = record.get(key)
+    if value is not None and not isinstance(value, list):
+        raise TypeError(f"{key} is not a list")
+    return value or ()
+
+
 def _set_diff(old_iter, new_iter):
     old_s = set(old_iter)
     new_s = set(new_iter)
+    if not all(isinstance(item, str) for item in old_s | new_s):
+        raise TypeError("a list holds something other than text")
     return {
         "added": sorted(new_s - old_s),
         "removed": sorted(old_s - new_s),
@@ -105,7 +115,7 @@ def _driver_key(drv):
 
 def _sections(report):
     counts, sections = {}, {}
-    for item in report.get("section_entropies") or ():
+    for item in _items(report, "section_entropies"):
         name = item["section"]
         counts[name] = counts.get(name, 0) + 1
         sections[name, counts[name]] = item
@@ -143,16 +153,9 @@ def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
                 "new_raw_size": new["raw_size"],
             })
 
-    old_iocs = old_rep.get("iocs") or {}
-    new_iocs = new_rep.get("iocs") or {}
-    ioc_diff = {}
-    for key in ("urls", "ipv4", "devices", "registry", "pdbs"):
-        d = _set_diff(old_iocs.get(key) or (), new_iocs.get(key) or ())
-        if d["added"] or d["removed"]:
-            ioc_diff[key] = d
-
-    old_dn = old_rep.get("dotnet") or {}
-    new_dn = new_rep.get("dotnet") or {}
+    def changes(key, text=lambda item: item, inside=None):
+        return _set_diff(*([text(item) for item in _items((rep.get(inside) or {}) if inside else rep, key)]
+                           for rep in (old_rep, new_rep)))
 
     return {
         "format": "diff",
@@ -176,53 +179,27 @@ def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
         "imphash_changed": old_rep.get("imphash") != new_rep.get("imphash"),
         "old_imphash": old_rep.get("imphash"),
         "new_imphash": new_rep.get("imphash"),
-        "fingerprints": _set_diff(old_rep.get("fingerprints") or (), new_rep.get("fingerprints") or ()),
+        "fingerprints": changes("fingerprints"),
         "capabilities": _set_diff(
-            *([item["can"] for area in rep.get("capabilities") or () for item in area.get("abilities", ())]
+            *([item["can"] for area in _items(rep, "capabilities") for item in _items(area, "abilities")]
               for rep in (old_rep, new_rep)),
         ),
-        "exports": _set_diff(
-            (e["name"] for e in ((old_rep.get("exports") or {}).get("exports") or ())),
-            (e["name"] for e in ((new_rep.get("exports") or {}).get("exports") or ())),
-        ),
-        "crypto_constants": _set_diff(
-            (f"{c['algorithm']} ({c['section']})" for c in old_rep.get("crypto_constants") or ()),
-            (f"{c['algorithm']} ({c['section']})" for c in new_rep.get("crypto_constants") or ()),
-        ),
-        "tls_callbacks": _set_diff(
-            (hex(r) for r in old_rep.get("tls_callbacks") or ()),
-            (hex(r) for r in new_rep.get("tls_callbacks") or ()),
-        ),
+        "exports": changes("exports", lambda e: e["name"], inside="exports"),
+        "crypto_constants": changes("crypto_constants", lambda c: f"{c['algorithm']} ({c['section']})"),
+        "tls_callbacks": changes("tls_callbacks", hex),
         "sections": {
             "added": [section_label(key) for key in sorted(new_secs.keys() - old_secs.keys())],
             "removed": [section_label(key) for key in sorted(old_secs.keys() - new_secs.keys())],
             "changed": entropy_changes,
         },
-        "drivers": _set_diff(
-            (_driver_key(d) for d in old_rep.get("drivers") or ()),
-            (_driver_key(d) for d in new_rep.get("drivers") or ()),
-        ),
-        "embedded_pe": _set_diff(
-            (f"{e.get('kind')} ({e.get('sha256', '')[:12]})" for e in old_rep.get("embedded_pe") or ()),
-            (f"{e.get('kind')} ({e.get('sha256', '')[:12]})" for e in new_rep.get("embedded_pe") or ()),
-        ),
-        "qml": _set_diff(
-            (f"{q.get('path')} ({q.get('sha256', '')[:12]})" for q in old_rep.get("qml") or ()),
-            (f"{q.get('path')} ({q.get('sha256', '')[:12]})" for q in new_rep.get("qml") or ()),
-        ),
-        "iocs": ioc_diff,
-        "recovered_strings": _set_diff(
-            (s["value"] for s in old_rep.get("recovered_strings") or ()),
-            (s["value"] for s in new_rep.get("recovered_strings") or ()),
-        ),
-        "dotnet": {
-            "pinvokes": _set_diff(old_dn.get("pinvokes") or (), new_dn.get("pinvokes") or ()),
-            "assembly_refs": _set_diff(old_dn.get("assembly_refs") or (), new_dn.get("assembly_refs") or ()),
-        },
-        "yara_matches": _set_diff(
-            (f"{m['rule']} @ {m['target']}" for m in old_rep.get("yara_matches") or ()),
-            (f"{m['rule']} @ {m['target']}" for m in new_rep.get("yara_matches") or ()),
-        ),
+        "drivers": changes("drivers", _driver_key),
+        "embedded_pe": changes("embedded_pe", lambda e: f"{e.get('kind')} ({e.get('sha256', '')[:12]})"),
+        "qml": changes("qml", lambda q: f"{q.get('path')} ({q.get('sha256', '')[:12]})"),
+        "iocs": {key: found for key in ("urls", "ipv4", "devices", "registry", "pdbs")
+                 if any((found := changes(key, inside="iocs")).values())},
+        "recovered_strings": changes("recovered_strings", lambda s: s["value"]),
+        "dotnet": {key: changes(key, inside="dotnet") for key in ("pinvokes", "assembly_refs")},
+        "yara_matches": changes("yara_matches", lambda m: f"{m['rule']} @ {m['target']}"),
     }
 
 

@@ -304,7 +304,7 @@ def _summary(folder, stage, files, mismatches, password=""):
     warnings, packers, seen = [], {}, {}
     analyzed = final.get("analysis_layer", final.get("layer", final.get("id")))
     layer = next((item for item in layers if item["id"] == analyzed), {})
-    program = None if layer.get("pe_report_omitted") else layer.get("pe_report") or "report.json"
+    program = layer.get("pe_report") or ("report.json" if layer.get("parent") is None else None)
     nested = (item["pe_report"] for item in layers if item.get("pe_report"))
     for path in dict.fromkeys(("report.json", *nested)):
         if path not in files:

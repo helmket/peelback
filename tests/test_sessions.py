@@ -201,14 +201,14 @@ class SessionTests(unittest.TestCase):
         good = {"format": "pe", "input": {"name": "a.exe", "size": 1},
                 "section_entropies": [{"section": ".text", "entropy": 1.0, "raw_size": 5}]}
         self.first.write_text(json.dumps(good))
-        for document in ({}, {"format": "pe"}, {"format": 5, "input": {}}, []):
+        for document in ({}, {"format": "pe"}, {"format": "integrity-v1", "input": {}, "artifacts": []}, {"format": 5, "input": {}}, []):
             self.second.write_text(json.dumps(document))
             with self.assertRaisesRegex(FormatError, "Not a Peelback report"):
                 diff_reports(self.first, self.second)
         for field, value in (("section_entropies", [None]), ("section_entropies", [{"section": ".text"}]),
                              ("section_entropies", [{"section": ".text", "entropy": 9.0, "raw_size": "x"}]),
                              ("input", {"name": "a.exe", "size": "x"}), ("tls_callbacks", ["x"]), ("yara_matches", [5]),
-                             ("capabilities", [{"abilities": [{}]}]), ("fingerprints", [["x"]]), ("iocs", {"urls": 5})):
+                             ("capabilities", [{"abilities": [{}]}]), ("fingerprints", [["x"]]), ("fingerprints", "UPX"), ("fingerprints", [5]), ("iocs", {"urls": 5})):
             with self.subTest(field=field, value=value):
                 self.second.write_text(json.dumps({**good, field: value}))
                 for pair in ((self.first, self.second), (self.second, self.first)):

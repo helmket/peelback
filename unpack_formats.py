@@ -43,6 +43,7 @@ ARCHIVE_FORMATS = {"zip", "tar", "asar", "dotnet-bundle", *LIBARCHIVE_FORMATS, *
 MAX_SETTINGS = 64 * 1024
 MAX_ZIP_RECORDS = 100_000
 MAX_JOINED_ZIPS = 32
+MAX_JOINED_DIRECTORIES = 8 * 1024 * 1024
 JOINED_ZIPS = "This file holds more than one ZIP archive. Many tools show the files of only one of them."
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
 INPUT_FORMATS = ("auto", "pe", "upx", "gzexe", *sorted(ARCHIVE_FORMATS | STREAM_FORMATS), "base64", "hex")
@@ -92,7 +93,7 @@ def zip_stream(data, end, stop=None):
 
 
 def zip_start(data):
-    """Locate a ZIP by its directory and referenced local headers."""
+    """Locate a ZIP that ends the data by its directory and referenced local headers, or the first of several."""
     end = zip_end(data)
     if end < 0 or end + 22 > len(data):
         return None
@@ -118,12 +119,14 @@ def zip_start(data):
     try:
         with zipfile.ZipFile(zip_stream(data, end, stop)) as archive:
             entries = archive.infolist()
-            if not entries or any(entry.header_offset < minimum or
-                                  not data.startswith(b"PK\x03\x04", entry.header_offset) for entry in entries):
-                return None
-            return min(entry.header_offset for entry in entries)
     except ZIP_ERRORS:
+        entries = []
+    if any(entry.header_offset < minimum or not data.startswith(b"PK\x03\x04", entry.header_offset) for entry in entries):
         return None
+    starts = [entry.header_offset for entry in entries]
+    for base, _, _, others in joined_zips(data, end, entries, Notes("zip", None)):
+        starts.extend(base + entry.header_offset for entry in others if base + entry.header_offset >= minimum)
+    return min(starts, default=None)
 
 
 def has_zip_directory(data):
@@ -606,7 +609,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
             archive = zipfile.ZipFile(zip_stream(data, end))
         except ZIP_ERRORS as exc:
             damage, others = f"Damaged ZIP directory: {exc}", False
-            for part, archive, members in joined_zips(data, end, [], warnings):
+            for _, part, archive, members in joined_zips(data, end, [], warnings):
                 others = True
                 warnings.skip(f"{damage}. Peelback read an earlier directory in the file.")
                 yield from zip_members(part, archive, members, limit, password, warnings, archive_library)
@@ -622,7 +625,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                     warnings.skip("This ZIP says it is one part of a split archive. Files in the other parts are missing.")
             members = archive.infolist()
             yield from zip_members(data, archive, members, limit, password, warnings, archive_library)
-        for part, archive, members in joined_zips(data, end, members, warnings):
+        for _, part, archive, members in joined_zips(data, end, members, warnings):
             warnings.append(JOINED_ZIPS)
             yield from zip_members(part, archive, members, limit, password, warnings, archive_library)
     elif kind == "asar":
@@ -696,12 +699,16 @@ def joined_zips(data, end, members, warnings):
     only for members that the new one leaves out.
     """
     def places(members, base=0):
-        """Where the members of one archive start and end in the file."""
-        return {base + m.header_offset: base + m.header_offset + 30 + len(m.orig_filename) + m.compress_size for m in members
-                if m.header_offset >= 0 and data.startswith(b"PK\x03\x04", base + m.header_offset)}
+        """Where the members of one archive start and end in the file. The local header can differ from the directory."""
+        found = {}
+        for member in members:
+            start = base + member.header_offset
+            if member.header_offset >= 0 and data.startswith(b"PK\x03\x04", start) and start + 30 <= len(data):
+                found[start] = start + 30 + sum(struct.unpack_from("<HH", data, start + 26)) + member.compress_size
+        return found
 
     known = places(members)
-    spans, at, read = merged(known.items()), len(data), 0
+    spans, at, tried, room = merged(known.items()), len(data), 0, MAX_JOINED_DIRECTORIES
     for _ in range(MAX_ZIP_RECORDS):
         at = data.rfind(b"PK\x05\x06", 0, at)
         if at < 0:
@@ -713,12 +720,17 @@ def joined_zips(data, end, members, warnings):
         if at == end or at + 22 > len(data):
             continue
         size, offset = struct.unpack_from("<II", data, at + 12)
-        base = at - size - offset
-        if base < 0 or not data.startswith(b"PK\x01\x02", at - size):
+        stop = at
+        if at >= 76 and data.startswith(b"PK\x06\x07", at - 20) and data.startswith(b"PK\x06\x06", at - 76):
+            stop = at - 76  # The larger fields of ZIP64 lie between the directory and the end record.
+            size, offset = struct.unpack_from("<QQ", data, stop + 40)
+        base = stop - size - offset
+        if base < 0 or not data.startswith(b"PK\x01\x02", stop - size):
             continue
-        if read == MAX_JOINED_ZIPS:
+        room -= size
+        if tried == MAX_JOINED_ZIPS or room < 0:
             break
-        read += 1
+        tried += 1
         part = data[base:at + 22]
         try:
             archive = zipfile.ZipFile(io.BytesIO(part))
@@ -730,8 +742,8 @@ def joined_zips(data, end, members, warnings):
             if new:
                 known.update(new)
                 spans = merged(known.items())
-                yield part, archive, [member for member in inside if base + member.header_offset in new]
-    warnings.skip("This file holds more ZIP archives than Peelback reads from one file.")
+                yield base, part, archive, [member for member in inside if base + member.header_offset in new]
+    warnings.skip("This file has more ZIP end records than Peelback follows. Further archives in it may be missing.")
 
 
 def zip_members(data, archive, members, limit, password, warnings, archive_library):

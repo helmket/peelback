@@ -251,13 +251,17 @@ function serve() {
     assert.equal(await page.getByRole('alert').count(),0);
     // Every download holds the file its button names, and a layer opens its own report.
     const pages = Buffer.from('line of text\n'.repeat(30000)), rebuilt = Buffer.from('rebuilt');
+    const decoded = Buffer.alloc(72);
+    decoded.write('MZ');
+    decoded[60] = 68;
+    decoded.write('PE',68);
     const about = (name,data) => ({path:name,size:data.length,sha256:hash(data)});
     const outcome = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'decoded',layers:[
       {id:0,parent:null,format:'zip',name:'locked.zip'},
       {id:1,parent:0,depth:1,format:'pe',name:'tool.exe',status:'decoded',pe_report:'pe/0001/report.json',
         result:about('pe/0001/rebuilt.exe',rebuilt),...about('layers/tool.exe',program)},
       {id:2,parent:0,depth:1,name:'long.txt',status:'unsupported',...about('layers/long.txt',pages)}]}))],
-      ['layers/tool.exe',program],['layers/long.txt',pages],['pe/0001/rebuilt.exe',rebuilt],
+      ['layers/tool.exe',program],['layers/long.txt',pages],['pe/0001/rebuilt.exe',rebuilt],['layers/decoded.bin',decoded],
       ['pe/0001/report.json',Buffer.from(JSON.stringify({format:'pe',input:{name:'tool.exe',sha256:hash(program)},
         status:'decoded',rebuilt_pe:about('rebuilt.exe',rebuilt)}))]]);
     await page.unroute('**/api/unpack');
@@ -280,6 +284,10 @@ function serve() {
     await layer('tool.exe').getByRole('button',{name:'Open report'}).click();
     assert.equal(await page.locator('#view select').first().inputValue(),'locked.zip.unpacked/pe/0001/report.json');
     await page.locator('nav button').filter({hasText:'Files'}).click();
+    // The bytes say what can be unpacked again, not the name.
+    for (const [file,count] of [['decoded.bin',1],['long.txt',0]]) {
+      assert.equal(await page.locator('.files tr').filter({hasText:file}).getByRole('button',{name:'Unpack'}).count(),count);
+    }
     await page.locator('.files tr').filter({hasText:'long.txt'}).getByRole('button',{name:'Preview'}).click();
     for (const [button,position] of [['#next','2 of 3'],['#next','3 of 3'],['#previous','2 of 3']]) {
       await page.click(button);
@@ -310,6 +318,8 @@ function serve() {
       await page.getByRole('button',{name:'View raw report',exact:true}).waitFor();
       await page.locator('nav button').filter({hasText:'Files'}).click();
       assert.equal(await page.locator('.files .found').count(),0);
+      await page.locator('nav button').filter({hasText:'Compare'}).click();
+      assert.doesNotMatch(await page.locator('#view').innerText(),/Recovered sections: \d+\s+Warnings: 1/);
     }
     // Two results with files of the same name, long lists and a network log that was changed.
     await page.unroute('**/api/unpack');

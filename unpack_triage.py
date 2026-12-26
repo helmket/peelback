@@ -1745,14 +1745,14 @@ def _saved(item):
 
 
 def _describe_program(report, read_report):
-    """What the program on offer is, did and can do. That is the innermost one if it has a report of its own."""
+    """What the program on offer is, did and can do. The outer file is no stand-in for one inside without a report."""
     final = report.get("final_result") or {}
     layer = next((layer for layer in report.get("layers") or ()
                   if layer["id"] == final.get("analysis_layer", final.get("layer"))), {})
-    if layer.get("pe_report_omitted"):
-        program = {}
+    if layer.get("parent") is None:
+        program = report
     else:
-        program = read_report(layer["pe_report"]) if layer.get("pe_report") and read_report else report
+        program = read_report(layer["pe_report"]) if layer.get("pe_report") and read_report else {}
     lines = []
     if program.get("about"):
         # Peelback names what it restores itself, and that name says nothing.

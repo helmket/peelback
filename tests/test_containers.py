@@ -116,6 +116,13 @@ class ContainerTests(unittest.TestCase):
                 archive.comment = comment
             return stream.getvalue()
 
+        def with_zip64(data):
+            end = data.index(b"PK\x05\x06")
+            count, size, offset = struct.unpack_from("<HII", data, end + 10)
+            return (data[:end] + b"PK\x06\x06" + struct.pack("<Q2H2I4Q", 44, 45, 45, 0, 0, count, count, size, offset) +
+                    b"PK\x06\x07" + struct.pack("<IQI", 0, end, 1) +
+                    b"PK\x05\x06" + struct.pack("<4H2IH", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0))
+
         one, two, empty = archive_of(a=b"1"), archive_of(b=b"2"), archive_of()
         nested = archive_of(inner=one)
         both = io.BytesIO(one)
@@ -125,13 +132,27 @@ class ContainerTests(unittest.TestCase):
         for data, names, notes in (
                 (one + two, "ba", "more than one"), (one + b"junk" + two + empty, "ba", "more than one"),
                 (archive_of(two, a=b"1"), "ba", "more than one"), (archive_of(empty, a=b"1"), "a", "more than one"),
-                (one + fake, "a", "Damaged ZIP directory"), (both.getvalue(), "ab", ""), (nested, ["inner"], ""), (empty, "", ""),
-                (one * 40, "a" * 33, "more ZIP archives than")):
+                (with_zip64(one) + two, "ba", "more than one"), (one + with_zip64(two), "ba", "more than one"),
+                (with_zip64(one), "a", ""), (one + fake, "a", "Damaged ZIP directory"), (both.getvalue(), "ab", ""), (nested, ["inner"], ""), (empty, "", ""),
+                (one * 40, "a" * 33, "more ZIP end records than")):
             with self.subTest(names=names, notes=notes):
                 warnings = []
                 self.assertEqual([name for name, _ in archive_members(data, "zip", 1 << 20, None, warnings)], list(names))
                 self.assertIn(notes, " ".join(warnings))
                 self.assertEqual(bool(warnings), bool(notes))
+        # Info-ZIP writes times into the local header that the directory does not repeat.
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            info = zipfile.ZipInfo("é.zip")
+            info.extra = b"UT\x40\0" + bytes(64)
+            archive.writestr(info, one)
+            info.extra = b""  # Only the directory is written after this.
+        warnings = []
+        self.assertEqual(list(archive_members(stream.getvalue(), "zip", 1 << 20, None, warnings)), [("é.zip", one)])
+        self.assertEqual(warnings, [])
+        # Behind the settings of a self-extractor, the first archive is where the reading starts.
+        for data, start in ((one, 6), (one + two, 6), (two + one + empty, 6), (with_zip64(one) + two, 6), (one + fake, 6), (empty, 0)):
+            self.assertEqual(find_archive(b"Config" + data), start)
         with self.assertRaisesRegex(FormatError, "Damaged ZIP directory"):
             list(archive_members(one[:-22] + fake, "zip", 1 << 20, None, []))
 

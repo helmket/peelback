@@ -46,10 +46,17 @@ function reviewEngine() {
     return (letters.join('') + end).replace(/[ .]+$/,'') || 'file';
   }
 
+  // Whether the bytes are a Windows program, whatever its name says.
+  function isProgram(bytes) {
+    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const at = data.byteLength >= 64 && data.getUint16(0) === 0x4d5a ? data.getUint32(60,true) : Infinity;
+    return at + 4 <= data.byteLength && data.getUint32(at) === 0x50450000;
+  }
+
   async function inspect(file, path) {
     const row = {path, size: file.size, file};
     try {
-      row.sha256 = await sha256(file, bytes => { row.archive = identify(bytes); });
+      row.sha256 = await sha256(file, bytes => { row.archive = identify(bytes); row.program = isProgram(bytes); });
       if (/\.json$/i.test(path)) {
         if (file.size > 128 * 1024 * 1024) throw Error('JSON exceeds 128 MiB');
         const doc = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
@@ -696,9 +703,8 @@ function reviewEngine() {
   function programReport(row, rows) {
     const doc = row.doc, final = doc?.final_result;
     const layer = list(doc?.layers)[final?.analysis_layer ?? final?.layer];
-    // What the outer file is does not describe the program inside, even if the report on that one is not here.
-    if (layer?.pe_report_omitted || layer?.pe_report) return layerReport(row,layer,rows) ?? {doc:{}};
-    return row;
+    // What the outer file is does not describe a program inside that has no report here.
+    return Number.isInteger(layer?.parent) || layer?.pe_report ? layerReport(row,layer,rows) ?? {doc:{}} : row;
   }
 
   // What each program did in the emulator, grouped by kind: the input first, then the programs inside it.

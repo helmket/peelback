@@ -489,7 +489,7 @@ function filesView() {
       if (r.error) name.append(text(r.error));
       const actions = el('div','actions file-actions');
       if (unpackEndpoint && r.file && !r.doc && r.sha256 &&
-          (!r.extracted || programName.test(r.path))) {
+          (!r.extracted || programName.test(r.path) || r.program && !engine.workingFile(r.path))) {
         actions.append(button('Unpack', () => unpackLocal(r), r.extracted ? 'unpack' : 'primary unpack'));
       } else if (r.file && r.sha256 && (r.archive || /\.(zip|gz|tgz)$/i.test(r.path))) {
         if (r.archive) name.append(text(r.archive.kind));
@@ -913,7 +913,7 @@ function compareView() {
     const r = rows.get(settings[key]);
     const box = panel(dropdown(key === 'left' ? 'First file' : 'Second file',paths,r.path,
       p => {settings[key] = p; comparison = null; render();}), title(size(r.size)), el('code','',r.sha256));
-    if (engine.isReport(r.doc)) {
+    if (engine.isReport(r.doc) && !results.find(item => item.path === r.path)?.altered) {
       const doc = r.doc;
       box.append(text('Format: ' + (doc?.format || 'Unknown')), text('Status: ' + (doc?.status || 'Unknown')),
         text('Recovered sections: ' + engine.list(doc?.recovered_sections).length),
