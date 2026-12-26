@@ -13,7 +13,8 @@ from tests.test_recovery import CODE, DATA, build_pe
 from unpack import PE, Region, gzip_resources, pe_candidates
 from unpack_carve import load_image, pe_at
 from unpack_decode import MAX_SCAN, Budget, find_encoded
-from unpack_triage import (clean_urls, compute_imphash, encoded_managed_resource, exports_to_run, extract_iocs, fingerprint_pe,
+from unpack_triage import (P256_POINTS, _without_curve_tables, clean_urls, compute_imphash, encoded_managed_resource,
+                           exports_to_run, extract_iocs, fingerprint_pe,
                            loader_signs, packer_evidence, parse_pe_imports, parse_pe_resources, parse_tls_callbacks, rich_tool)
 
 
@@ -38,8 +39,16 @@ class UrlCleanupTests(unittest.TestCase):
         iocs = extract_iocs([Region(".rdata", 0x1000, blob, "file", 0)])
         self.assertEqual(iocs["ipv4"], ["8.8.4.4"])
 
+    def test_codeview_pdb_path_starts_after_the_age(self):
+        blob = b"RSDS" + bytes(16) + struct.pack("<I", 1) + b"C:\\build\\program.PDB\0"
+        self.assertEqual(extract_iocs([Region(".rdata", 0x1000, blob, "file", 0)])["pdbs"], [r"C:\build\program.PDB"])
+
 
 class AppendedDataTests(unittest.TestCase):
+    def test_unrecognized_curve_table_markers_do_not_copy_the_section(self):
+        blob = P256_POINTS * 4096
+        self.assertIs(_without_curve_tables(blob), blob)
+
     def test_an_archive_behind_settings_is_not_unknown_data(self):
         settings, noise = b";!@Install@!UTF-8!\n" * 4, os.urandom(8192)
         stream = io.BytesIO()
@@ -99,6 +108,22 @@ class StaticPartsTests(unittest.TestCase):
         data = bytearray(build_pe([(b".text", 0x1000, tls, CODE)], wide=True, base=base, directories={9: (0x1000, 40)}))
         struct.pack_into("<H", data, 0x44, 0xAA64)
         self.assertEqual(parse_tls_callbacks(data, PE.parse(data)), [0x1100])
+        struct.pack_into("<I", data, 0x58 + 112 + 9 * 8 + 4, 0)  # Windows calls them whatever size the directory has.
+        self.assertEqual(parse_tls_callbacks(data, PE.parse(data)), [0x1100])
+
+    def test_carving_ignores_an_undeclared_certificate_directory(self):
+        source = bytearray(build_pe([(b".text", 0x1000, b"\xc3", CODE)], directories={4: (0x600, 0x20)}))
+        struct.pack_into("<I", source, 0x58 + 92, 4)
+        self.assertEqual(pe_at(source + bytes(0x20)), (source, len(source), "file"))
+
+    def test_carving_checks_the_resource_table_after_an_unreadable_import_table(self):
+        section = bytearray(0x200)
+        struct.pack_into("<H", section, 0x80 + 14, 1)
+        source = bytearray(build_pe([(b".rsrc", 0x1000, section, DATA)],
+                                   directories={1: (0x1000, 40), 2: (0x1080, 32)}))
+        struct.pack_into("<I", source, 0x58 + 224 + 20, 0x2000)
+        image = bytes(source[:0x400]).ljust(0x1000, b"\0") + section + bytes(0xE00)
+        self.assertEqual(pe_at(image)[2], "loaded image")
 
     def test_imphash_follows_pefile_for_ordinals_and_repeated_descriptors(self):
         data = build_pe([(b".rdata", 0x1000, import_section([
@@ -109,6 +134,15 @@ class StaticPartsTests(unittest.TestCase):
         expected = "ws2_32.wsastartup,ws2_32.connect," + "kernel32.sleep," * 3 + "comctl32.ord17"
         self.assertEqual(compute_imphash(imports), hashlib.md5(expected.encode()).hexdigest())
         self.assertIsNone(compute_imphash({"library.dll": ["Ordinal#Helper"]}))
+
+    def test_bound_addresses_do_not_turn_into_import_names_or_ordinals(self):
+        blob = bytearray(0x100)
+        struct.pack_into("<5I", blob, 0, 0, 1, 0, 0x1050, 0x1060)
+        blob[0x50:0x59] = b"test.dll\0"
+        struct.pack_into("<QQQ", blob, 0x60, 0x7FFF00001090, 0xFFFF800000000004, 0)
+        blob[0x92:0x98] = b"Sleep\0"
+        data = build_pe([(b".rdata", 0x1000, blob, DATA)], wide=True, directories={1: (0x1000, 40)})
+        self.assertEqual(parse_pe_imports(data, PE.parse(data)), {"test.dll": []})
 
     def test_the_limit_for_imports_counts_entries_without_a_name(self):
         # 1,024 descriptors that share 8,192 entries without a name.
@@ -141,7 +175,16 @@ class StaticPartsTests(unittest.TestCase):
         data = build_pe([(b".rsrc", 0x1000, tree, DATA)], directories={2: (0x1000, len(tree))})
         found = parse_pe_resources(data, PE.parse(data))
         self.assertEqual(len(found["rcdata"]), 32)
+        self.assertEqual([item["language"] for item in found["rcdata"][:2]], [10, 11])
         self.assertTrue(any("entries of the resource tree" in note for note in found["left_out"]), found["left_out"])
+
+    def test_manifest_permissions_come_from_the_execution_level(self):
+        for space in (b"", b' xmlns="urn:schemas-microsoft-com:asm.v2"', b' xmlns="urn:schemas-microsoft-com:asm.v3"'):
+            blob = (b'<assembly><!-- <requestedExecutionLevel level="requireAdministrator"/> -->'
+                    b'<requestedExecutionLevel' + space + b' level="asInvoker" uiAccess="false"/></assembly>')
+            with mock.patch("unpack_triage.resource_items", return_value=[(24, 1, 1033, blob)]):
+                manifest = parse_pe_resources(b"", None)["manifest"]
+            self.assertEqual((manifest["uac_level"], manifest["ui_access"]), ("asInvoker", "false"))
 
     def test_a_folded_header_inside_a_section_is_found(self):
         small = bytearray(0x400)

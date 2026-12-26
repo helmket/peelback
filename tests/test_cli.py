@@ -2,7 +2,7 @@ import base64
 from contextlib import redirect_stderr
 import gzip
 from hashlib import sha256
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -171,6 +171,22 @@ class CliTest(unittest.TestCase):
         archive.write_bytes(b"preamble\n" + archive.read_bytes())
         _, report = self.run_unpack(archive, "with prefix")
         self.assertEqual(report["format"], "zip")
+
+    def test_shallower_archive_copy_reopens_a_depth_limited_descendant(self):
+        def packed(name, data):
+            target = BytesIO()
+            with zipfile.ZipFile(target, "w") as archive:
+                archive.writestr(name, data)
+            return target.getvalue()
+
+        repeated = packed("content.gz", gzip.compress(b"keep me"))
+        with zipfile.ZipFile(self.source, "w") as archive:
+            archive.writestr("deep.zip", packed("intermediate.zip", packed("archive.zip", repeated)))
+            archive.writestr("shallow.zip", packed("archive.zip", repeated))
+        output, report = self.run_unpack(self.source, "shallower", "--max-depth", 4)
+        decoded, = [layer for layer in report["layers"] if layer["name"] == "decoded.bin"]
+        self.assertEqual(decoded["depth"], 4)
+        self.assertEqual((output / decoded["path"]).read_bytes(), b"keep me")
 
     def test_blocked_archive_and_self_extractor(self):
         damaged = b"7z\xbc\xaf\x27\x1c\0\4" + bytes(24)
@@ -377,6 +393,50 @@ class CliTest(unittest.TestCase):
         self.assertEqual(len(report["layers"]), 256)
         self.assertEqual((output / report["final_result"]["path"]).read_bytes(), program)
 
+    def test_nested_archive_leaves_room_for_a_later_sibling(self):
+        nested = BytesIO()
+        with zipfile.ZipFile(nested, "w") as archive:
+            archive.writestr("inner1.txt", "one")
+            archive.writestr("inner2.txt", "two")
+        with zipfile.ZipFile(self.source, "w") as archive:
+            archive.writestr("inner.zip", nested.getvalue())
+            archive.writestr("readme.txt", "sibling")
+        opts = SimpleNamespace(max_output=1, time_limit=10, recursive=False, max_depth=3, libarchive=None)
+        walker = LayerWalker(self.root / "out", opts, None)
+        with patch("unpack.MAX_LAYER_FILES", 4):
+            walker.visit(self.source.read_bytes(), self.source.name)
+        self.assertIn("readme.txt", {layer["name"] for layer in walker.layers})
+
+    def test_archive_can_save_an_empty_member_after_the_byte_limit(self):
+        with zipfile.ZipFile(self.source, "w") as archive:
+            archive.writestr("empty.txt", b"")
+        opts = SimpleNamespace(max_output=1, time_limit=10, recursive=False, max_depth=3, libarchive=None)
+        walker = LayerWalker(self.root / "out", opts, None)
+        walker.output_left = 0
+        walker.visit(self.source.read_bytes(), self.source.name)
+        self.assertEqual(walker.layers[0]["status"], "decoded")
+        self.assertEqual((walker.stage / walker.layers[1]["path"]).read_bytes(), b"")
+
+    def test_xor_zero_still_analyzes_the_result_in_its_own_format(self):
+        _, report = self.run_unpack(self.source, "xor zero", "--decode-xor", 0, "--no-backends")
+        outer, inner = report["layers"]
+        self.assertEqual((outer["format"], inner["format"]), ("xor", "pe"))
+        self.assertEqual(outer["sha256"], inner["sha256"])
+        self.assertIn("pe_report", inner)
+
+    def test_saved_member_does_not_replace_analysis_of_the_same_bytes(self):
+        nested = BytesIO()
+        with zipfile.ZipFile(nested, "w") as archive:
+            archive.writestr("readme.txt", "inner file")
+        opts = SimpleNamespace(max_output=1, time_limit=10, recursive=False, max_depth=3, libarchive=None)
+        walker = LayerWalker(self.root / "out", opts, None)
+        walker.visit(b"root contents", "root.bin")
+        member = walker.visit(nested.getvalue(), "data.zip", 0, 1, member_only=True)
+        copy = walker.visit(nested.getvalue(), "open.zip", 0, 1)
+        self.assertEqual((member["status"], copy["status"]), ("extracted", "decoded"))
+        self.assertEqual(member["path"], copy["path"])
+        self.assertEqual(walker.layers[-1]["name"], "readme.txt")
+
     def test_archive_program_name_keeps_its_extension(self):
         archive = self.root / "names.zip"
         with zipfile.ZipFile(archive, "w") as stream:
@@ -400,6 +460,16 @@ class CliTest(unittest.TestCase):
         source.write_bytes(sample)
         _, report = self.run_unpack(source, "stale_cert", "--no-backends")
         self.assertEqual(report["status"], "inspected")
+
+    def test_overlapping_sections_keep_distinct_embedded_files(self):
+        from tests.test_recovery import CODE, DATA, build_pe
+
+        first, second = bytes(pe_fixture(b".first")), bytes(pe_fixture(b".second"))
+        self.source.write_bytes(build_pe([(b".text", 0x1000, b"\xc3", CODE), (b".one", 0x2000, first, DATA),
+                                         (b".two", 0x2000, second, DATA)]))
+        _, report = self.run_unpack(self.source, "overlapping sections", "--no-backends")
+        self.assertEqual([(item["rva"], item["source_offset"]) for item in report["embedded_pe"]],
+                         [(0x2000, 0x600), (0x2000, 0xA00)])
 
     def test_x86_import_names_in_dos_header(self):
         from unpack_unicorn_ext import _parse_import_dlls_32

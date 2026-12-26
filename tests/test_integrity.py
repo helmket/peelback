@@ -37,6 +37,19 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(len(json.loads(proc.stdout)["errors"]), 2)
 
+    @unittest.skipIf(os.name == "nt", "Windows needs a privilege for symbolic links")
+    def test_index_catches_added_files_and_equal_symlink_targets(self):
+        duplicate = self.result / "copy.txt"
+        duplicate.write_bytes(self.content.read_bytes())
+        write_index(self.result)
+        self.content.unlink()
+        self.content.symlink_to(duplicate.name)
+        (self.result / "extra.txt").touch()
+        result = verify(self.result)
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual([error["path"] for error in result["errors"]], ["example.txt"])
+        self.assertEqual(result["not_indexed"], ["extra.txt"])
+
     def test_legacy_section_hash_and_invalid_ranges(self):
         record = dict(path="example.txt", file_offset=6, size=5,
                       sha256=hashlib.sha256(b"world").hexdigest())

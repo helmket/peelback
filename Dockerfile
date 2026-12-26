@@ -7,11 +7,18 @@ RUN <<'SH'
 set -eu
 mkdir -p /out/usr/local/bin /out/usr/share/licenses
 if [ "$WITH_ILSPY" = 1 ]; then python - "$TARGETARCH" <<'PY'
-import hashlib, io, pathlib, sys, tarfile, urllib.request, zipfile
+import hashlib, io, pathlib, sys, tarfile, time, urllib.request, zipfile
 
 def fetch(url, expected):
-    with urllib.request.urlopen(url, timeout=60) as response:
-        data = response.read()
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                data = response.read()
+            break
+        except OSError:  # A busy server answers a little later.
+            if attempt == 3:
+                raise
+            time.sleep(5)
     if hashlib.sha256(data).hexdigest() != expected:
         raise SystemExit(f'Checksum mismatch: {url}')
     return data
@@ -198,15 +205,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends libarchive13 li
     && pip install --no-cache-dir --disable-pip-version-check --only-binary=:all: -r requirements.txt
 ARG TARGETARCH
 RUN python - "$TARGETARCH" <<'PY'
-import hashlib, io, pathlib, sys, tarfile, urllib.request
+import hashlib, io, pathlib, sys, tarfile, time, urllib.request
 arch = sys.argv[1]
 expected = {
     'amd64': 'a559745c9de96101f77cab4a71c396556181b748fcade73e51cc5a6268dcecad',
     'arm64': 'e227cff8f0458b9754c9fa8747d094237b34be0ad5466d6fc89d7cee542963a8',
 }[arch]
 package = f'upx-5.3.1-{arch}_linux'
-with urllib.request.urlopen(f'https://github.com/upx/upx/releases/download/v5.3.1/{package}.tar.xz', timeout=60) as response:
-    data = response.read()
+url = f'https://github.com/upx/upx/releases/download/v5.3.1/{package}.tar.xz'
+for attempt in range(4):
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response:
+            data = response.read()
+        break
+    except OSError:  # A busy server answers a little later.
+        if attempt == 3:
+            raise
+        time.sleep(5)
 if hashlib.sha256(data).hexdigest() != expected:
     raise SystemExit('UPX checksum mismatch')
 with tarfile.open(fileobj=io.BytesIO(data)) as archive:

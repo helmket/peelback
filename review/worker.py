@@ -115,7 +115,8 @@ def mark_left_out(node, base, left_out):
                 folder = f"{base}backends/{record['backend']}/"
                 mark_left_out(record.get("dumped_payloads"), folder, left_out)
                 for item in record.get("artifacts") or ():
-                    if folder + item["name"] in left_out:
+                    path = base + item["path"] if item.get("path") else folder + item["name"]
+                    if path in left_out:
                         item["retained"] = False
         elif key == "wrappers" and isinstance(value, dict):
             for kind, wrapper in value.items():

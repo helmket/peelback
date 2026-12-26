@@ -283,13 +283,15 @@ class QueueTests(unittest.TestCase):
 
     def test_a_path_is_marked_from_the_folder_it_starts_from(self):
         report = {"backends": [{"backend": "unicorn", "dumped_payloads": [{"path": "dumped/a.bin"}],
-                                "artifacts": [{"name": "unpacked.bin"}]}],
+                                "artifacts": [{"name": "unpacked.bin"},
+                                              {"name": "results", "path": "backends/unicorn/results.bin"}]}],
                   "wrappers": {"asar": {"items": [{"path": "main.js"}]}, "overlay": {"path": "overlay/overlay.bin"}}}
         worker.mark_left_out(report, "pe/0001/", {"pe/0001/backends/unicorn/dumped/a.bin",
                                                   "pe/0001/backends/unicorn/unpacked.bin",
+                                                  "pe/0001/backends/unicorn/results.bin",
                                                   "pe/0001/wrappers/asar/main.js", "pe/0001/overlay/overlay.bin"})
         record = report["backends"][0]
-        for item in (record["dumped_payloads"][0], record["artifacts"][0], report["wrappers"]["asar"]["items"][0],
+        for item in (record["dumped_payloads"][0], *record["artifacts"], report["wrappers"]["asar"]["items"][0],
                      report["wrappers"]["overlay"]):
             self.assertIs(item["retained"], False, item)
 

@@ -49,6 +49,8 @@ test('a consolidated section verifies only against bytes in its own folder', asy
   assert.equal(checked.matched,2);
   assert.equal(checked.score,2);
   assert.equal(checked.status,'Partial');
+  const gap = {path:report.path,doc:{...report.doc,sections_without_file_data:[{}]}};
+  assert.ok((await engine.assess(gap,rows)).limitations.includes('1 section still lacks data'));
   for (const offset of [-1,0,999]) {
     section.file_offset = offset;
     assert.equal((await engine.assess(report, rows)).status,'Check files');
@@ -157,6 +159,7 @@ test('the outermost report comes first and text is known by its bytes', () => {
   for (const text of ['using System;\r\n','; ModuleID = \'x\'\n','é'.repeat(9),'']) assert.ok(engine.isText(bytes(text)));
   assert.ok(engine.isText(bytes('é').subarray(0,1)));
   assert.ok(engine.isText(Uint8Array.of(255,254,65,0)));
+  assert.ok(engine.isText(Uint8Array.of(254,255,0,65)));
   for (const data of [Uint8Array.of(77,90,144,0),Uint8Array.of(233,65),bytes('a\0')]) assert.ok(!engine.isText(data));
 });
 
@@ -304,6 +307,9 @@ test('files that failed their check are not offered as layers', () => {
   assert.deepEqual([row('Match').path,row('Match').result,row('Match').state],['layers/b.exe','c.exe','No packing found']);
   assert.deepEqual([row('Hash mismatch').path,row('Hash mismatch').result],['layers/b.exe',null]);
   assert.equal(row('Missing').state,'Could not verify the file');
+  const older = state => engine.layerRows({layers:[{parent:null},{parent:0,name:'b.exe',pe_report:'pe/report.json'}]},
+    [{path:'pe/report.json',state}])[0].report;
+  assert.deepEqual([older('Input only'),older('Check input')],['pe/report.json',null]);
 });
 
 test('signs of packing that remain are named', () => {
@@ -371,7 +377,8 @@ test('a run that did not finish says so', () => {
     assert.match(say({ended:'exit',exit_code:3},packed),/exit code 3,/);
     assert.match(say({ended:'exit',exit_code:0xC0000005},packed),/exit code 0xC0000005,/);
     assert.doesNotMatch(say({ended:'exit'},packed),/exit code/);
-    assert.match(say({exports_run:6},{...packed,exports:{exports:Array(40).fill({})}}),/6 of the 40 functions/);
+    assert.match(say({exports_run:6,exports_total:40},packed),/6 of the 40 functions/);
+    assert.match(say({exports_run:6},packed),/called 6 exported functions/);
   }
 });
 
@@ -602,10 +609,18 @@ test('contents behind a password, unread file types and failed batch files are n
   const item = await engine.assess({doc,path:'report.json'},new Map([['items/1/report.json',{sha256:'x',doc:failed}]]));
   assert.deepEqual(item.checks,[]);
   assert.match(engine.describeResult(doc,item).messages[0],/1 of 1 file could not be unpacked/);
+  assert.match(engine.describeResult(doc,{...item,alone:true}).messages[1],/Add the whole output folder/);
   doc.items[0].report_sha256 = 'x';
   for (const [files,state] of [[[['items/1/report.json',{sha256:'x',doc:failed}]],'Match'],
     [[['items/1/report.json',{sha256:'y',doc:failed}]],'Hash mismatch'],[[],'Missing']]) {
     assert.deepEqual((await engine.assess({doc,path:'report.json'},new Map(files))).checks.map(check => check.state),[state]);
+  }
+});
+
+test('a file goes to the server under a name that it takes', () => {
+  for (const [name,sent] of [['a b.exe','a b.exe'],['what?*.exe','what__.exe'],['a\\b/c','a_b_c'],['NUL.txt','_NUL.txt'],['com1','_com1'],
+    ['end. .','end'],['..','file'],['\u00e9'.repeat(200) + '.dll','\u00e9'.repeat(118) + '.dll'],['x'.repeat(300),'x'.repeat(240)]]) {
+    assert.equal(engine.uploadName(name),sent);
   }
 });
 
@@ -621,7 +636,19 @@ test('a report that changed after the run backs no claim', async () => {
     const said = engine.describeResult(inner,items[1]);
     assert.deepEqual([items[1].score,said.heading,said.verifiedPath],[score,heading,score ? 'b.exe' : null]);
     assert.equal(items[0].altered,undefined);
+    assert.equal(engine.unreadLayers(rows.get('x/report.json'),rows),digest === 'c');
   }
+});
+
+test('a restored report keeps what the saved run found wrong', () => {
+  const doc = {format:'zip',input:{},warnings:['own'],layers:[{id:0,parent:null},{id:1,parent:0,name:'b.exe',pe_report:'pe/report.json'}]};
+  const inner = {format:'pe',input:{},warnings:['deep'],backends:[{backend:'unicorn',emulator_error:'x'}]};
+  const rows = new Map([['report.json',{path:'report.json',doc}],['pe/report.json',{path:'pe/report.json',doc:inner}]]);
+  const item = engine.archived(rows.get('report.json'),rows,[{path:'report.json'}]);
+  assert.deepEqual([item.stopped,item.warnings,item.altered],[[1],['own','b.exe: deep'],undefined]);
+  assert.match(engine.describeResult(doc,item).messages.join(' '),/emulator stopped early/);
+  const altered = engine.archived(rows.get('report.json'),rows,[{path:'report.json',altered:true}]);
+  assert.equal(engine.describeResult(doc,altered).heading,'Report changed after the run');
 });
 
 test('a partial run still says what was saved', () => {

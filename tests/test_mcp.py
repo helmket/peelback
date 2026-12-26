@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "review" / "mcp_server.py"
 
 
-def make_zip(extra=None, mismatch=None, final_path="data.bin", locked=None):
+def make_zip(extra=None, mismatch=None, final_path="data.bin", locked=None, actions=()):
     sample = b"Hello\x1b\xc2\x85\n" + "Wide\0écho\0".encode("utf-16le")
     report = {"format": "pe", "status": "decoded", "input": {"name": "a.exe"},
               "layers": [{"id": 3, "name": "a.exe", "format": "pe", "status": "decoded",
@@ -32,7 +32,7 @@ def make_zip(extra=None, mismatch=None, final_path="data.bin", locked=None):
               "still_packed": True, "packer_candidates": [{"family": "FSG"}],
               "final_result_note": "A better program was not kept.",
               "warnings": ["x" * 19994 + "🙂" + "é" * 1000 + "\udce9"],
-              "actions": [{"what": "Started a program", "detail": "sample command"}, {"what": "Printed text", "detail": "Hi\x1b"}]}
+              "actions": [{"what": "Started a program", "detail": "sample command"}, {"what": "Printed text", "detail": "Hi\x1b"}, *actions]}
     report_bytes = json.dumps(report).encode()
     files = {"report.json": report_bytes, "summary.md": b"summary\n", "data.bin": sample, "rebuilt.exe": b"MZrebuilt",
              "utf8.txt": "aé🙂中Z".encode(), "le.txt": b"\xff\xfe" + "aé🙂中Z".encode("utf-16le"),
@@ -64,6 +64,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
     rejection = None
     final_path = "data.bin"
     locked = None
+    actions = ()
     started = threading.Event()
 
     def do_HEAD(self):
@@ -89,7 +90,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
         self.started.set()
         if type(self).delay:
             time.sleep(type(self).delay)
-        body = make_zip(type(self).extra, type(self).mismatch, type(self).final_path, type(self).locked)
+        body = make_zip(type(self).extra, type(self).mismatch, type(self).final_path, type(self).locked, type(self).actions)
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(body)))
@@ -167,6 +168,7 @@ class MCPTests(unittest.TestCase):
         FakeHandler.mismatch = FakeHandler.rejection = None
         FakeHandler.final_path = "data.bin"
         FakeHandler.locked = None
+        FakeHandler.actions = ()
         FakeHandler.started.clear()
         self.client = Client(self.env)
         self.assertEqual(self.client.request("initialize", {"protocolVersion": "2024-11-05"})["result"]["protocolVersion"], "2024-11-05")
@@ -206,6 +208,12 @@ class MCPTests(unittest.TestCase):
         self.client = Client(self.env)
         files = self.value("list_files", result=summary["result"])["files"]
         self.assertEqual(next(item["sha256"] for item in files if item["path"] == "data.bin"), summary["final"]["sha256"])
+
+    def test_long_commands_stay_apart_and_show_that_they_were_cut(self):
+        commands = ["x" * 1000 + end for end in "ab"]
+        FakeHandler.actions = [{"what": "Started a program", "detail": command} for command in commands]
+        started = self.value("unpack_file", path=str(self.source))["behavior"]["Started a program"]
+        self.assertEqual(started[1:3], ["x" * 1000 + "..."] * 2)
 
     def test_locked_contents_say_what_to_do_and_full_paths_are_read(self):
         self.assertNotIn("password_needed", self.value("unpack_file", path=str(self.source)))
@@ -247,6 +255,10 @@ class MCPTests(unittest.TestCase):
         page = self.value("read_file", result=summary["folder"], path="many.bin", view="strings")
         rest = self.value("read_file", result=summary["folder"], path="many.bin", view="strings", offset=page["next_offset"])
         self.assertEqual(len(page["content"]) + len(rest["content"]), 200)
+        (Path(summary["folder"]) / "edge.bin").write_bytes(b"\0" * 4090 + b"http://example.invalid/a\0next")
+        page = self.value("read_file", result=summary["folder"], path="edge.bin", view="strings")
+        rest = self.value("read_file", result=summary["folder"], path="edge.bin", view="strings", offset=page["next_offset"])
+        self.assertEqual([hit["text"] for hit in page["content"] + rest["content"]], ["http://example.invalid/a", "next"])
 
     def test_each_string_is_one_hit(self):
         cases = [(b"", "utf-16le", ["Hello"]), (b"", "utf-16be", ["Hello"]), (b"\0\0", "utf-16le", ["Hello", "World"]),
@@ -297,6 +309,9 @@ class MCPTests(unittest.TestCase):
                 listing = self.value("list_files", result=summary["result"])
                 self.assertEqual(listing["integrity_mismatches"], [path])
                 self.assertEqual(next(item["integrity"] for item in listing["files"] if item["path"] == path), "failed")
+                for name in ("data.bin", path):
+                    page = self.value("read_file", result=summary["result"], path=name, length=4)
+                    self.assertEqual(page.get("integrity_mismatches"), [path] if name == path else None)
         FakeHandler.mismatch = None
         FakeHandler.final_path = "rebuilt.exe"
         summary = self.value("unpack_file", path=str(self.source))

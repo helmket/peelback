@@ -132,6 +132,20 @@ class ExecutableTests(unittest.TestCase):
         rebuilt, _ = rebuild_with_imports(image, pe, pe.entry_rva, {}, original=source)
         self.assertEqual(PE.parse(rebuilt).entry_rva, pe.entry_rva)
 
+    def test_rebuilt_image_clears_the_unmapped_certificate_directory(self):
+        source = build_pe([(b".text", 0x1000, b"\xc3", 0x60000020)], directories={4: (0x600, 0x20)}) + bytes(0x20)
+        pe = PE.parse(source)
+        rebuilt, _ = rebuild_with_imports(load_image(source), pe, pe.entry_rva, {})
+        self.assertEqual(struct.unpack_from("<II", rebuilt, 0x58 + 96 + 32), (0, 0))
+
+    def test_rebuilt_image_preserves_the_file_alignment(self):
+        source = bytearray(build_pe([(b".text", 0x20000, b"\xc3", 0x60000020)], entry=0x20000))
+        struct.pack_into("<I", source, 0x58 + 32, 0x20000)
+        struct.pack_into("<I", source, 0x58 + 56, 0x40000)
+        pe = PE.parse(source)
+        rebuilt, _ = rebuild_with_imports(load_image(source), pe, pe.entry_rva, {})
+        self.assertEqual(PE.parse(rebuilt).file_alignment, 0x200)
+
     def test_carve_saves_one_copy_of_an_image_captured_at_entry(self):
         source = pe_fixture()
         struct.pack_into("<H", source, 0x86, 2)

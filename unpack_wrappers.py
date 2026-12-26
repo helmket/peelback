@@ -116,7 +116,7 @@ class Members:
             return
         self.total += len(blob)
         if incomplete:
-            self.warn(f"{self.label} member is incomplete, {len(blob)} bytes were read and {declared} are declared: {name}")
+            self.skip(f"{self.label} member is incomplete, {len(blob)} bytes were read and {declared} are declared: {name}")
             details["incomplete"] = True
         self.items.append({"name": name, **details, "path": path.as_posix(), "size": len(blob),
                            "sha256": sha256(blob).hexdigest()})
@@ -191,7 +191,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
         if tcode == ord("o"):
             continue
         if tcode == ord("d"):
-            members.warn(f"PyInstaller dependency {raw_name} is stored outside this CArchive.")
+            members.skip(f"PyInstaller dependency {raw_name} is stored outside this CArchive.")
             continue
         if ulen > limit or not cflag and dlen > limit:
             members.leave_out(f"Skipped PyInstaller member over output limit: {raw_name}")

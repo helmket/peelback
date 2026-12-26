@@ -51,21 +51,24 @@ def _headers(data, start):
 def _tables_moved(data, start, info):
     """Whether an import, resource or relocation table sits at its virtual address where that differs from the file."""
     optional = start + info["optional"]
-    directories = optional + (112 if struct.unpack_from("<H", data, optional)[0] == 0x20B else 96)
     moved = [(rva, rva + size) for _, rva, size, raw in info["sections"] if size and raw != rva]
     for index in (1, 2, 5):
-        rva, size = struct.unpack_from("<II", data, directories + 8 * index)
+        rva, size = _directory(data, optional, index)
         position = start + rva
         if size < 8 or position + 20 > len(data) or not any(low <= rva < high for low, high in moved):
             continue
         if index == 1:
             name = start + struct.unpack_from("<I", data, position + 12)[0]
-            return re.match(rb"[\w.+-]{1,64}\.(?:dll|drv|exe|sys|ocx)\0", data[name:name + 72], re.I) is not None
-        if index == 2:
+            if re.match(rb"[\w.+-]{1,64}\.(?:dll|drv|exe|sys|ocx)\0", data[name:name + 72], re.I):
+                return True
+        elif index == 2:
             flags, _, _, named, numbered = struct.unpack_from("<IIIHH", data, position)
-            return flags == 0 and 0 < named + numbered < 256
-        page, length = struct.unpack_from("<II", data, position)
-        return not page % PAGE and page < info["image_size"] and 8 <= length <= size and not length % 4
+            if flags == 0 and 0 < named + numbered < 256:
+                return True
+        else:
+            page, length = struct.unpack_from("<II", data, position)
+            if not page % PAGE and page < info["image_size"] and 8 <= length <= size and not length % 4:
+                return True
     return False
 
 
@@ -104,7 +107,9 @@ def _directory(image, optional, index):
     """The RVA and size of one data directory, or zeros when the image leaves it out."""
     first = optional + (112 if struct.unpack_from("<H", image, optional)[0] == 0x20B else 96)
     # A crafted SizeOfImage can end the image before its directories.
-    if first + 8 * index + 8 > len(image) or index >= struct.unpack_from("<I", image, first - 4)[0]:
+    optional_size = struct.unpack_from("<H", image, optional - 4)[0]
+    end = first + 8 * index + 8
+    if end > min(len(image), optional + optional_size) or index >= struct.unpack_from("<I", image, first - 4)[0]:
         return 0, 0
     return struct.unpack_from("<II", image, first + 8 * index)
 
@@ -247,8 +252,7 @@ def pe_at(data, start=0, entry_rva=None, image_base=None, mapped=False, complete
             return None
         size = len(data) - start
     # A signature follows the sections and is part of the file.
-    security = start + info["optional"] + (112 if struct.unpack_from("<H", data, start + info["optional"])[0] == 0x20B else 96) + 32
-    offset, length = struct.unpack_from("<II", data, security)
+    offset, length = _directory(data, start + info["optional"], 4)
     if length and size <= offset <= size + PAGE and offset + length <= len(data) - start:
         size = offset + length
     return bytes(data[start:start + size]), size, "file"

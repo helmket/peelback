@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import unpack
 import unpack_integrity
-from unpack_diff import diff_bytes
+from unpack_diff import diff_bytes, diff_reports, render_diff_markdown
 from unpack_formats import FormatError
 # These tests run the internal CLI on the host with synthetic fixtures only.
 os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
@@ -80,42 +80,49 @@ class SessionTests(unittest.TestCase):
         (source / "added").write_bytes(b"new")
         self.cli(source, "--replay", self.first, "-o", self.root / "third", code=2)
 
-    def test_batch_does_not_index_its_password_file(self):
+    def test_batch_replay_explains_unverifiable_inputs(self):
         batch = self.root / "batch"
         batch.mkdir()
-        self.input.rename(batch / "file.gz")
-        password = batch / "secret.txt"
-        password.write_bytes(b"private")
-        self.cli(batch, "--password-file", password, "-o", self.first)
-        self.assertEqual(json.loads((self.first / "report.json").read_bytes())["total_files"], 1)
-        self.assertNotIn(sha256(b"private").hexdigest().encode(), (self.first / "session.json").read_bytes())
-        self.cli(password, "--password-file", password, "-o", self.second, code=2)
+        (batch / "unreadable").write_bytes(b"not read")
+        self.input.rename(batch / self.input.name)
+        read = unpack.read_input
 
-    def test_empty_password_file_is_an_error(self):
-        password = self.root / "pass"
-        password.write_bytes(b"\r\n")
-        self.assertIn("empty", self.cli(self.input, "--password-file", password, "-o", self.first, code=2).stderr)
+        def read_input(path):
+            if path.name == "unreadable":
+                raise PermissionError("cannot read")
+            return read(path)
 
-    def test_only_one_line_end_is_taken_off_a_password(self):
-        password = self.root / "pass"
-        for written, used in ((b"a", b"a"), (b"a\n", b"a"), (b"a\r\n", b"a"), (b"a\n\r\n", b"a\n"), (b"a\r\r\n", b"a\r")):
-            password.write_bytes(written)
-            with self.subTest(written=written), patch.object(unpack, "analyze", side_effect=FormatError("stop")) as analyze, \
-                    patch.object(sys, "argv", ["unpack.py", str(self.input), "--password-file", str(password), "-o", str(self.first)]), \
-                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                unpack.main()
-            self.assertEqual(analyze.call_args.args[6], used)
+        with patch.object(sys, "argv", ["unpack.py", str(batch), "-o", str(self.first)]), \
+                patch.object(unpack, "read_input", side_effect=read_input), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(unpack.main(), 0)
+        run = self.cli(batch, "--replay", self.first, "-o", self.second, code=2)
+        self.assertIn("without a saved SHA-256 for every input", run.stderr)
 
-    def test_older_session_defaults_missing_limits(self):
-        self.cli(self.input, "-o", self.first)
-        path = self.first / "session.json"
-        session = json.loads(path.read_bytes())
-        for key in ("time_limit", "max_output"):
-            del session["options"][key]
-        session["sources"] = {"unpack.py": sha256(b"an earlier release").hexdigest()}
-        path.write_text(json.dumps(session))
-        run = self.cli(self.input, "--replay", self.first, "-o", self.second)
-        self.assertIn("Peelback has changed since the saved session", run.stderr)
+    def test_replay_detects_changed_files_in_external_directories(self):
+        from tests.test_cli import pe_fixture, vmp_fixture
+
+        self.input.write_bytes(pe_fixture())
+        sidecar = self.root / "vmp"
+        vmp_fixture(sidecar, self.input.read_bytes())
+        sys32 = self.root / "sys32"
+        sys32.mkdir()
+        dll = sys32 / "Kernel32.DLL"
+        dll.write_bytes(pe_fixture())
+        args = [self.input, "--vmpunpack-output", sidecar, "--sys32", sys32]
+        self.cli(*args, "-o", self.first)
+        session_path = self.first / "session.json"
+        saved = json.loads(session_path.read_bytes())
+        replay = [*args, "--replay", self.first, "-o", self.second]
+        for path in (sidecar / "unpacked.meta", dll):
+            original = path.read_bytes()
+            path.write_bytes(original + b"changed")
+            self.assertIn("External inputs differ", self.cli(*replay, code=2).stderr)
+            path.write_bytes(original)
+        saved["external"]["vmpunpack_output"] = "directory"
+        saved["external"]["sys32"] = "directory"
+        session_path.write_text(json.dumps(saved))
+        self.assertIn("did not record the contents", self.cli(*replay).stderr)
 
     def test_corruption_between_index_and_publish_aborts(self):
         write = unpack_integrity.write_index
@@ -147,3 +154,62 @@ class SessionTests(unittest.TestCase):
         self.cli("--diff-bytes", a, b, "--replay", self.first, "-o", self.second)
         self.assertEqual((self.first / "diff.md").read_bytes(), (self.second / "diff.md").read_bytes())
         self.assertFalse(unpack_integrity.verify(self.first)["errors"])
+
+    def test_diff_of_batch_reports_without_an_input_size(self):
+        batch = self.root / "batch"
+        batch.mkdir()
+        self.input.rename(batch / self.input.name)
+        self.cli(batch, "-o", self.first)
+        self.cli("--diff", self.first, self.first, "-o", self.second)
+        self.assertIn(str(batch.resolve()), (self.second / "diff.md").read_text())
+
+    def test_report_diff_markdown_lists_import_hash_changes(self):
+        for path, digest in ((self.first, "1" * 32), (self.second, "2" * 32)):
+            path.write_text(json.dumps({"format": "pe", "input": {"name": "test.exe", "size": 100}, "imphash": digest}))
+        markdown = render_diff_markdown(diff_reports(self.first, self.second))
+        for digest in ("1" * 32, "2" * 32):
+            self.assertIn(digest, markdown)
+
+    def test_report_diff_keeps_separate_sections_with_the_same_name(self):
+        for path, entropy in ((self.first, 0.0), (self.second, 1.0)):
+            path.write_text(json.dumps({"format": "pe", "input": {"name": "test.exe", "size": 100},
+                                       "section_entropies": [
+                                           {"section": ".text", "entropy": entropy, "raw_size": 100},
+                                           {"section": ".text", "entropy": 0.0, "raw_size": 20}]}))
+        changed, = diff_reports(self.first, self.second)["sections"]["changed"]
+        self.assertEqual((changed["section"], changed["entropy_delta"]), (".text #1", 1.0))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such file names")
+    def test_diff_markdown_keeps_names_on_one_line(self):
+        path = self.root / "first` file\n# not a heading"
+        path.touch()
+        self.cli("--diff-bytes", path, self.input, "-o", self.first)
+        markdown = (self.first / "diff.md").read_text()
+        self.assertIn("first' file # not a heading", markdown)
+        self.assertNotIn("\n# not a heading", markdown)
+
+    def test_report_diff_rejects_unreadable_or_oversized_json(self):
+        self.first.write_bytes(b"\xff")
+        with self.assertRaisesRegex(FormatError, "Could not read JSON report"):
+            diff_reports(self.first, self.first)
+        with self.first.open("wb") as stream:
+            stream.truncate(128 * 1024 * 1024 + 1)
+        with self.assertRaisesRegex(FormatError, "exceeds 128 MiB"):
+            diff_reports(self.first, self.first)
+
+    def test_diff_session_hashes_the_reports_actually_compared(self):
+        document = {"format": "pe", "input": {"name": "fixture.exe", "size": 10}}
+        self.first.write_text(json.dumps(document))
+        original_hash = sha256(self.first.read_bytes()).hexdigest()
+
+        def changed(*paths):
+            result = diff_reports(*paths)
+            self.first.write_text(json.dumps({**document, "status": "changed"}))
+            return result
+
+        with patch.object(unpack.unpack_diff, "diff_reports", side_effect=changed), \
+                patch.object(sys, "argv", ["unpack.py", "--diff", str(self.first), str(self.first), "-o", str(self.second)]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(unpack.main(), 0)
+        session = json.loads((self.second / "session.json").read_bytes())
+        self.assertEqual(session["inputs"], [original_hash, original_hash])

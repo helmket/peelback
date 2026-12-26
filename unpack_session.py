@@ -82,6 +82,12 @@ def external_inputs(opts):
             result[key] = {p.relative_to(path).as_posix(): integrity.file_digest(p)
                            for p in sorted(path.rglob("*"))
                            if p.is_file() and p.suffix.lower() in (".yar", ".yara")}
+        elif key == "vmpunpack_output" and path.is_dir():
+            result[key] = {p.name: integrity.file_digest(p) for pattern in ("unpacked.bin", "unpacked.meta", "*.unpacked.exe", "iocs.txt")
+                           for p in sorted(path.glob(pattern)) if p.is_file()}
+        elif key == "sys32" and path.is_dir():  # Thousands of files, so their names and sizes have to do.
+            names = sorted(f"{p.name.lower()} {p.stat().st_size}" for p in path.glob("*") if p.suffix.lower() == ".dll")
+            result[key] = sha256("\n".join(names).encode("utf-8", "surrogatepass")).hexdigest()
         else:
             result[key] = "directory" if path.is_dir() else "missing"
     return result
@@ -117,7 +123,12 @@ def load(path, parser, opts):
     current = {"peelback": VERSION, **integrity.versions()}
     if session.get("versions") != current:
         print("Warning: runtime versions differ from the saved session", file=sys.stderr)
-    if session.get("external") != external_inputs(opts):
+    expected, current = session.get("external"), external_inputs(opts)
+    for key in ("vmpunpack_output", "sys32"):
+        if isinstance(expected, dict) and expected.get(key) == "directory" and current.get(key) not in (None, "missing"):
+            print(f"Warning: the saved session did not record the contents of --{key.replace('_', '-')}", file=sys.stderr)
+            current[key] = "directory"
+    if expected != current:
         raise FormatError("External inputs differ. Supply the same file and tool options as the saved run.")
     saved = parser.parse_args(arguments(session.get("options")))
     if options(saved) != {**defaults, **session["options"]}:

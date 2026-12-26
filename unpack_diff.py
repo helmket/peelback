@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from unpack_formats import FormatError
+from unpack_triage import _code
 
 
 def diff_bytes(old_path, new_path):
@@ -48,7 +49,7 @@ def diff_bytes(old_path, new_path):
 def render_byte_diff(result):
     lines = ["# Peelback binary comparison", ""]
     for side, item in zip(("Old", "New"), result["files"]):
-        lines.append(f"- {side} `{item['name']}` ({item['size']:,} bytes), SHA-256 `{item['sha256']}`")
+        lines.append(f"- {side} {_code(item['name'])} ({item['size']:,} bytes), SHA-256 `{item['sha256']}`")
     lines.extend(["", f"{result['different']:,} of {result['compared']:,} overlapping bytes differ.",
                   f"{result['extra']:,} trailing bytes have no counterpart."])
     if result["identical"]:
@@ -65,13 +66,16 @@ def load_report(path):
         p = p / "report.json"
     if not p.is_file():
         raise FormatError(f"Report file not found: {p}")
+    if p.stat().st_size > 128 * 1024 * 1024:
+        raise FormatError(f"Report exceeds 128 MiB: {p}")
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = p.read_bytes()
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise FormatError(f"Could not read JSON report {p}: {exc}") from exc
     if not isinstance(data, dict):
         raise FormatError(f"Invalid report structure in {p}")
-    return data, p
+    return data, p, sha256(raw).hexdigest()
 
 
 def _set_diff(old_iter, new_iter):
@@ -89,26 +93,40 @@ def _driver_key(drv):
     return f"{fname} [{flag}] ({drv.get('sha256', '')[:12]})"
 
 
+def _sections(report):
+    counts, sections = {}, {}
+    for item in report.get("section_entropies") or ():
+        name = item["section"]
+        counts[name] = counts.get(name, 0) + 1
+        sections[name, counts[name]] = item
+    return sections
+
+
 def diff_reports(old_path, new_path):
-    old_rep, old_file = load_report(old_path)
-    new_rep, new_file = load_report(new_path)
+    old_rep, old_file, old_hash = load_report(old_path)
+    new_rep, new_file, new_hash = load_report(new_path)
 
     old_in = old_rep.get("input") or {}
     new_in = new_rep.get("input") or {}
 
-    old_secs = {s["section"]: s for s in old_rep.get("section_entropies") or ()}
-    new_secs = {s["section"]: s for s in new_rep.get("section_entropies") or ()}
+    old_secs, new_secs = _sections(old_rep), _sections(new_rep)
+
+    def section_label(key):
+        name, number = key
+        return f"{name} #{number}" if (name, 2) in old_secs or (name, 2) in new_secs else name
+
     entropy_changes = []
-    for name in sorted(set(old_secs) & set(new_secs)):
-        delta = round(new_secs[name]["entropy"] - old_secs[name]["entropy"], 3)
-        if abs(delta) >= 0.05 or old_secs[name]["raw_size"] != new_secs[name]["raw_size"]:
+    for key in sorted(old_secs.keys() & new_secs.keys()):
+        old, new = old_secs[key], new_secs[key]
+        delta = round(new["entropy"] - old["entropy"], 3)
+        if abs(delta) >= 0.05 or old["raw_size"] != new["raw_size"]:
             entropy_changes.append({
-                "section": name,
-                "old_entropy": old_secs[name]["entropy"],
-                "new_entropy": new_secs[name]["entropy"],
+                "section": section_label(key),
+                "old_entropy": old["entropy"],
+                "new_entropy": new["entropy"],
                 "entropy_delta": delta,
-                "old_raw_size": old_secs[name]["raw_size"],
-                "new_raw_size": new_secs[name]["raw_size"],
+                "old_raw_size": old["raw_size"],
+                "new_raw_size": new["raw_size"],
             })
 
     old_iocs = old_rep.get("iocs") or {}
@@ -126,14 +144,16 @@ def diff_reports(old_path, new_path):
         "format": "diff",
         "old": {
             "report": str(old_file),
-            "name": old_in.get("name"),
+            "report_sha256": old_hash,
+            "name": old_in.get("name") or old_in.get("path"),
             "sha256": old_in.get("sha256"),
             "size": old_in.get("size"),
             "status": old_rep.get("status"),
         },
         "new": {
             "report": str(new_file),
-            "name": new_in.get("name"),
+            "report_sha256": new_hash,
+            "name": new_in.get("name") or new_in.get("path"),
             "sha256": new_in.get("sha256"),
             "size": new_in.get("size"),
             "status": new_rep.get("status"),
@@ -160,7 +180,8 @@ def diff_reports(old_path, new_path):
             (hex(r) for r in new_rep.get("tls_callbacks") or ()),
         ),
         "sections": {
-            **_set_diff(old_secs.keys(), new_secs.keys()),
+            "added": [section_label(key) for key in sorted(new_secs.keys() - old_secs.keys())],
+            "removed": [section_label(key) for key in sorted(old_secs.keys() - new_secs.keys())],
             "changed": entropy_changes,
         },
         "drivers": _set_diff(
@@ -193,19 +214,26 @@ def diff_reports(old_path, new_path):
 
 def render_diff_markdown(diff):
     lines = ["# Peelback Report Diff", ""]
-    old_i, new_i = diff["old"], diff["new"]
-    lines.append(f"- **Old:** `{old_i.get('name')}` (`{old_i.get('size', 0):,} B`, sha256=`{(old_i.get('sha256') or '')[:16]}`, status=`{old_i.get('status')}`)")
-    lines.append(f"- **New:** `{new_i.get('name')}` (`{new_i.get('size', 0):,} B`, sha256=`{(new_i.get('sha256') or '')[:16]}`, status=`{new_i.get('status')}`)")
-    lines.append(f"- **Identical SHA-256:** `{diff['identical_sha256']}`")
+    for label, item in (("Old", diff["old"]), ("New", diff["new"])):
+        digest = (item.get("sha256") or "")[:16]
+        size = item.get("size")
+        details = ([f"{size:,} B"] if size is not None else []) + ([f"sha256={digest}"] if digest else [])
+        details.append(f"status={item['status']}")
+        lines.append(f"- **{label}:** {_code(item['name'])} ({', '.join(map(_code, details))})")
+    identical = diff["identical_sha256"] if all(diff[side]["sha256"] for side in ("old", "new")) else "unavailable"
+    lines.append(f"- **Identical SHA-256:** `{identical}`")
+    if diff["imphash_changed"]:
+        old_hash, new_hash = diff["old_imphash"] or "none", diff["new_imphash"] or "none"
+        lines.append(f"- **Import hash:** {_code(old_hash)} to {_code(new_hash)}")
 
     def emit_list(title, d):
         if not d or (not d.get("added") and not d.get("removed")):
             return
         lines.extend(["", f"## {title}", ""])
         for item in d.get("added", ()):
-            lines.append(f"- `+` `{item}`")
+            lines.append(f"- `+` {_code(item)}")
         for item in d.get("removed", ()):
-            lines.append(f"- `-` `{item}`")
+            lines.append(f"- `-` {_code(item)}")
 
     emit_list("Fingerprints", diff["fingerprints"])
     emit_list("What the program can do", diff["capabilities"])
@@ -221,12 +249,12 @@ def render_diff_markdown(diff):
     if sec.get("added") or sec.get("removed") or sec.get("changed"):
         lines.extend(["", "## PE Section Changes", ""])
         for s in sec.get("added", ()):
-            lines.append(f"- `+` section `{s}`")
+            lines.append(f"- `+` section {_code(s)}")
         for s in sec.get("removed", ()):
-            lines.append(f"- `-` section `{s}`")
+            lines.append(f"- `-` section {_code(s)}")
         for ch in sec.get("changed", ()):
             lines.append(
-                f"- `~` `{ch['section']}`: entropy `{ch['old_entropy']:.2f}` -> `{ch['new_entropy']:.2f}` "
+                f"- `~` {_code(ch['section'])}: entropy `{ch['old_entropy']:.2f}` -> `{ch['new_entropy']:.2f}` "
                 f"(`{ch['entropy_delta']:+.2f}`), raw_size `{ch['old_raw_size']:#x}` -> `{ch['new_raw_size']:#x}`"
             )
 
@@ -234,9 +262,9 @@ def render_diff_markdown(diff):
         lines.extend(["", "## IOC Changes", ""])
         for cat, d in diff["iocs"].items():
             for item in d.get("added", ()):
-                lines.append(f"- `+` [{cat}] `{item}`")
+                lines.append(f"- `+` [{cat}] {_code(item)}")
             for item in d.get("removed", ()):
-                lines.append(f"- `-` [{cat}] `{item}`")
+                lines.append(f"- `-` [{cat}] {_code(item)}")
 
     emit_list("Recovered Stack / XOR Strings", diff["recovered_strings"])
     emit_list(".NET P/Invokes", diff["dotnet"]["pinvokes"])

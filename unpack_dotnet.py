@@ -18,13 +18,14 @@ MAX_RESOURCE_OUT = 64 * 1024 * 1024
 MAX_RESOURCES = 128
 
 
-def _read_cstr(blob, base, idx, limit=256):
+def _read_cstr(blob, base, size, idx):
     start = base + idx
-    if start < base or start >= len(blob):
+    if not 0 <= idx < size:
         return ""
-    end = blob.find(b"\x00", start, min(len(blob), start + limit))
+    stop = min(base + size, start + 256)
+    end = blob.find(b"\x00", start, stop)
     if end == -1:
-        end = min(len(blob), start + limit)
+        end = stop
     return blob[start:end].decode("utf-8", "replace")
 
 
@@ -81,7 +82,7 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
     result = {
         "cli_rva": pe.cli_rva,
         "runtime_version": runtime_version,
-        "entry_point_token": ep_token,
+        ("native_entry_point_rva" if flags & 0x10 else "entry_point_token"): ep_token,
         "flags": flags,
         "streams": sorted(streams.keys()),
         "typedef_count": 0,
@@ -127,7 +128,6 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
         return result
 
     t_off, t_sz = table_stream
-    s_off, _ = str_stream
     if t_sz < 24:
         return result
     _, _, _, heap_sizes, _, valid_mask, _ = struct.unpack_from("<IBBBBQQ", image, t_off)
@@ -214,7 +214,7 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
         name_off = 8 + 4 + blob_sz
         for i in range(min(rc[0x23], 256)):
             nidx = _read_index(image, toffs[0x23] + i * rsz + name_off, str_sz)
-            name = _read_cstr(image, s_off, nidx)
+            name = _read_cstr(image, *str_stream, nidx)
             if name:
                 result["assembly_refs"].append(name)
 
@@ -223,7 +223,7 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
     if 0x1A in toffs:
         for i in range(min(rc[0x1A], 256)):
             nidx = _read_index(image, toffs[0x1A] + i * str_sz, str_sz)
-            mod_names[i + 1] = _read_cstr(image, s_off, nidx)
+            mod_names[i + 1] = _read_cstr(image, *str_stream, nidx)
     if 0x1C in toffs:
         rsz = row_sizes[0x1C]
         mf_sz = coded(1, (0x04, 0x06))
@@ -233,7 +233,7 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
             imp_nidx = _read_index(image, base_row + 2 + mf_sz, str_sz)
             scope = _read_index(image, base_row + 2 + mf_sz + str_sz, mod_idx_sz)
             dll = mod_names.get(scope, f"mod#{scope}")
-            fn = _read_cstr(image, s_off, imp_nidx)
+            fn = _read_cstr(image, *str_stream, imp_nidx)
             if fn:
                 result["pinvokes"].append(f"{dll}!{fn}")
 
@@ -255,7 +255,7 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
             r_offset, r_flags = struct.unpack_from("<II", image, row_off)
             nidx = _read_index(image, row_off + 8, str_sz)
             impl = _read_index(image, row_off + 8 + str_sz, imp_sz)
-            rname = _read_cstr(image, s_off, nidx)
+            rname = _read_cstr(image, *str_stream, nidx)
             entry = {"name": rname, "offset": r_offset, "flags": r_flags, "implementation": impl}
             result["manifest_resources"].append(entry)
 

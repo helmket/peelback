@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import platform
 import re
+import stat
 
 from unpack_formats import FormatError
 
@@ -62,13 +63,13 @@ def child_reports(report):
 
 def references(report):
     """Every file that a report says is there."""
-    yield from (item for item in _references(report) if item.get("retained") is not False)
+    if report.get("format") == "integrity-v1":
+        yield from report["artifacts"]
+    else:
+        yield from (item for item in _references(report) if item.get("retained") is not False)
 
 
 def _references(report):
-    if report.get("format") == "integrity-v1":
-        yield from report["artifacts"]
-        return
     for key in ("input", "analysis_image", "rebuilt_pe", "section_map", "final_result"):
         item = report.get(key)
         if item and item.get("path") and (key != "input" or item.get("sha256")):
@@ -118,7 +119,12 @@ def check_file(root, item, seen):
     parts = relative.split("/")
     if any(p in ("", ".", "..") or ":" in p for p in parts):
         raise ValueError("invalid relative path")
-    path = root.joinpath(*parts).resolve(strict=True)
+    path = root
+    for part in parts:
+        path /= part
+        if stat.S_ISLNK(path.lstat().st_mode):
+            raise ValueError("symbolic link in output folder")
+    path = path.resolve(strict=True)
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("not a file inside the output folder")
     expected = item["sha256"]
@@ -173,10 +179,12 @@ def verify(target):
     target = target.resolve()
     if target.is_dir():
         index = target / "integrity.json"
-        target = index if index.exists() else target / "report.json"
+        target = index if index.exists() or index.is_symlink() else target / "report.json"
+        if target.is_symlink():
+            raise FormatError("The verification report is a symbolic link")
     if not target.is_file() or target.stat().st_size > 128 * 1024 * 1024:
         raise FormatError("Expected a report or integrity index up to 128 MiB")
-    errors, seen = [], {}
+    errors, extra, seen = [], [], {}
     matched = 0
     try:
         report = json.loads(target.read_text(encoding="utf-8-sig"))
@@ -187,8 +195,14 @@ def verify(target):
                 errors.append({"path": item.get("path"), "error": str(exc)})
             else:
                 matched += 1
+        if report.get("format") == "integrity-v1":
+            indexed = {item["path"] for item in report["artifacts"]}
+            for path in target.parent.rglob("*"):
+                relative = path.relative_to(target.parent).as_posix()
+                if path != target and relative not in indexed and (path.is_symlink() or path.is_file()):
+                    extra.append(relative)
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
         raise FormatError(f"Invalid verification report: {exc}") from exc
     if not matched and not errors:
         raise FormatError("No local artifact hashes to verify in this report")
-    return {"report": target.name, "matched": matched, "errors": errors}
+    return {"report": target.name, "matched": matched, "errors": errors, "not_indexed": sorted(extra)}

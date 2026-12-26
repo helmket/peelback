@@ -260,6 +260,11 @@ def _integrity_notice(mismatches):
     return result
 
 
+def _cut(value, limit=500):
+    value = clean_text(value)
+    return value[:limit] + ("..." if len(value) > limit else "")
+
+
 def _add_list(result, key, items, limit=20):
     if items:
         result[key] = items[:limit]
@@ -273,7 +278,7 @@ def _summary(folder, stage, files, mismatches, password=""):
     report = _json(stage, "report.json", files["report.json"])
     result = {key: report[key] for key in ("status", "format", "error", "still_packed", "rebuild_incomplete",
                                            "rebuild_omitted", "transport_limited") if report.get(key)}
-    _add_list(result, "reservations", [clean_text(item)[:500] for item in reservations(report)])
+    _add_list(result, "reservations", [_cut(item) for item in reservations(report)])
     layers = report.get("layers") or []
     layer_keys = ("id", "parent", "name", "origin", "format", "run", "path", "pe_report", "status", "reason",
                   "launch_uncertain", "retained", "still_packed", "depth_limit", "not_emulated", "emulator_stopped")
@@ -295,7 +300,7 @@ def _summary(folder, stage, files, mismatches, password=""):
     elif final.get("path") and final.get("retained", True):
         return _integrity_notice([final["path"]])
     if note := report.get("final_result_note"):
-        result["final_result_note"] = clean_text(note)[:500]
+        result["final_result_note"] = _cut(note)
     warnings, packers, seen = [], {}, {}
     analyzed = final.get("analysis_layer", final.get("layer", final.get("id")))
     program = next((item["pe_report"] for item in layers if item["id"] == analyzed and item.get("pe_report")), "report.json")
@@ -306,21 +311,22 @@ def _summary(folder, stage, files, mismatches, password=""):
         doc = report if path == "report.json" else _json(stage, path, files[path])
         warnings.extend(doc.get("warnings") or [])
         if path == program and doc.get("about"):
-            result["about"] = [clean_text(sentence)[:500] for sentence in doc["about"]["text"]]
+            result["about"] = [_cut(sentence) for sentence in doc["about"]["text"]]
             # What it links to, which does not prove that it does any of it.
             _add_list(result, "can", [ability["can"] for area in doc.get("capabilities", ()) for ability in area["abilities"]], 40)
         packers.update((item["family"], None) for item in doc.get("packer_candidates", ()) if item.get("family"))
         if doc.get("format") == "upx":
             packers["UPX"] = None
         for action in doc.get("actions") or ():
-            seen.setdefault(action["what"], {})[clean_text(action["detail"])[:1000]] = None
+            seen.setdefault(action["what"], {})[clean_text(action["detail"])] = None
     _add_list(result, "packers", list(packers))
     behavior = {}
     for what, details in seen.items():  # In the words of the results page.
         _add_list(behavior, what, list(details))
+        behavior[what] = [_cut(detail, 1000) for detail in behavior[what]]
     if behavior:
         result["behavior"] = behavior
-    _add_list(result, "warnings", [clean_text(item[:500]) + ("..." if len(item) > 500 else "") for item in warnings])
+    _add_list(result, "warnings", [_cut(item) for item in warnings])
     locks = {item.get("locked") for item in layers}
     if "password" in locks:
         result["password_needed"] = (("The password did not open everything. " if password else "Encrypted contents were not opened. ")
@@ -533,18 +539,31 @@ def read_file(arguments):
             content, offset, count = _text_page(stream, size, offset, length)
         else:
             stream.seek(min(offset, size))
-            data = stream.read(length)
-            content, count = data.hex() if view == "hex" else [], len(data)
+            # Strings are read past the page, so that one that starts in it is not cut at its end.
+            data = stream.read(length + (16384 if view == "strings" else 0))
+            content, count = data.hex() if view == "hex" else [], min(length, len(data))
+        stream.seek(0)
+        digest = hashlib.sha256()
+        for block in _chunks(stream, size):
+            digest.update(block)
+    if path in _integrity(folder, {path: {"size": size, "sha256": digest.hexdigest()}}):
+        failed = _integrity_notice([path])
+    else:
+        failed = {}
+    if view == "strings":
+        found = [hit for hit in _strings(data, offset) if hit["offset"] < offset + count]
+        if found:  # The next page starts after the last one.
+            last = found[-1]
+            count = max(count, last["offset"] - offset + len(last["text"].encode(last["encoding"], "surrogatepass")))
     result = {"path": path, "offset": offset, "length": count, "view": view, "content": content}
     if 0 < count < size - offset:
         result["next_offset"] = offset + count
     if view == "strings":
-        found = _strings(data, offset)
         if len(found) > 128:  # The next page starts at the first string that does not fit in this one.
             result.update(content=found[:128], length=found[128]["offset"] - offset, next_offset=found[128]["offset"])
         else:
             result["content"] = found
-    return result
+    return {**result, **failed}
 
 
 def status(_arguments):

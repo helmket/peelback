@@ -1,9 +1,11 @@
 import struct
+import tempfile
 import unittest
+from pathlib import Path
 
 from unpack import PE
 from unpack_describe import about, actions, capabilities, contents, plain_name
-from unpack_triage import render_summary_markdown
+from unpack_triage import export_re_scripts, render_summary_markdown
 
 from tests.test_recovery import CODE, DATA, build_pe
 
@@ -31,6 +33,39 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(can("TerminateProcess"), [])  # Every program that Visual C++ builds has it.
         self.assertEqual(can("TerminateProcess", "OpenProcess"), ["end other programs"])
         self.assertEqual(can("IsDebuggerPresent"), [])
+        self.assertEqual(can("VirtualAllocEx"), [])
+
+    def test_dll_export_summary_does_not_use_the_named_count_as_the_total(self):
+        report = {"format": "pe", "backends": [{"backend": "unicorn", "status": "completed", "exports_run": 1}],
+                  "exports": {"exports": [{"name": "Run", "ordinal": 1, "rva": 0x1000}], "total_functions": 7}}
+        summary = render_summary_markdown(report)
+        self.assertIn("Peelback called 1 exported function.", summary)
+        report["backends"][0]["exports_total"] = 7
+        self.assertIn("Peelback called 1 of the 7 functions this library exports.", render_summary_markdown(report))
+
+    def test_settled_run_need_not_have_released_a_payload(self):
+        report = {"format": "pe", "backends": [{"backend": "unicorn", "status": "completed", "ended": "settled"}]}
+        self.assertIn("released a payload or seemed to reach its original code", render_summary_markdown(report))
+
+    def test_certificate_dates_belong_to_the_named_signer(self):
+        report = {"format": "pe", "authenticode": {"signer_cn": "Publisher", "certificates": [
+            {"cn": "Issuer", "not_before": "2020", "not_after": "2040"},
+            {"cn": "Publisher", "not_before": "2025", "not_after": "2026"}]}}
+        self.assertIn("`Publisher` (2025 through 2026)", render_summary_markdown(report))
+
+    def test_annotations_do_not_name_an_unobserved_entry_as_recovered(self):
+        report = {"image": {"image_base": 0x400000, "entry_rva": 0x1000},
+                  "analysis_image": {"origin": "unicorn", "entry_rva": 0x1000}, "rebuild_incomplete": True}
+        with tempfile.TemporaryDirectory() as folder:
+            stage = Path(folder)
+            for item in export_re_scripts(stage, report):
+                script = (stage / item["path"]).read_text()
+                self.assertIn("OEP_VA = 0x0", script)
+                self.assertIn("Input Entry Point (RVA 0x1000)", script)
+
+    def test_custom_resource_types_are_not_called_rcdata(self):
+        report = {"format": "pe", "resources": {"rcdata": [{"id": "7", "type": "CUSTOM", "format": "zip", "size": 64}]}}
+        self.assertIn("Custom resource blobs (1)", render_summary_markdown(report))
 
     def test_names_lose_only_what_marks_a_variant(self):
         self.assertEqual([plain_name(name) for name in ("CreateFileW", "NtCreateFile", "ZwClose", "RegOpenKeyExA", "GetDC", "NtlmHash")],

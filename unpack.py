@@ -690,21 +690,11 @@ def mapped_file_view(data, pe):
     opt = nt + 24
     optional_size = struct.unpack_from("<H", view, nt + 20)[0]
     table = opt + optional_size
-    clear_mapped_certificate(view)
+    unpack_triage.clear_mapped_certificate(view)
     for index, section in enumerate(pe.sections):
         size = section.virtual_size or section.raw_size
         struct.pack_into("<II", view, table + index * 40 + 16, size, section.rva if size else 0)
     return view
-
-
-def clear_mapped_certificate(view):
-    # The Authenticode directory uses file offsets from the original file.
-    nt = struct.unpack_from("<I", view, 0x3C)[0]
-    opt = nt + 24
-    optional_size = struct.unpack_from("<H", view, nt + 20)[0]
-    directory = 112 if struct.unpack_from("<H", view, opt)[0] == 0x20B else 96
-    if optional_size >= directory + 40:
-        struct.pack_into("<II", view, opt + directory + 32, 0, 0)
 
 
 def run_vmp_backend(data, input_name, original, digest, opts, stage, record, import_dir):
@@ -727,7 +717,7 @@ def run_vmp_backend(data, input_name, original, digest, opts, stage, record, imp
     if original.certificate_size:
         PE.parse(image, mapped=True)
         image = bytearray(image)
-        clear_mapped_certificate(image)
+        unpack_triage.clear_mapped_certificate(image)
     pe = PE.parse(image)
     try:
         metadata = dict(line.split("=", 1) for line in meta_path.read_text().splitlines() if "=" in line)
@@ -1128,6 +1118,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                       "rebuilt_iat_entries", "rebuilt_iat_dlls", "dumped_payloads", "lost_payloads", "behavior", "restarts"):
                 if u_extra.get(k):
                     uni_record[k] = u_extra[k]
+            if "exports_run" in uni_record:
+                uni_record["exports_total"] = unpack_triage.exports_to_run(data, original)[1]
             uni_dumped_payloads, started_files = u_extra.get("dumped_payloads") or [], u_extra.get("started_files") or []
             source_overlay = u_extra.get("source_overlay")
             if source_overlay is not None:
@@ -1208,7 +1200,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         if original.certificate_size:
             end = max([original.headers_size] + [s.raw_offset + s.raw_size for s in original.sections if s.raw_size])
             prefix = bytearray(data[:end])
-            clear_mapped_certificate(prefix)
+            unpack_triage.clear_mapped_certificate(prefix)
             overlay_data = bytes(prefix) + appended
             overlay_pe = PE.parse(overlay_data)
         else:
@@ -1258,7 +1250,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 rebuilt_file = save_rebuilt(output, rebuilt_bytes, appended, warnings)
                 if rebuilt_file:
                     report["rebuilt_pe"] = rebuilt_file
-                    if unicorn_recovered and not uni_record.get("oep_reason"):
+                    if unicorn_recovered and u_oep is None:
                         rebuilt_file["entry_unknown"] = True
                 else:
                     report["rebuild_omitted"] = True
@@ -1458,9 +1450,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     embedded_at = set()
     budget = unpack_decode.Budget(min(max(4 * len(data), MIN_SEARCH), MAX_SEARCH))
     for embedded, blob, item in chain(pe_candidates(regions, keys, budget), encoded_candidates(regions, budget)):
-        if (item["rva"], item["source"]) in embedded_at:
+        location = item["rva"], item["source"], item["source_offset"]
+        if location in embedded_at:
             continue
-        embedded_at.add((item["rva"], item["source"]))
+        embedded_at.add(location)
         if len(report["embedded_pe"]) >= MAX_CANDIDATES:
             warnings.append("Embedded PE candidate limit reached")
             break
@@ -1539,8 +1532,13 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         report["yara"] = yara_res
         if yara_res.get("matches"):
             report["yara_matches"] = yara_res["matches"]
-        if yara_res.get("status") == "skipped" and opts.yara:
+        if yara_res["status"] == "failed":
+            warnings.append(f"YARA scan failed: {yara_res['error']}")
+        elif yara_res["status"] == "skipped" and opts.yara:
             warnings.append(yara_res["reason"])
+        elif skipped := yara_res.get("targets_skipped"):
+            warnings.append(f"The YARA rules did not cover {skipped} part{'s' if skipped != 1 else ''} of this file because of size "
+                            "and number limits.")
 
     if found is not None:
         # Complete files come first: the same payload carved out of a section or out of memory is a lesser copy.
@@ -1658,13 +1656,14 @@ class LayerWalker:
         self.layers = []
         self.warnings = []
         self.seen = {}
-        self.starts = {}  # The ways in which each PE has been analyzed, by digest.
+        self.starts = {}  # Analysis by digest, input format and launch state.
         self.remaining = MAX_INPUT
         room = opts.max_output * 1024 * 1024
         self.output_left = room - min(REPORT_ROOM, room // 8)
         self.files_left = MAX_OUTPUT_FILES - len(REPORT_FILES) - 2  # Session and integrity index.
         self.known = {}  # The payloads of each layer. A program that was unpacked from it may give them again.
         self.lost = {}  # By layer: digest and evidence of what a limit left out, which the final result must weigh.
+        self.depth_limited = set()  # Includes ancestors of a layer stopped by the depth limit.
         self.seen_later = {}  # By layer: what its unpacked program did when it was opened again without a layer of its own.
         self.final_note = None
         self.passed_over = 0
@@ -1726,7 +1725,7 @@ class LayerWalker:
                 changed = True
         elif payloads and any(item.has_launch() or identify(item.data, self.opts) not in FINAL_FORMATS
                               for item in payloads):
-            entry["depth_limit"] = True
+            self.limit_depth(entry)
             self.warnings.append(f"Nesting depth limit reached inside {name}")
         if later := self.seen_later.pop(entry["id"], None):
             report["actions"] = list({tuple(item.values()): item for item in (*report.get("actions", ()), *later)}.values())
@@ -1760,6 +1759,13 @@ class LayerWalker:
     def lose(self, layer, digest=None, run=None, uncertain=False):
         """Note that something of a layer was left out. Without digest, members of an archive or a like."""
         self.lost.setdefault(layer, []).append((digest, (RUN_RANK[run], bool(uncertain))))
+
+    def limit_depth(self, entry):
+        entry["depth_limit"] = True
+        layer = entry["id"]
+        while layer is not None and layer not in self.depth_limited:
+            self.depth_limited.add(layer)
+            layer = self.layers[layer]["parent"]
 
     def follow(self, payloads, parent):
         """Visit the payloads of one executable, leaving out weaker copies of the same program."""
@@ -1893,8 +1899,9 @@ class LayerWalker:
                 del self.seen[digest]
             else:
                 self.seen[digest] = prior
-        if digest in self.starts:
-            self.starts[digest] = {state: item for state, item in self.starts[digest].items() if item is not entry}
+        for analyzed in self.starts.get(digest, {}).values():
+            for state in [state for state, item in analyzed.items() if item is entry]:
+                del analyzed[state]
         if lost := self.lost.pop(entry["id"], None):
             self.lost.setdefault(entry["parent"], []).extend(lost)
         if entry.get("path", "").startswith(f"layers/{entry['id']:04d}-"):
@@ -1958,10 +1965,10 @@ class LayerWalker:
         self.passed_over = budget.passed_over
         full = bool(budget.limit)
         disk = {path.casefold(): Start.archive_file(path, blob) for _, blob, (_, path) in budget.kept if path}
-        # Reserve the programs' layers before opening any of their contents or visiting the other members.
+        # Give programs first claim on layers, and reserve siblings' layers before opening their contents.
         budget.kept.sort(key=lambda member: not member[0])
         for programs, siblings in groupby(budget.kept, key=lambda member: member[0]):
-            pending = [] if programs else None
+            pending = []
             for _, blob, (name, path) in siblings:
                 if len(self.layers) >= MAX_LAYER_FILES or self.files_left <= 0:
                     full = True
@@ -1972,7 +1979,7 @@ class LayerWalker:
                 member_only = kind == "dotnet-bundle" and not (self.opts.recursive and managed_entry(blob))
                 start = Start.archive_member(blob, path, disk) if self.opts.recursive and programs and not member_only else None
                 self.visit(blob, name, parent, depth, member_only=member_only, start=start, pending=pending)
-            for child in pending or ():
+            for child in pending:
                 self.open_child_layer(*child)
         if full:
             self.warnings.append("Archive extraction reached the layer-count or output limit.")
@@ -2030,17 +2037,22 @@ class LayerWalker:
         archive_member = parent is not None and (self.layers[parent]["format"] in ARCHIVE_FORMATS or
                                                  origin in ("file in the PyInstaller archive", "file in the ASAR archive"))
         states = [way.state() for way in (start, *start.others)] if start and (start.launch.run or archive_member) else [None]
-        analyzed = self.starts.setdefault(digest, {})
+        analyzed = self.starts.setdefault(digest, {}).setdefault(kind, {})
         reused = next((analyzed[state] for state in states if state in analyzed), None)
         program = not member_only and kind in ("pe", "upx")
         start_limit = program and len(analyzed) >= MAX_STARTS
         use_prior = not program or start_limit
-        if prior is not None and (use_prior or states == [None] and analyzed):
-            reused = reused or next(iter(analyzed.values()), prior)
-        if reused is not None and not member_only and reused.get("depth_limit") and depth < reused["depth"]:
+        if use_prior or states == [None]:
+            reused = reused or next(iter(analyzed.values()), None)
+        if reused is None and member_only and prior is not None and prior["format"] == kind:
+            reused = prior
+        if (reused is not None and not member_only and depth < reused["depth"] and
+                (reused.get("depth_limit") or reused["id"] in self.depth_limited)):
             reused = None  # Open it again when there is room to follow what came out of it.
         if reused is not None and (use_prior or all(state is None or state in analyzed for state in states)):
             entry.update(status="duplicate", duplicate_of=reused["id"])
+            if not member_only and reused["id"] in self.depth_limited:
+                self.limit_depth(entry)
             if start_limit and any(state is not None and state not in analyzed for state in states):
                 entry["reason"] = "Reused an earlier analysis because the launch-context limit was reached"
                 self.warnings.append(f"{name}: {entry['reason']}")
@@ -2090,7 +2102,7 @@ class LayerWalker:
             self.analyze_pe(entry, data, name, start)
             return
 
-        limit = min(self.remaining, self.output_left, MAX_MEMBER)
+        limit = max(0, min(self.remaining, self.output_left, MAX_MEMBER))
         automatic = None
         if kind == "unknown":
             automatic = auto_hex(data, limit)
@@ -2107,9 +2119,8 @@ class LayerWalker:
             elif kind == "unknown":
                 entry.update(status="unsupported", reason="No supported format signature")
             return
-        if depth >= self.opts.max_depth or limit <= 0:
-            if depth >= self.opts.max_depth:
-                entry["depth_limit"] = True
+        if depth >= self.opts.max_depth:
+            self.limit_depth(entry)
             entry.update(status="partial", reason="Depth or decoded-byte limit reached")
             return
 
@@ -2213,6 +2224,7 @@ class LayerWalker:
                 if layer["format"] == "dotnet-bundle":
                     branches = [item for item in branches if "pe_report" in original(item) or
                                 original(item).get("reason") == NOT_ANALYZED]
+                    inside = branches
                 programs = set().union(*map(contains_program, branches))
                 following = inside[0] if len(inside) == 1 else branches[0] if len(programs) == 1 else None
                 if following is None and branches:
@@ -2360,7 +2372,7 @@ def analyze(data, path, kind, forced, opts, stage, password, *, used=0):
              "sha256": sha256(data).hexdigest()}
     walker.layers.append(entry)
     walker.seen[entry["sha256"]] = entry
-    walker.starts[entry["sha256"]] = {None: entry}
+    walker.starts[entry["sha256"]] = {"pe": {None: entry}}
     unread = {"format": "pe", "input": {key: entry[key] for key in ("name", "size", "sha256")}, "warnings": walker.warnings}
     try:
         report = walker.visit_pe(entry, data, path, stage, nested=False)
@@ -2623,6 +2635,8 @@ def main():
         except (FormatError, OSError, RuntimeError) as exc:
             parser.error(str(exc))
         print(json.dumps(result, indent=2))
+        if result["not_indexed"]:
+            print("Warning: the folder also holds files that Peelback did not write", file=sys.stderr)
         return int(bool(result["errors"]))
     if opts.output is None:
         parser.error("the following arguments are required: -o/--output")
@@ -2709,7 +2723,7 @@ def main():
             else:
                 mode = "diff"
                 diff_obj = unpack_diff.diff_reports(*opts.diff)
-                inputs = [unpack_integrity.file_digest(Path(diff_obj[key]["report"])) for key in ("old", "new")]
+                inputs = [diff_obj[key]["report_sha256"] for key in ("old", "new")]
                 markdown = unpack_diff.render_diff_markdown(diff_obj)
                 print(f"diff: identical_sha256={diff_obj['identical_sha256']}")
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -2738,6 +2752,11 @@ def main():
                 batch_warnings.append(f"Batch input limit reached ({MAX_BATCH_FILES} files)")
                 files = files[:MAX_BATCH_FILES]
             if replay is not None:
+                saved = replay.get("inputs")
+                if not isinstance(saved, list) or any(not isinstance(item, dict) or not item.get("sha256") for item in saved):
+                    raise FormatError("Cannot replay a batch without a saved SHA-256 for every input file")
+                if any(p.stat().st_size > MAX_INPUT for p in files):
+                    raise FormatError("Cannot replay a batch with an input over the size limit")
                 expected = [{"name": p.relative_to(opts.input).as_posix(),
                              "sha256": unpack_integrity.file_digest(p)} for p in files]
                 unpack_session.check_inputs(replay, "batch", expected)

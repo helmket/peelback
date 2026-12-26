@@ -62,9 +62,34 @@ MAX_NOTES = 32
 HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 
 
+def zip_end(data):
+    """Find the end record, even when its signature also appears in the comment."""
+    minimum = max(0, len(data) - 65564)
+    last = end = data.rfind(b"PK\x05\x06", minimum)
+    while end >= minimum:
+        if end + 22 <= len(data):
+            stop = end + 22 + int.from_bytes(data[end + 20:end + 22], "little")
+            if 0 <= len(data) - stop <= 7 and not data[stop:].strip(b"\0"):
+                return end
+        end = data.rfind(b"PK\x05\x06", minimum, end)
+    return last  # zipfile can still recover a ZIP with a truncated comment.
+
+
+def zip_stream(data, end, stop=None):
+    # zipfile otherwise takes a signature in the comment for the end record.
+    stop = len(data) if stop is None else stop
+    if 0 <= end <= stop - 22:
+        declared_stop = end + 22 + int.from_bytes(data[end + 20:end + 22], "little")
+        if 0 < stop - declared_stop <= 7 and not data[declared_stop:stop].strip(b"\0"):
+            stop = declared_stop
+        if data.find(b"PK\x05\x06", end + 4, stop) >= 0:
+            stop = end + 22
+    return io.BytesIO(data[:stop])
+
+
 def zip_start(data):
     """Locate a ZIP by its directory and referenced local headers."""
-    end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65564))
+    end = zip_end(data)
     if end < 0 or end + 22 > len(data):
         return None
     stop = end + 22 + int.from_bytes(data[end+20:end+22], "little")
@@ -87,7 +112,7 @@ def zip_start(data):
                 if length:
                     minimum = max(minimum, start + length)
     try:
-        with zipfile.ZipFile(io.BytesIO(data[:stop])) as archive:
+        with zipfile.ZipFile(zip_stream(data, end, stop)) as archive:
             entries = archive.infolist()
             if not entries or any(entry.header_offset < minimum or
                                   not data.startswith(b"PK\x03\x04", entry.header_offset) for entry in entries):
@@ -295,6 +320,8 @@ def decode_stream(data, kind, limit):
             raise FormatError("Missing gzexe header or gzip member")
         data, kind = data[start:], "gzip"
     if kind == "gzip":
+        if not data:
+            raise FormatError("Missing gzip header")
         with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
             return bounded_read(archive, limit)
     if kind == "zstd":
@@ -570,18 +597,23 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
             if data[archive.offset:archive.offset + 512] != bytes(512):
                 warnings.skip("The TAR archive ends early or is damaged. Later members may be missing.")
     elif kind == "zip":
+        end = zip_end(data)
         try:
-            archive = zipfile.ZipFile(io.BytesIO(data))
+            archive = zipfile.ZipFile(zip_stream(data, end))
         except ZIP_ERRORS as exc:
             raise FormatError(f"Damaged ZIP directory: {exc}") from exc
         with archive:
-            end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
             if end >= 0 and end + 22 + int.from_bytes(data[end + 20:end + 22], "little") > len(data):
                 warnings.append("The ZIP archive comment is truncated.")
+            if 0 <= end <= len(data) - 22 and not data.startswith(b"PK\x06\x07", max(0, end - 20)):
+                disk, directory_disk, count, total = struct.unpack_from("<4H", data, end + 4)
+                if disk or directory_disk or count != total:  # Malware also sets these in a whole archive.
+                    warnings.skip("This ZIP says it is one part of a split archive. Files in the other parts are missing.")
             for member in archive.infolist():
                 file_type = stat.S_IFMT(member.external_attr >> 16)
                 name = member.orig_filename
-                if name.endswith("/") or file_type not in (0, stat.S_IFREG):
+                if name.endswith("/") or file_type not in (0, stat.S_IFREG) or (
+                        member.external_attr & 0x10 and not member.file_size):
                     continue
                 if not name or "\0" in name:
                     warnings.append(f"ZIP member has an invalid name: {name!r}")
@@ -591,7 +623,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                     continue
                 if member.compress_type == 99:  # Python does not read AES encryption.
                     if find_libarchive(archive_library) is None:
-                        warnings.skip(f"Skipped ZIP member {name[:200]}: AES encryption requires libarchive")
+                        warnings.skip(f"Skipped ZIP member {name[:200]}: AES encryption requires libarchive", "unsupported")
                         continue
                     try:
                         for _, contents in libarchive_members(zip_of_one(data, member), kind, limit, password, warnings,
@@ -756,10 +788,12 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, l
             require_ok(result)
             raw = utf8_name and utf8_name(entry) or entry_name(entry) or b"member"
             name = label or raw.decode("utf-8", "replace")
-            if entry_type(entry) != stat.S_IFREG or hardlink(entry) is not None:
+            size = entry_size(entry)
+            # Newc CPIO can put the group's bytes on its last hardlink header.
+            if entry_type(entry) != stat.S_IFREG or hardlink(entry) is not None and (kind != "cpio" or size <= 0):
                 require_ok(skip(reader))
                 continue
-            if entry_size(entry) > limit:
+            if size > limit:
                 warnings.skip(f"Skipped {kind} member over output limit: {name}")
                 require_ok(skip(reader))
                 continue

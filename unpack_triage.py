@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import unicodedata
+from xml.etree import ElementTree
 import zlib
 
 from unpack_formats import BUNDLE_SIGNATURE, detect_format, find_archive, installer_format, pyinstaller_cookie
@@ -38,7 +39,7 @@ REG_WIDE_RE = re.compile(
     rb"H\x00K\x00L\x00M\x00\\\x00|H\x00K\x00C\x00U\x00\\\x00)"
     rb"(?:[\\A-Za-z0-9_.{}\- ]\x00){4,120}"
 )
-PDB_RE = re.compile(rb"RSDS.{16}([^\x00]{4,200}\.pdb)", re.DOTALL)
+PDB_RE = re.compile(rb"RSDS.{20}([^\x00]{4,200}\.pdb)\x00", re.DOTALL | re.IGNORECASE)
 
 NOISY_URL_DOMAINS = (
     "schemas.microsoft.com", "www.w3.org", "schemas.xmlsoap.org", "purl.org",
@@ -310,7 +311,11 @@ def _without_curve_tables(blob):
     while position >= 0:
         # OpenSSL stores 37 tables of 64 points, Go 43 tables of 32. The 33rd point tells them apart.
         size = {P256_POINT_33: 37 * 64 * 64, P256_POINT_64: 43 * 32 * 64}.get(blob[position + 2048:position + 2056], 0)
-        blob = blob[:position] + bytes(min(size, len(blob) - position)) + blob[position + size:]
+        if size:
+            if isinstance(blob, bytes):
+                blob = bytearray(blob)
+            size = min(size, len(blob) - position)
+            blob[position:position + size] = bytes(size)
         position = blob.find(P256_POINTS, position + 1)
     return blob
 
@@ -688,9 +693,9 @@ def parse_pe_imports(data, pe):
             if not val:
                 break
             if val & ord_flag:
-                fn = f"Ordinal#{val & 0xFFFF}"
+                fn = f"Ordinal#{val & 0xFFFF}" if not val & ~(ord_flag | 0xFFFF) else ""
             else:
-                h_off = pe.file_offset(val & 0x7FFFFFFF, 3)
+                h_off = pe.file_offset(val, 3) if val < 0x80000000 else None
                 if h_off is None:
                     fn = ""
                 else:
@@ -748,10 +753,10 @@ def parse_delay_imports(data, pe):
             if not val:
                 break
             if val & ord_flag:
-                fn = f"Ordinal#{val & 0xFFFF}"
+                fn = f"Ordinal#{val & 0xFFFF}" if not val & ~(ord_flag | 0xFFFF) else ""
             else:
-                hint_rva = (val & 0x7FFFFFFF) if (attrs & 1) else (val - pe.image_base)
-                h_off = pe.file_offset(hint_rva, 3) if hint_rva >= 0 else None
+                hint_rva = val if attrs & 1 else val - pe.image_base
+                h_off = pe.file_offset(hint_rva, 3) if 0 <= hint_rva < 0x80000000 else None
                 fn = data[h_off + 2:h_off + 514].split(b"\x00", 1)[0].decode("ascii", "ignore") if h_off is not None else ""
             if fn and fn not in seen:
                 seen.add(fn)
@@ -849,9 +854,9 @@ def _pe32_plus(data):
 
 def tls_directory(data, pe):
     """The addresses in the TLS directory: start and end of the template, index, callbacks, size of the zero fill."""
-    rva, size = _pe_data_directory(data, pe, 9)
+    rva, _ = _pe_data_directory(data, pe, 9)  # Windows ignores the size.
     is_64 = _pe32_plus(data)
-    offset = pe.file_offset(rva, 40 if is_64 else 24) if rva and size >= 24 else None
+    offset = pe.file_offset(rva, 40 if is_64 else 24) if rva else None
     return struct.unpack_from("<4QI" if is_64 else "<5I", data, offset) if offset is not None else (0,) * 5
 
 
@@ -1072,16 +1077,19 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES, save=None
     rcdata_bytes = 0
     left_out = set()
 
-    for type_id, item_id, _, blob in resource_items(data, pe, left_out):
+    for type_id, item_id, language, blob in resource_items(data, pe, left_out):
         if type_id == 24 and manifest_info is None:
-            text = blob.decode("utf-8-sig", "ignore")
-            if "\x00" in text[:64]:
-                text = blob.decode("utf-16le", "ignore")
-            lvl_m = re.search(r'level\s*=\s*["\']([^"\']+)["\']', text)
-            ui_m = re.search(r'uiAccess\s*=\s*["\']([^"\']+)["\']', text)
+            execution = {}
+            if len(blob) <= 1024 * 1024 and b"<!DOCTYPE" not in blob.replace(b"\0", b""):
+                try:
+                    root = ElementTree.fromstring(blob)
+                    execution = next((tag.attrib for tag in root.iter()
+                                      if str(tag.tag).rpartition("}")[2] == "requestedExecutionLevel"), {})
+                except (ElementTree.ParseError, LookupError, ValueError):
+                    pass
             manifest_info = {
-                "uac_level": lvl_m.group(1) if lvl_m else None,
-                "ui_access": ui_m.group(1) if ui_m else None,
+                "uac_level": execution.get("level"),
+                "ui_access": execution.get("uiAccess"),
                 "size": len(blob),
             }
             if save is not None:
@@ -1098,6 +1106,7 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES, save=None
             safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(item_id))[:48] or "blob"
             rec = {
                 "id": str(item_id), "type": "RT_RCDATA" if type_id == 10 else str(type_id),
+                "language": language,
                 "size": len(blob),
                 "sha256": sha256(blob).hexdigest(),
                 "format": detect_format(blob),
@@ -1481,6 +1490,16 @@ def extract_iocs(regions, xor_keys=()):
     }
 
 
+def clear_mapped_certificate(view):
+    # The Authenticode directory uses file offsets from the original file.
+    nt = struct.unpack_from("<I", view, 0x3C)[0]
+    opt = nt + 24
+    optional_size = struct.unpack_from("<H", view, nt + 20)[0]
+    directory = 112 if struct.unpack_from("<H", view, opt)[0] == 0x20B else 96
+    if optional_size >= directory + 40:
+        struct.pack_into("<II", view, opt + directory + 32, 0, 0)
+
+
 def rebuild_pe_image(mapped_bytes, pe, oep_rva=None):
     """Align a mapped PE memory dump so PointerToRawData == VirtualAddress for IDA/Ghidra."""
     buf = bytearray(mapped_bytes)
@@ -1495,8 +1514,10 @@ def rebuild_pe_image(mapped_bytes, pe, oep_rva=None):
     if oep_rva is not None and 0 < oep_rva < len(buf):
         struct.pack_into("<I", buf, opt + 16, oep_rva)
     sec_align = struct.unpack_from("<I", buf, opt + 32)[0]
-    struct.pack_into("<I", buf, opt + 36, sec_align)  # FileAlignment = SectionAlignment
+    if 0 < sec_align <= 0x10000:
+        struct.pack_into("<I", buf, opt + 36, sec_align)
     struct.pack_into("<I", buf, opt + 64, 0)          # Clear CheckSum
+    clear_mapped_certificate(buf)
 
     for idx in range(count):
         off = sec_table + idx * 40
@@ -1516,12 +1537,17 @@ def export_re_scripts(stage, report, save=None):
     image = report.get("image") or {}
     base = image.get("image_base", 0x140000000)
     analysis = report.get("analysis_image") or {}
-    unknown = (report.get("rebuilt_pe") or {}).get("entry_unknown")
-    oep_rva = 0 if unknown else analysis.get("entry_rva") or image.get("entry_rva") or 0
+    unknown = ((report.get("rebuilt_pe") or {}).get("entry_unknown") or
+               analysis.get("origin") == "unicorn" and not any(
+                   item["backend"] == "unicorn" and item.get("oep_rva") is not None for item in report.get("backends", ())))
+    oep_rva = analysis.get("entry_rva") if not unknown and analysis.get("origin") in ("unicorn", "vmpunpack") else None
+    oep_va = base + oep_rva if oep_rva else 0
 
     comments = []
-    if oep_rva:
-        comments.append((base + oep_rva, f"Recovered Entry Point (OEP RVA {oep_rva:#x})"))
+    if oep_va:
+        comments.append((oep_va, f"Recovered Entry Point (OEP RVA {oep_rva:#x})"))
+    elif rva := image.get("entry_rva"):
+        comments.append((base + rva, f"Input Entry Point (RVA {rva:#x})"))
     for item in report.get("embedded_pe", ()):
         rva = item.get("rva")
         if rva is not None:
@@ -1554,8 +1580,8 @@ def export_re_scripts(stage, report, save=None):
         "import ida_bytes, ida_name, ida_auto",
         "",
         f"IMAGE_BASE = {base:#x}",
-        f"OEP_VA = {base + oep_rva:#x}",
-        "if OEP_VA != IMAGE_BASE:",
+        f"OEP_VA = {oep_va:#x}",
+        "if OEP_VA:",
         "    ida_name.set_name(OEP_VA, 'recovered_OEP', ida_name.SN_NOWARN)",
         "",
         f"COMMENTS = {json.dumps(comments, indent=2)}",
@@ -1570,7 +1596,7 @@ def export_re_scripts(stage, report, save=None):
         "from ghidra.program.model.listing import CodeUnit",
         "from ghidra.program.model.symbol import SourceType",
         "",
-        f"OEP_VA = {base + oep_rva:#x}",
+        f"OEP_VA = {oep_va:#x}",
         f"COMMENTS = {json.dumps(comments, indent=2)}",
         "addr_factory = currentProgram.getAddressFactory().getDefaultAddressSpace()",
         "listing = currentProgram.getListing()",
@@ -1691,7 +1717,8 @@ def reservations(report):
     if not final and not rebuilt:
         code = unicorn.get("exit_code")
         ended = {"time": "The program was still running at the time limit, so its later steps are unknown.",
-                 "settled": "Peelback stopped the program a few seconds after it released a payload, so its later steps are unknown.",
+                 "settled": "Peelback stopped the program a few seconds after it released a payload or seemed to reach its "
+                            "original code, so its later steps are unknown.",
                  "crash": "The program crashed in the emulator, so its later steps are unknown.",
                  "waiting": "The program ended up waiting for input or for another program.",
                  "exit": code and f"The program ended itself with exit code {hex(code) if code > 0xFFFF else code}, "
@@ -1699,8 +1726,9 @@ def reservations(report):
         if ended:
             said.append(ended)
         if run := unicorn.get("exports_run"):
-            offered = max(run, len((report.get("exports") or {}).get("exports") or ()))
-            said.append(f"Peelback called {run} of the {offered} functions this library exports.")
+            total = unicorn.get("exports_total")
+            said.append(f"Peelback called {run} of the {total} functions this library exports." if total else
+                        f"Peelback called {run} exported function{'s' if run != 1 else ''}.")
         if unicorn.get("status") == "skipped" and unicorn.get("reason"):
             said.append(f"Peelback skipped emulation. {unicorn['reason']}")
         elif unicorn.get("status") == "no-results" and not unicorn.get("arch"):
@@ -1878,8 +1906,9 @@ def render_summary_markdown(report, read_report=None):
             lines.append("- **TLS Callbacks:** " + ", ".join(f"`{r:#x}`" for r in report["tls_callbacks"][:8]))
         auth = report.get("authenticode")
         if auth and auth.get("signer_cn"):
-            c0 = (auth.get("certificates") or [{}])[0]
-            validity = f" ({c0.get('not_before')} -> {c0.get('not_after')})" if c0.get("not_after") else ""
+            certificate = next((item for item in auth.get("certificates", ()) if item.get("cn") == auth["signer_cn"]), {})
+            validity = (f" ({certificate['not_before']} through {certificate['not_after']})"
+                        if certificate.get("not_before") and certificate.get("not_after") else "")
             lines.append(f"- **Authenticode Signer:** {_code(auth['signer_cn'])}{_text(validity)}")
         res_info = report.get("resources") or {}
         if res_info.get("manifest"):
@@ -1887,7 +1916,7 @@ def render_summary_markdown(report, read_report=None):
             lines.append(f"- **UAC Manifest:** level={_code(m.get('uac_level'))}, uiAccess={_code(m.get('ui_access'))}")
         if res_info.get("rcdata"):
             rc_desc = ", ".join(f"{_code(r['id'])} ({_text(r['format'])}, {r['size']:,} B)" for r in res_info["rcdata"][:8])
-            lines.append(f"- **RT_RCDATA Blobs ({len(res_info['rcdata'])}):** {rc_desc}")
+            lines.append(f"- **Custom resource blobs ({len(res_info['rcdata'])}):** {rc_desc}")
 
         exp_info = report.get("exports")
         if exp_info and exp_info.get("exports"):

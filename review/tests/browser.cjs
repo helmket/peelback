@@ -104,7 +104,7 @@ function serve() {
     await download.saveAs(saved);
     await page.click('#reset');
     await page.setInputFiles('#session',saved);
-    await page.getByText(/Saved snapshot/).waitFor();
+    await page.getByText(/Saved snapshot, 5 files detached/).waitFor();
     assert.ok(await page.isDisabled('#save'));
     await page.click('#reset');
     // A name cannot reorder the heading, and a script reads as text with Windows line ends.
@@ -114,6 +114,11 @@ function serve() {
     assert.equal(await page.locator('#sessionName').textContent(),'a\\u202etxt.ps1');
     await page.locator('#previewBody').filter({hasText:'Write-Host'}).waitFor();
     assert.equal(await page.locator('#previewBody').textContent(),'Write-Host\n1');
+    await page.keyboard.press('Escape');
+    await page.click('#reset');
+    await page.setInputFiles('#files',{name:'big.ps1',mimeType:'text/plain',buffer:Buffer.from('\ufeffHi','utf16le').swap16()});
+    await page.getByRole('button',{name:'Preview',exact:true}).click();
+    await page.locator('#previewBody').filter({hasText:/^Hi$/}).waitFor();
     await page.keyboard.press('Escape');
     await page.click('#reset');
     await page.setInputFiles('#session',{name:'session.json',mimeType:'application/json',
@@ -162,7 +167,7 @@ function serve() {
     await page.locator('#sessions .resume').filter({hasText:'dropped.txt'}).waitFor({state:'detached'});
     await page.reload();
     await page.locator('#recent').waitFor();
-    assert.equal(await page.locator('#sessions .resume').count(),5);
+    assert.equal(await page.locator('#sessions .resume').count(),6);
     assert.equal(await page.locator('#sessions').getByText('dropped.txt').count(),0);
     // A refused password is said, a new try replaces the empty one, and the download drops the archive ending.
     const packed = Buffer.from('archive'), program = Buffer.from('program');
@@ -219,6 +224,67 @@ function serve() {
     await page.setInputFiles('#files',json('report.json',{format:'zip',input,status:'partial',layers:[{id:0,parent:null,format:'zip',locked:'password'}],
       warnings:["Skipped ZIP member a.exe: Bad password for file 'a.exe'"]}));
     await page.getByText('add the archive again and choose Unpack').waitFor();
+    // A refused password belongs to the run that refused it, not to a later one with the same path.
+    await page.click('#reset');
+    await page.setInputFiles('#files',{name:'locked.zip',mimeType:'application/zip',buffer:packed});
+    await page.locator('.files .primary.unpack').click();
+    await page.getByLabel('Archive password').fill('wrong');
+    await page.getByRole('button',{name:'Unpack with password'}).click();
+    await page.getByRole('alert').waitFor();
+    await page.click('#reset');
+    await page.setInputFiles('#files',{name:'locked.zip',mimeType:'application/zip',buffer:packed});
+    await page.locator('.files .primary.unpack').click();
+    await page.getByRole('heading',{name:'Protected by a password'}).waitFor();
+    assert.equal(await page.getByRole('alert').count(),0);
+    // Two results with files of the same name, long lists and a network log that was changed.
+    await page.unroute('**/api/unpack');
+    const exe = value => ({path:'images/rebuilt.exe',size:value.length,sha256:hash(value)});
+    const out = path.join(dir,'two');
+    for (const [name,value] of [['a','first'],['b','second']]) {
+      await fs.mkdir(path.join(out,name,'images'),{recursive:true});
+      await fs.writeFile(path.join(out,name,'images','rebuilt.exe'),value);
+      await fs.writeFile(path.join(out,name,'network.json'),JSON.stringify({mode:'offline',events:[]}));
+      await fs.writeFile(path.join(out,name,'report.json'),JSON.stringify({format:'pe',input:{name:name + '.exe'},
+        rebuilt_pe:exe(value),network:{path:'network.json',event_count:0,sha256:'0'.repeat(64)},
+        about:{text:['A program.']},iocs:{registry:Array.from({length:8},(_,i) => 'HKCU\\Key' + i)}}));
+    }
+    await fs.writeFile(path.join(out,'a','network.json'),JSON.stringify({mode:'offline',events:[{api:'connect'}]}));
+    for (let i = 0; i < 160; i++) await fs.writeFile(path.join(out,'extra' + i),String(i));
+    await page.click('#reset');
+    await page.setInputFiles('#folder',out);
+    await page.getByText('HKCU\\Key5 and 2 more').waitFor();
+    await page.locator('nav button').filter({hasText:'Files'}).click();
+    await page.getByRole('button',{name:'Show more'}).press('Enter');
+    assert.equal(await page.evaluate(() => document.activeElement.tagName),'TR');
+    assert.equal(await page.locator('.files .folder').filter({hasText:'images/'}).count(),2);
+    await page.locator('nav button').filter({hasText:'Network'}).click();
+    await page.getByText('This log differs from what its report recorded.').waitFor();
+    await page.getByText(/1 event, .* 0 truncated buffers/).waitFor();
+    // Only so many programs are listed, and the page says how many are not.
+    await page.click('#reset');
+    const many = Array.from({length:14},(_,i) => ['p' + i + '/report.json',
+      {format:'pe',input:{name:i + '.exe'},actions:[{what:'Wrote a file',detail:'a'}]}]);
+    await page.setInputFiles('#files',{name:'many.zip',mimeType:'application/zip',buffer:Buffer.from('many')});
+    await page.route('**/api/unpack',route => route.fulfill({contentType:'application/zip',body:zip([
+      ['report.json',Buffer.from(JSON.stringify({format:'zip',input:{name:'many.zip',sha256:hash('many')},status:'decoded',
+        layers:[{id:0,parent:null},...many.map(([file],i) => ({id:i + 1,parent:0,depth:1,name:i + '.exe',pe_report:file}))]}))],
+      ...many.map(([file,doc]) => [file,Buffer.from(JSON.stringify(doc))])])}));
+    await page.locator('.files .primary.unpack').click();
+    await page.getByText('2 more programs have actions in their own reports.').waitFor();
+    // A drop during other work is refused where the pointer shows it.
+    await page.unroute('**/api/unpack');
+    await page.route('**/api/unpack',() => {});
+    await page.locator('nav button').filter({hasText:'Files'}).click();
+    await page.locator('.files .primary.unpack').first().click();
+    await page.locator('#progress').waitFor();
+    assert.equal(await page.evaluate(() => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.dropEffect = 'copy';
+      window.dispatchEvent(new DragEvent('dragover',{dataTransfer,cancelable:true}));
+      return dataTransfer.dropEffect;
+    }),'none');
+    await page.click('#cancel');
+    await page.getByText('Cancelled. Previous results retained.').waitFor();
     assert.deepEqual(errors,[]);
     console.log('Passed local file, folder, drop, report, comparison, network, session and mobile checks');
   } finally {

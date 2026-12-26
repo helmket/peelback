@@ -44,9 +44,7 @@ def _scan_with_python(rule_files, targets):
     filepaths = {f"r{idx}_{p.stem}": str(p) for idx, p in enumerate(rule_files)}
     compiled = yara.compile(filepaths=filepaths)
     matches = []
-    for label, blob in targets[:MAX_YARA_TARGETS]:
-        if not blob or len(blob) > MAX_YARA_BYTES:
-            continue
+    for label, blob in targets:
         for hit in compiled.match(data=bytes(blob), timeout=15):
             matches.append({
                 "target": label,
@@ -67,9 +65,7 @@ def _scan_with_cli(yara_bin, rule_files, targets):
     with tempfile.TemporaryDirectory(prefix="unpack-yara-") as tmp_dir:
         tmp = Path(tmp_dir)
         staged = []
-        for idx, (label, blob) in enumerate(targets[:MAX_YARA_TARGETS]):
-            if not blob or len(blob) > MAX_YARA_BYTES:
-                continue
+        for idx, (label, blob) in enumerate(targets):
             p = tmp / f"target-{idx:03d}.bin"
             p.write_bytes(bytes(blob))
             staged.append((label, p))
@@ -80,7 +76,7 @@ def _scan_with_cli(yara_bin, rule_files, targets):
                     capture_output=True, text=True, timeout=15, check=False,
                 )
                 if proc.returncode != 0:
-                    continue
+                    raise FormatError(proc.stderr.strip() or f"YARA exited with status {proc.returncode}")
                 for line in proc.stdout.splitlines():
                     line = line.strip()
                     if not line:
@@ -110,6 +106,8 @@ def scan_targets(targets, explicit_path=None):
     rule_files = collect_rule_files(explicit_path)
     if not rule_files:
         return None
+    eligible = [(name, blob) for name, blob in targets if len(blob) <= MAX_YARA_BYTES][:MAX_YARA_TARGETS]
+    skipped = {"targets_skipped": len(targets) - len(eligible)} if len(eligible) < len(targets) else {}
     try:
         import yara  # noqa: F401
         has_py = True
@@ -118,7 +116,7 @@ def scan_targets(targets, explicit_path=None):
 
     if has_py:
         try:
-            return _scan_with_python(rule_files, targets)
+            return {**_scan_with_python(rule_files, eligible), **skipped}
         except Exception as exc:
             return {
                 "engine": "yara-python",
@@ -131,8 +129,8 @@ def scan_targets(targets, explicit_path=None):
     yara_bin = shutil.which("yara")
     if yara_bin:
         try:
-            return _scan_with_cli(yara_bin, rule_files, targets)
-        except (OSError, subprocess.SubprocessError) as exc:
+            return {**_scan_with_cli(yara_bin, rule_files, eligible), **skipped}
+        except (FormatError, OSError, subprocess.SubprocessError) as exc:
             return {
                 "engine": "yara-cli",
                 "status": "failed",

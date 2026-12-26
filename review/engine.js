@@ -36,6 +36,16 @@ function reviewEngine() {
     return unique;
   }
 
+  // The name under which the server takes a file. A program from an archive can have one that Windows does not allow.
+  function uploadName(value) {
+    let name = value.replace(/[\\/:*?"<>|\x00-\x1f]/g,'_');
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)) name = '_' + name;
+    const end = /\.[^. ]{1,12}$/.exec(name)?.[0] ?? '';
+    const letters = [...name.slice(0,name.length - end.length)];
+    while (new Blob([...letters,end]).size > 240) letters.pop();
+    return (letters.join('') + end).replace(/[ .]+$/,'') || 'file';
+  }
+
   async function inspect(file, path) {
     const row = {path, size: file.size, file};
     try {
@@ -91,7 +101,7 @@ function reviewEngine() {
 
   // Whether the first bytes of a file are text, whatever its name says.
   function isText(bytes) {
-    if (bytes[0] === 255 && bytes[1] === 254) return true;
+    if (bytes[0] === 255 && bytes[1] === 254 || bytes[0] === 254 && bytes[1] === 255) return true;
     if (bytes.some(b => b < 32 && ![9,10,12,13,27].includes(b))) return false;
     try { new TextDecoder('utf-8',{fatal:true}).decode(bytes,{stream:true}); }
     catch { return false; }
@@ -212,6 +222,25 @@ function reviewEngine() {
   const stoppedEarly = doc => list(doc?.backends).some(b => b?.backend === 'unicorn' &&
     (b.emulator_error || (b.status === 'failed' && b.error)));
 
+  // Programs further inside have their own reports, with warnings and errors the main report does not repeat.
+  function findings(row, rows) {
+    const stopped = [], nested = [];
+    for (const layer of list(row.doc.layers)) {
+      const inner = layerReport(row,layer,rows)?.doc;
+      if (!inner) continue;
+      if (stoppedEarly(inner)) stopped.push(layer.id);
+      for (const warning of list(inner.warnings)) nested.push((layer.name ?? 'Unnamed') + ': ' + warning);
+    }
+    return {stopped, warnings:[...list(row.doc.warnings).map(String),...nested]};
+  }
+
+  // A restored report has no files to check. What the saved run found wrong with it still holds.
+  const archived = (row, rows, saved) => ({path:row.path, status:'Archived', ...findings(row,rows),
+    altered:list(saved).some(item => item?.path === row.path && item.altered) || undefined});
+
+  // Whether a program inside has a report that is missing here or differs from the one Peelback wrote.
+  const unreadLayers = (row, rows) => list(row.doc.layers).some(layer => layer?.pe_report && !layerReport(row,layer,rows));
+
   async function assess(row, rows, cache = new Map(), tick = () => {}) {
     const report = row.doc;
     const parent = row.path.slice(0, row.path.lastIndexOf('/') + 1);
@@ -225,7 +254,7 @@ function reviewEngine() {
     const missing = list(report.sections_without_file_data).length;
     const sections = list(report.recovered_sections).length;
     const limitations = list(q.remaining_limitations).map(String);
-    if (missing) limitations.push(missing + ' sections still lack data');
+    if (missing) limitations.push(missing + (missing === 1 ? ' section still lacks data' : ' sections still lack data'));
     if (q.imports?.complete === false) limitations.push('Imports marked incomplete');
     if (q.normal_windows_loading_verified === false) limitations.push('Windows loading unverified');
     if (q.image_base?.relocation_round_trip_verified === false) limitations.push('Relocation unverified');
@@ -248,16 +277,8 @@ function reviewEngine() {
       score !== null && (score < criteria.length || limitations.length) ? 'Partial' :
       report.status === 'partial' || missing ? 'Partial' :
       scored.length ? 'Hashes match' : 'Inspected';
-    // Programs further inside have their own reports, with warnings and errors the main report does not repeat.
-    const stopped = [], nested = [];
-    for (const layer of list(report.layers)) {
-      const inner = layerReport(row,layer,rows)?.doc;
-      if (!inner) continue;
-      if (stoppedEarly(inner)) stopped.push(layer.id);
-      for (const warning of list(inner.warnings)) nested.push((layer.name ?? 'Unnamed') + ': ' + warning);
-    }
     return {path: row.path, checks, matched, total: scored.length, score, criteria, limitations, status,
-      stopped, warnings:[...list(report.warnings).map(String),...nested]};
+      ...findings(row,rows)};
   }
 
   // Layers that came out of the input itself or out of an archive in it, but not out of another program.
@@ -278,7 +299,8 @@ function reviewEngine() {
     const said = [];
     const code = emulation?.exit_code;
     if (emulation?.ended === 'time') said.push('The program was still running at the time limit, so its later steps are unknown.');
-    if (emulation?.ended === 'settled') said.push('Peelback stopped the program a few seconds after it released a payload, so its later steps are unknown.');
+    if (emulation?.ended === 'settled') said.push('Peelback stopped the program a few seconds after it released a payload or seemed to reach its ' +
+      'original code, so its later steps are unknown.');
     if (emulation?.ended === 'crash') said.push('The program crashed there, so its later steps are unknown.');
     if (emulation?.ended === 'waiting') said.push('The program ended up waiting for input or for another program.');
     if (emulation?.ended === 'exit' && code) {
@@ -286,8 +308,9 @@ function reviewEngine() {
         ', which often means an error.');
     }
     if (emulation?.exports_run) {
-      const offered = Math.max(emulation.exports_run,list(doc.exports?.exports).length);
-      said.push('Peelback called ' + emulation.exports_run + ' of the ' + offered + ' functions this library exports.');
+      said.push('Peelback called ' + emulation.exports_run + (emulation.exports_total ?
+        ' of the ' + emulation.exports_total + ' functions this library exports.' :
+        ' exported function' + (emulation.exports_run === 1 ? '.' : 's.')));
     }
     return said;
   }
@@ -340,12 +363,12 @@ function reviewEngine() {
     const full = list(item.warnings ?? doc.warnings).some(w => /output limit|payloads than Peelback keeps/.test(w));
     let extracted = 0;
     let heading;
-    if (!item.checks) {
-      heading = 'Saved report';
-      messages.push('This snapshot contains the earlier results. Add the original output folder to check the files again.');
-    } else if (item.altered) {
+    if (item.altered) {
       heading = 'Report changed after the run';
       messages.push('This report differs from the one Peelback wrote, so nothing in it is certain. Unpack the file again.');
+    } else if (!item.checks) {
+      heading = 'Saved report';
+      messages.push('This snapshot contains the earlier results. Add the original output folder to check the files again.');
     } else if (doc.status === 'invalid') {
       heading = 'Damaged executable';
       messages.push('This file starts like a Windows program, but Peelback can’t read it: ' + (reason || 'unknown reason') + '.',
@@ -527,7 +550,8 @@ function reviewEngine() {
       heading = 'Batch results';
       const lost = list(doc.items).filter(entry => entry?.status === 'failed').length;
       if (lost) messages.push(lost + ' of ' + list(doc.items).length + (list(doc.items).length === 1 ? ' file' : ' files') + ' could not be unpacked.');
-      messages.push('Select a report below to see what happened to each file.');
+      messages.push(item.alone ? 'Add the whole output folder to see what happened to each file.' :
+        'Select a report below to see what happened to each file.');
     } else if (doc.format === 'unknown' && doc.status === 'unsupported') {
       heading = 'File type not supported';
       messages.push('Peelback opens Windows programs and archives. It does not read this kind of file, scripts included, ' +
@@ -577,7 +601,7 @@ function reviewEngine() {
       messages.push('Some programs have more inside that was not opened because of the nesting limit. ' +
         'Save them and unpack them on their own.');
     }
-    if (item.checks && !failed && (stopped || list(item.stopped).length)) {
+    if (!failed && (stopped || list(item.stopped).length)) {
       const released = list(doc.layers).length > 1 || output;
       messages.push(released ? 'The emulator stopped early with an error, so more may be hidden.' :
         'The emulator stopped early with an error, so the check could not be finished. Something may be hidden in this file.');
@@ -627,7 +651,7 @@ function reviewEngine() {
   function layerRows(doc, checks, stopped) {
     const layers = list(doc.layers);
     // Offer no download for a file that is missing or differs from what the report describes.
-    const changed = new Set(list(checks).filter(c => c.state !== 'Match').map(c => c.path));
+    const changed = new Set(list(checks).filter(c => !fine(c)).map(c => c.path));
     const file = path => changed.has(path) ? null : localPath(path);
     const parents = new Set(layers.map(layer => layer?.parent));
     const states = {duplicate:'Same as an earlier layer',extracted:'Saved, not analyzed',decoded:'Unpacked',
@@ -986,7 +1010,7 @@ function reviewEngine() {
     return entries;
   }
 
-  return {version, sha256, isReport, isLog, isSession, isRun, inspect, dropForeign, reports, isText, group, assess, extract,
-    compare, session, restore, fine, distrust, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
+  return {version, sha256, isReport, isLog, isSession, isRun, uploadName, inspect, dropForeign, reports, isText, group, assess, extract,
+    compare, session, restore, fine, distrust, archived, unreadLayers, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();

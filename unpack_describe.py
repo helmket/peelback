@@ -57,8 +57,7 @@ AREAS = tuple((name, re.compile(functions), re.compile(libraries)) for name, fun
 # IsDebuggerPresent is not among them, because Visual C++ puts it into nearly every program.
 ABILITIES = tuple((area, words, tuple(re.compile(group) for group in groups)) for area, words, *groups in (
     ("Other programs and services", "write into other programs or run code inside them",
-     r"writeprocessmemory|writevirtualmemory|createremotethread(ex)?|createthreadex|queueuserapc(thread)?|virtualallocex|"
-     r"unmapviewofsection"),
+     r"writeprocessmemory|writevirtualmemory|createremotethread(ex)?|createthreadex|queueuserapc(thread)?"),
     ("Other programs and services", "read the memory of other programs", r"readprocessmemory|readvirtualmemory"),
     ("Other programs and services", "start other programs", r"(create|createuser)process(asuser|withlogon|withtoken|internal)?|"
                                                             r"shellexecute(ex)?|winexec"),

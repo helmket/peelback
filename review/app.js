@@ -35,7 +35,7 @@ const TOOL_FILES = {ilspy:'C# source from ILSpy', mergen:'Code at the entry poin
   novmp:'Routine as VTIL, from NoVmp', vmpunpack:'Unpacked by vmpunpack'};
 // The endings a program can have, so that an unpacked library is saved as a library.
 const programName = /\.(exe|dll|sys|scr|ocx|cpl|com)$/i;
-// The report whose password was just refused. Only the path is kept, and only while the page is open.
+// The report whose password was just refused, only while the page is open.
 let refused;
 const empty = (name, detail) => el('div', 'panel empty', title(name), text(detail));
 const line = (...nodes) => el('div', 'line', ...nodes);
@@ -71,7 +71,15 @@ function details(label, obj) {
 function table(headings, entries, cells, cls = '') {
   const body = el('tbody');
   let count = 0;
-  const more = button('Show more', append);
+  const more = button('Show more', () => {
+    const first = count;
+    append();
+    // A hidden button would leave keyboard users at the top of the page.
+    if (more.hidden) {
+      body.rows[first].tabIndex = -1;
+      body.rows[first].focus({preventScroll:true});
+    }
+  });
   function append() {
     for (const row of entries.slice(count, count + 150)) {
       body.append(el('tr', '', ...cells(row, count++).map((value, i) => {
@@ -267,7 +275,7 @@ function openSession(data) {
   rows = next;
   sessionId = undefined;
   comparison = null;
-  results = engine.reports(rows).map(r => ({path:r.path, status:'Archived'}));
+  results = engine.reports(rows).map(r => engine.archived(r,rows,data.assessments));
   render(true);
 }
 async function add(items, run) {
@@ -306,7 +314,7 @@ async function add(items, run) {
     try {
       checks.push(report.file ? await engine.assess(report, live, cache, (n, count) =>
         progress('Checking ' + report.path + ': ' + n + ' of ' + count, done + n/count, reports.length, clock))
-        : {path:report.path, status:'Archived'});
+        : engine.archived(report,next,archive?.assessments));
     } catch (error) {
       if (cancelled) throw error;
       next.set(report.path,{...report,doc:undefined,error:'This report is damaged: ' + error.message});
@@ -388,7 +396,7 @@ function unpackLocal(row, password = '', spent) {
     try {
       const response = await fetch(unpackEndpoint, {
         method:'POST', mode:'same-origin', redirect:'error', signal:activeRequest.signal,
-        headers:{'Content-Type':'application/octet-stream','X-Peelback-File':encodeURIComponent(row.file.name),
+        headers:{'Content-Type':'application/octet-stream','X-Peelback-File':encodeURIComponent(engine.uploadName(row.file.name)),
           'X-Peelback-Password':encodeURIComponent(password)},
         body:row.file
       });
@@ -417,7 +425,7 @@ function unpackLocal(row, password = '', spent) {
       {report:prefix + '/report.json',sha256:row.sha256,bundle,replace:spent && spent + '/'});
     const item = results.find(r => r.path === prefix + '/report.json');
     if (password && item && engine.describeResult(rows.get(item.path).doc,item).locked) {
-      refused = item.path;
+      refused = rows.get(item.path);
       render();
     }
     window.scrollTo(0,0);
@@ -461,13 +469,18 @@ function filesView() {
       group.some(r => r.path.toLowerCase().includes(query) || r.sha256?.includes(query)));
     if (!filtered.length) return text('No matching files');
     const folderOf = path => path.slice(0, path.lastIndexOf('/') + 1);
+    const names = new Map();
+    for (const group of filtered) {
+      const path = shownCopy(group).path, base = path.slice(folderOf(path).length);
+      names.set(base,(names.get(base) ?? 0) + 1);
+    }
     return table(['File','Size','Copies','SHA-256'], filtered, (group, i) => {
       const r = shownCopy(group);
       const cut = r.path.lastIndexOf('/') + 1;
       const name = el('div','file-name');
-      // Name the folder only where it changes, so sorted output reads like a tree.
-      if (cut && !(labels.has(r.path) && !settings.working) &&
-          (i === 0 || folderOf(shownCopy(filtered[i - 1]).path) !== folderOf(r.path))) {
+      // Name the folder only where it changes, so sorted output reads like a tree, and always between files of one name.
+      if (cut && (names.get(r.path.slice(cut)) > 1 || !(labels.has(r.path) && !settings.working) &&
+          (i === 0 || folderOf(shownCopy(filtered[i - 1]).path) !== folderOf(r.path)))) {
         name.append(el('small','folder',...breakable(r.path.slice(0,cut))));
       }
       name.append(el('strong','',...breakable(r.path.slice(cut))));
@@ -572,7 +585,8 @@ function previewFile(row, folder = '') {
           // PowerShell and task files are often UTF-16, which only the first bytes of the file say.
           const mark = new Uint8Array(await file.slice(0,2).arrayBuffer());
           if (token !== revision) return;
-          output = mark[0] === 255 && mark[1] === 254 ? new TextDecoder('utf-16le').decode(bytes.subarray(0,pageSize)) :
+          const order = mark[0] === 255 && mark[1] === 254 ? 'le' : mark[0] === 254 && mark[1] === 255 ? 'be' : '';
+          output = order ? new TextDecoder('utf-16' + order).decode(bytes.subarray(0,pageSize)) :
             new TextDecoder().decode(bytes.subarray(start ? boundary(0) : 0,boundary(pageSize)));
           if (json && pages === 1) {
             try { output = JSON.stringify(JSON.parse(output),null,2); }
@@ -641,7 +655,7 @@ function reportsView() {
   const row = rows.get(item.path);
   const doc = row.doc;
   const folder = item.path.slice(0, item.path.lastIndexOf('/') + 1);
-  const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension, locked} = engine.describeResult(doc,item);
+  const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension, locked} = engine.describeResult(doc,{...item,alone:results.length < 2});
   const header = panel(title(heading),text(messages.join(' ')));
   header.classList.add('outcome');
   if (results.length > 1 && doc.input?.name && doc.input.name !== rows.keys().next().value.split('/')[0]) {
@@ -677,7 +691,7 @@ function reportsView() {
   const source = locked && unpackEndpoint && all().find(r => r.file && r.sha256 === doc.input?.sha256);
   if (source) {
     const empty = heading === 'Protected by a password' && row.bundle && folder;
-    header.append(passwordForm(source, empty ? folder.slice(0,-1) : undefined, refused === item.path));
+    header.append(passwordForm(source, empty ? folder.slice(0,-1) : undefined, refused === row));
   } else if (locked && unpackEndpoint) {
     header.append(text('To enter the password, add the archive again and choose Unpack.'));
   }
@@ -778,17 +792,20 @@ function programPanels(row) {
     fact('Built with',builtWith(doc).join(', '));
     fact('Functions it offers to others',doc.exports?.exports?.length ? fmt(doc.exports.exports.length) : '');
     fact('Web addresses in its text',hosts.slice(0,12).join(', ') + (hosts.length > 12 ? ' and ' + (hosts.length - 12) + ' more' : ''));
-    fact('Registry paths in its text',engine.list(doc.iocs?.registry).slice(0,6).join(', '));
+    const registry = engine.list(doc.iocs?.registry);
+    fact('Registry paths in its text',registry.slice(0,6).join(', ') + (registry.length > 6 ? ' and ' + (registry.length - 6) + ' more' : ''));
     if (facts.childElementCount) about.append(facts);
     panels.push(about);
   }
   const lists = engine.actionLists(row,rows);
+  const unread = engine.unreadLayers(row,rows);
   const emulated = engine.list(doc.backends).some(b => b?.backend === 'unicorn' && b.arch && !b.emulator_error);
-  if (lists.length || (emulated && doc.about)) {
-    const did = panel(title('What it did in the emulator'),text(lists.length ?
-      'Peelback ran the code without Windows and without a network. Nothing here happened on your computer.' :
-      'Peelback ran the code without Windows and without a network. Until the run ended, it saw no written files, no changes ' +
-      'to the registry or to services, no started programs and no network contacts.'));
+  if (lists.length || unread || (emulated && doc.about)) {
+    const did = panel(title('What it did in the emulator'),lists.length ?
+      text('Peelback ran the code without Windows and without a network. Nothing here happened on your computer.') : unread ? '' :
+      text('Peelback ran the code without Windows and without a network. Until the run ended, it saw no written files, no changes ' +
+        'to the registry or to services, no started programs and no network contacts.'));
+    if (unread) did.append(text('Reports on some programs inside are missing or changed, so what those did is not shown here.'));
     for (const {name,groups} of lists.slice(0,12)) {
       if (lists.length > 1 || name !== doc.input?.name) did.append(el('h3','',name));
       const facts = el('dl','facts');
@@ -799,6 +816,7 @@ function programPanels(row) {
       }
       did.append(facts);
     }
+    if (lists.length > 12) did.append(text(fmt(lists.length - 12) + ' more programs have actions in their own reports.'));
     panels.push(did);
   }
   const {rows:areas, basics} = engine.abilityRows(doc);
@@ -925,17 +943,20 @@ function networkView() {
   if (!sources.length) return empty('No network activity saved',
     'This list fills when a program tries to connect while Peelback unpacks it, or when you add a network.json file.');
   const summary = engine.logSummary(sources);
+  const differs = new Set(results.flatMap(({path,checks}) => engine.list(checks)
+    .filter(c => c.kind === 'Network log' && !engine.fine(c)).map(c => path.slice(0,path.lastIndexOf('/') + 1) + c.path)));
   const events = sources.flatMap(r => r.doc.events.map(e => ({e, path:r.path, mode:r.doc.mode})));
   const {input,content} = searchable('eventFilter','Search hosts, URLs or APIs', q => {
     const filtered = events.filter(({e}) => [e?.api, e?.method, e?.host, e?.url].join(' ').toLowerCase().includes(q));
     if (!filtered.length) return text('No matching events');
     return table(['Event','Method','Destination','Recorded data'], filtered, ({e,path,mode}) => [
-      el('div','',e?.api, text(path), el('small','',mode || 'Mode unknown')),
+      el('div','',e?.api, text(path), differs.has(path) ? text('This log differs from what its report recorded.') : '',
+        el('small','',mode || 'Mode unknown')),
       e?.method || 'Unknown', e?.url || e?.host || 'Unknown', details('View event ' + (e?.sequence ?? ''),e)]);
   });
   return panel(line(title('Recorded events'),input),
     text(fmt(summary.events) + (summary.events === 1 ? ' event, ' : ' events, ') + size(summary.capturedBytes) + ' captured, ' +
-      summary.dropped + ' dropped, ' + summary.truncated + ' truncated buffers'),
+      summary.dropped + ' dropped, ' + summary.truncated + (summary.truncated === 1 ? ' truncated buffer' : ' truncated buffers')),
     button('Export counts only', () => download('network-counts.json',summary),'link'), content);
 }
 function sessionView() {
@@ -976,7 +997,8 @@ function render(filesChanged = false) {
   const listed = shownFiles(), groups = engine.group(listed);
   const duplicates = listed.length - groups.length;
   const uniqueSize = size(groups.reduce((n,g) => n + g[0].size,0));
-  $('mode').textContent = archive ? 'Saved snapshot, ' + all().filter(r => !r.file).length + ' files detached' :
+  const detached = all().filter(r => !r.file).length;
+  $('mode').textContent = archive ? 'Saved snapshot, ' + detached + (detached === 1 ? ' file detached' : ' files detached') :
     '';
   $('mode').parentElement.hidden = !archive && settings.tab !== 'Files';
   $('stats').textContent = fmt(listed.length) + (listed.length === 1 ? ' file' : ' files') + ', ' + uniqueSize +
@@ -1060,7 +1082,9 @@ async function collect(entry, items, prefix = '') {
 }
 window.ondragover = event => {
   event.preventDefault();
-  if (!busy && unpackEndpoint) $('overlay').hidden = false;
+  // A drop during other work would be ignored without a word, so refuse it where the pointer shows that.
+  if (busy) event.dataTransfer.dropEffect = 'none';
+  else if (unpackEndpoint) $('overlay').hidden = false;
 };
 window.ondragleave = event => { if (!event.relatedTarget) $('overlay').hidden = true; };
 window.ondrop = event => {

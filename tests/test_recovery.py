@@ -373,6 +373,21 @@ class DotNetTests(unittest.TestCase):
         found = inspect_dotnet(data, PE.parse(data))
         self.assertEqual([item["name"] for item in found["manifest_resources"]], ["first", "second"])
 
+    def test_native_clr_entry_is_reported_as_an_rva(self):
+        data = bytearray(self.assembly({}))
+        struct.pack_into("<II", data, 0x410, 0x10, 0x1100)
+        found = inspect_dotnet(data, PE.parse(data))
+        self.assertEqual(found["native_entry_point_rva"], 0x1100)
+        self.assertNotIn("entry_point_token", found)
+
+    def test_a_string_index_cannot_escape_the_metadata_heap(self):
+        data = bytearray(self.assembly({"original": b"x"}))
+        struct.pack_into("<H", data, 0x400 + 72 + 64 + 28 + 8, 12)
+        start = 0x400 + 72 + 64 + 40 + 12
+        data[start:start + 11] = b"unexpected\0"
+        found = inspect_dotnet(data, PE.parse(data))
+        self.assertEqual(found["manifest_resources"][0]["name"], "")
+
 
 class ImportTests(unittest.TestCase):
     APIS = {0x7000_0000 + 16 * i: ("kernel32.dll", name) for i, name in
@@ -619,6 +634,10 @@ class LayerTests(unittest.TestCase):
             del layer["executable"]
         self.assertEqual((walker.final_result()["layer"], walker.final_note), (3, None))
 
+    def test_a_bundled_library_alone_is_not_the_main_program(self):
+        walker = self.walker((None, "decoded", {"format": "dotnet-bundle"}), (0, "extracted", {"dll": True}))
+        self.assertIsNone(walker.final_result())
+
     def test_final_result_survives_a_file_that_contains_itself(self):
         walker = self.walker((None, "payload-extracted", {}), (0, "payload-extracted", {}), (1, "duplicate", {"duplicate_of": 0}))
         self.assertIsNone(walker.final_result())
@@ -728,6 +747,7 @@ class EmulatedLayerTests(unittest.TestCase):
             return self.released(data, folder, PROGRAM, "pe", r"written to C:\next.exe", started=True)
         report = self.report(self.PACKED, emulate)
         self.assertEqual(len(runs), 1)
+        self.assertNotIn("entry_unknown", report["rebuilt_pe"])
         self.assertEqual(report["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
 
         runs.clear()

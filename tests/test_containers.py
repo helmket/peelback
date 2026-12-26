@@ -92,6 +92,42 @@ class ContainerTests(unittest.TestCase):
         with self.assertRaises(FormatError):
             list(archive_members(damaged, "zip", 1024, None, []))
 
+    def test_zip_archive_comment_can_contain_the_end_signature(self):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("test.txt", b"hello")
+            archive.comment = b"See the notes about PK\x05\x06"
+        data = b"MZ stub" + stream.getvalue()
+        self.assertEqual(detect_format(data), "zip")
+        self.assertEqual(list(archive_members(data, "zip", 5, None, [])), [("test.txt", b"hello")])
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("test.txt", b"hello")
+            archive.comment = b"x" * 65535
+        self.assertEqual(list(archive_members(stream.getvalue() + bytes(7), "zip", 5, None, [])),
+                         [("test.txt", b"hello")])
+
+    def test_zip_dos_directory_and_split_archive(self):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            folder = zipfile.ZipInfo("dir")
+            folder.create_system, folder.external_attr = 0, 0x10
+            archive.writestr(folder, b"")
+            archive.writestr("dir/file", b"")
+            hidden = zipfile.ZipInfo("hidden")  # A program can be marked as a folder to be overlooked.
+            hidden.create_system, hidden.external_attr = 0, 0x10
+            archive.writestr(hidden, b"MZ")
+        data = stream.getvalue()
+        for blob, lost in ((data, []), (data[:-18] + b"\x01\0" + data[-16:], ["zip"])):
+            missing, warnings = [], []
+            self.assertEqual(list(archive_members(blob, "zip", 9, None, warnings, None, missing)), [("dir/file", b""), ("hidden", b"MZ")])
+            self.assertEqual((missing, len(warnings)), (lost, len(lost)))
+
+    def test_missing_and_empty_gzip(self):
+        self.assertEqual(decode_stream(gzip.compress(b""), "gzip", 0), b"")
+        with self.assertRaisesRegex(FormatError, "gzip header"):
+            decode_stream(b"", "gzip", 0)
+
     def test_multiple_candidates_and_weak_label(self):
         self.assertEqual(detect_format(b"MZhelp for UPX!"), "pe")
         pe = SimpleNamespace(sections=[SimpleNamespace(name=n) for n in (".MPRESS1", ".MPRESS2", ".aspack")])
@@ -112,6 +148,10 @@ class ContainerTests(unittest.TestCase):
             b"UEsDBDMAAQBjALQjml0AAAAAIwAAAAcAAAAFAAsAYS50eHQBmQcAAgBBRQMAAFGfC9PqVU2xi92oIyYIjZOvPtdomFRPzYBkWtPs"
             b"hOLGXS4UUEsBAj8DMwABAGMAtCOaXQAAAAAjAAAABwAAAAUALwAAAAAAAAAggKSBAAAAAGEudHh0CgAgAAAAAAABABgAPhO+AiSV"
             b"3QEAAAAAAAAAAAAAAAAAAAAAAZkHAAIAQUUDAABQSwUGAAAAAAEAAQBiAAAAUQAAAAAA")
+        with patch("unpack_formats.find_libarchive", return_value=None):
+            locks = set()
+            self.assertEqual(list(archive_members(aes, "zip", 1024, b"infected", [], locks=locks)), [])
+            self.assertEqual(locks, {"unsupported"})
         # The password asked for is often that of an outer archive, so the usual ones are still tried.
         for blob in (classic, aes)[:1 if find_libarchive(None) is None else 2]:
             for password, usual, expected in ((None, True, [("a.txt", b"hello a")]), (b"other", True, [("a.txt", b"hello a")]),
@@ -185,6 +225,17 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(list(archive_members(data, "ar", 100, None, [])), [("hello", b"test")])
 
     @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
+    def test_cpio_keeps_data_stored_on_the_last_hardlink_header(self):
+        data = bytearray()
+        for inode, name, links, contents in ((1, b"first\0", 2, b""), (1, b"second\0", 2, b"kept"),
+                                             (0, b"TRAILER!!!\0", 1, b"")):
+            fields = (inode, 0o100644, 0, 0, links, 0, len(contents), 0, 0, 0, 0, len(name), 0)
+            data += b"070701" + b"".join(b"%08x" % field for field in fields) + name
+            data += bytes(-len(data) % 4) + contents
+            data += bytes(-len(data) % 4)
+        self.assertIn(("second", b"kept"), list(archive_members(bytes(data), "cpio", 4, None, [])))
+
+    @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
     def test_concatenated_cabinets(self):
         def cabinet(name, data):
             file = struct.pack("<IIHHHH", len(data), 0, 0, 0, 0, 0) + name + b"\0"
@@ -213,6 +264,14 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual((item["name"], item["path"], item["incomplete"]), ("cut", "cut.incomplete", True))
                 self.assertRegex(warnings[0], "incomplete.*: cut$")
                 self.assertRegex(warnings[1], "outside the archive.*: 1$")
+
+    def test_incomplete_members_mark_wrappers_partial(self):
+        from tests.test_cli import asar, pyinstaller
+        truncated_asar = asar({"files": {"cut": {"offset": "0", "size": 9}}}, b"part")
+        dependency = pyinstaller([(b"other:module", b"")]).replace(b"\x01sother:module", b"\x01dother:module")
+        for extract, data in ((extract_asar, truncated_asar), (extract_pyinstaller, dependency)):
+            with self.subTest(extract=extract.__name__), tempfile.TemporaryDirectory() as folder:
+                self.assertTrue(extract(data, Path(folder), [])["members_lost"])
 
     def test_pyinstaller_cookie_uses_archive_layout(self):
         script = b"print('hello')\n"
