@@ -1,6 +1,7 @@
 """Harmless fixtures for batch interpretation and the files a command sees when it starts."""
 
 import base64
+from fnmatch import fnmatchcase
 from io import BytesIO
 import ntpath
 import struct
@@ -73,6 +74,18 @@ class FollowedBatchTests(unittest.TestCase):
                 self.assertEqual("".join(sorted(ntpath.basename(command.strip('"'))[0] + "?" * doubtful for _, command, doubtful in launches
                                                 if command.endswith('.exe"'))), expected)
 
+    def test_cmd_path_and_start_directory(self):
+        program = bytes(pe_fixture())
+        files = {"a.exe": program, r"Other\a.exe": program, "b.exe": program}
+        for code, expected in (
+                ('set "PATHEXT=.CMD"\na\nb.exe', started(r'"C:\Work\b.exe"')),
+                ('start "" /d missing a.exe || b.exe', started(r'"C:\Work\b.exe"'))):
+            with self.subTest(code=code):
+                self.assertEqual(followed("go.bat", {"go.bat": code, **files})[0], expected)
+        for command in ('start "" /d missing a.exe', 'start "" /d missing cmd /c a.exe'):
+            with self.subTest(command=command):
+                self.assertEqual(followed(command, files)[0], set())
+
     def test_common_dropper_batch_files(self):
         program = bytes(pe_fixture())
         text = base64.b64encode(program).decode()
@@ -99,7 +112,12 @@ class BatchTests(unittest.TestCase):
         if isinstance(code, str):
             code = code.encode("ascii")
         disk[SCRIPT.casefold()] = code
-        folders = {ROOT.casefold(), "c:\\", *(ntpath.dirname(path) for path in disk)}
+        folders = {ROOT.casefold(), "c:\\"}
+        for path in disk:
+            folder = ntpath.dirname(path)
+            while folder not in folders:
+                folders.add(folder)
+                folder = ntpath.dirname(folder)
 
         def write(path, data):
             disk[path.casefold()] = data
@@ -107,7 +125,10 @@ class BatchTests(unittest.TestCase):
 
         world = World(exists=lambda path: path.casefold() in disk or path.casefold() in folders,
                       directory=lambda path: path.casefold() in folders, read=lambda path: disk.get(path.casefold()),
-                      write=write, tree=lambda path: ((name, False) for name in disk if name.startswith(path.casefold() + "\\")))
+                      glob=lambda path: tuple(name for name in disk if ntpath.dirname(name) == ntpath.dirname(path.casefold())
+                                              and fnmatchcase(name, path.casefold())),
+                      write=write, tree=lambda path: ((name, directory) for names, directory in ((disk, False), (folders, True))
+                                                     for name in names if name.startswith(path.casefold() + "\\")))
         steps = (command_contexts(code.decode(), world, ROOT) if direct else
                  ((part, guard or maybe, folder)
                   for line, maybe, cwd in script_contexts(SCRIPT, code, world, command, ROOT)
@@ -147,6 +168,74 @@ class BatchTests(unittest.TestCase):
         launches, _, _ = self.run_batch(code, [("a.exe", b"a"), ("list file.txt", b"header\r\na.exe\r\n")])
         self.assertEqual(launches, [("a.exe", args, False, ROOT, b"a")
                                     for args in ('"extra words"', "from-file", "from-command", "one two")])
+
+    def test_for_command_output_and_token_selection(self):
+        code = (
+            "for /f %%A in ('cmd /c echo a.exe') do %%A command\n"
+            "for /f \"delims=\" %%A in ('cd') do echo %%A>cwd.txt\n"
+            'for /f "tokens=2,1 delims=," %%A in ("a.exe,sorted") do %%A %%B\n'
+            'for /f "tokens=1,2 delims=," %%A in ("a.exe") do %%A "%%B"\n'
+            'setlocal enabledelayedexpansion\nset "name=a.exe"\nfor %%A in (!name!) do %%A delayed\n')
+        launches, disk, _ = self.run_batch(code, [("a.exe", b"a")])
+        self.assertEqual(launches, [("a.exe", args, False, ROOT, b"a")
+                                    for args in ("command", "sorted", '""', "delayed")])
+        self.assertEqual(disk[(ROOT + r"\cwd.txt").casefold()], ROOT.encode() + b"\r\n")
+
+    def test_directory_loops_and_if_exist(self):
+        code = ('for /d %%A in (*) do echo %%A>dir.txt\n'
+                'for /r Bin %%A in (*.exe) do "%%A" recursive\n'
+                'if exist Bin\\* a.exe wildcard\n'
+                "for /f %%A in ('dir /b /ad') do echo %%A>bare.txt\n")
+        launches, disk, _ = self.run_batch(code, [("a.exe", b"a"), (r"Bin\Sub\b.exe", b"b")])
+        self.assertEqual(launches, [(r"bin\sub\b.exe", "recursive", False, ROOT, b"b"), ("a.exe", "wildcard", False, ROOT, b"a")])
+        for name in ("dir.txt", "bare.txt"):
+            self.assertEqual(disk[ntpath.join(ROOT, name).casefold()].lower(), b"bin\r\n")
+
+    def test_if_comparison_and_command_extensions(self):
+        code = (
+            'if -2 LSS -1 a.exe signed\n'
+            'if a^b==ab a.exe escaped\n'
+            'if "100%%"=="100%%" a.exe literal-percent\n'
+            'if cmdextversion 2 a.exe extensions\n'
+            'setlocal\nif errorlevel 1 a.exe setlocal-status\n'
+            'setlocal disableextensions\nif not cmdextversion 1 a.exe extensions-disabled\n'
+            'endlocal\nif %cmdextversion%==2 a.exe extensions-restored')
+        launches, _, _ = self.run_batch(code, [("a.exe", b"a")])
+        self.assertEqual(launches, [("a.exe", args, False, ROOT, b"a") for args in (
+            "signed", "escaped", "literal-percent", "extensions", "setlocal-status", "extensions-disabled", "extensions-restored")])
+        self.assertEqual(self.run_batch("cmd /e:off /c if cmdextversion 1 a.exe", [("a.exe", b"a")], direct=True)[0], [])
+        world = World(expand=lambda value: {"%ERRORLEVEL%": "17", "%CD%": r"C:\Named"}.get(value, value))
+        self.assertEqual(list(command_contexts('cmd /c a.exe "%CD%" %ERRORLEVEL%', world, ROOT)),
+                         [(r'a.exe "C:\Named" 17', False, ROOT)])
+
+    def test_call_label_arguments_and_missing_label_status(self):
+        code = ('call :part a.exe,  marker\n'
+                'call :missing || a.exe missing\n'
+                'goto done\n'
+                ':part description\n'
+                'echo %0 "%~nx0" %*>args.txt\n'
+                'exit /b\n'
+                ':done description & a.exe skipped\n'
+                'a.exe done')
+        launches, disk, _ = self.run_batch(code, [("a.exe", b"a")])
+        self.assertEqual(launches, [("a.exe", args, False, ROOT, b"a") for args in ("missing", "done")])
+        self.assertEqual(disk[(ROOT + r"\args.txt").casefold()], b':part "probe.cmd" a.exe,  marker\r\n')
+        launches, _, _ = self.run_batch('shift /1\na.exe %1 %*', [("a.exe", b"a")], 'probe.cmd first,  second')
+        self.assertEqual(launches, [("a.exe", "second first,  second", False, ROOT, b"a")])
+
+    def test_goto_eof_label_and_path_modifier(self):
+        code = ('goto eof\nb.exe skipped\n:eof\na.exe reached\n'
+                'set "PATH=Bin"\necho %~$PATH:1>path.txt')
+        launches, disk, _ = self.run_batch(code, [("a.exe", b"a"), ("b.exe", b"b"), (r"Bin\file.txt", b"")], "probe.cmd file.txt")
+        self.assertEqual(launches, [("a.exe", "reached", False, ROOT, b"a")])
+        self.assertEqual(disk[(ROOT + r"\path.txt").casefold()], (ROOT + "\\Bin\\file.txt\r\n").encode())
+
+    def test_delayed_exclamation_mark_escaping(self):
+        code = 'setlocal enabledelayedexpansion\nset n=value\na.exe bang!\na.exe ^^! !!n!'
+        launches, _, _ = self.run_batch(code, [("a.exe", b"a")])
+        self.assertEqual(launches, [("a.exe", args, False, ROOT, b"a") for args in ("bang", "! value")])
+        self.assertEqual(self.run_batch("cmd /v:on /c a.exe !UNDECLARED!marker", [("a.exe", b"a")], direct=True)[0],
+                         [("a.exe", "marker", False, ROOT, b"a")])
 
     def test_argument_shift_exit_and_setlocal(self):
         code = (
@@ -216,12 +305,51 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(launches, [("test.exe", "okay", False, ROOT, b"a")])
         self.assertEqual(disk[(ROOT + r"\data.txt").casefold()], b"first\r\nsecond\r\n")
 
+    def test_echo_parenthesis_and_caret_path_redirection(self):
+        code = 'echo Installed (pending>out^ file.txt\nmore <"out file.txt" >status.txt\na.exe'
+        launches, disk, _ = self.run_batch(code, [("a.exe", b"a")])
+        self.assertEqual(launches, [("a.exe", "", False, ROOT, b"a")])
+        for name in ("out file.txt", "status.txt"):
+            self.assertEqual(disk[ntpath.join(ROOT, name).casefold()], b"Installed (pending\r\n")
+
+    def test_download_observation_and_destination(self):
+        url = "https://example.invalid/file"
+        for code, effects in (
+                (f"curl -fLo a.exe {url}", {("download-url", url, False)}),
+                (f'curl --output-dir=Bin -O --url={url}', {("download-url", url, False)}),
+                (f"certutil -urlcache -split -f {url} a.exe", {("download-url", url, False)}),
+                (f"bitsadmin /transfer Job /upload {url} a.exe", set())):
+            with self.subTest(code=code):
+                launches, _, world = self.run_batch(code + '\na.exe', [("a.exe", b"a"), (r"Bin\placeholder", b"")])
+                self.assertEqual({effect for effect in world.observations if effect[0] == "download-url"}, effects)
+                self.assertEqual(launches, [("a.exe", "", " a.exe" in code and bool(effects), ROOT, b"a")])
+                if "--output-dir" in code:
+                    self.assertIsNone(world.state(ROOT + r"\Bin\file"))
+
+    def test_copy_and_xcopy_defaults(self):
+        program = bytes(pe_fixture())
+        launches, _, disk = followed("go.bat", {
+            "go.bat": ('copy Bin\\a.exe\na.exe\nxcopy.exe Bin Out\\ /y\nOut\\a.exe\n'
+                       'xcopy /l /y Bin\\a.exe List\\\nxcopy /s /y Bin\\*.* Tree\\\n'),
+            r"Bin\a.exe": program, r"Bin\Sub\b.exe": program, r"Bin\Sub\README": b"data"})
+        self.assertEqual(launches, started(r'"C:\Work\a.exe"', r'"C:\Work\Out\a.exe"'))
+        self.assertNotIn(r"c:\work\out\sub\b.exe", disk)
+        self.assertNotIn(r"c:\work\list\a.exe", disk)
+        self.assertEqual(disk[r"c:\work\tree\sub\readme"], b"data")
+
+    def test_prompted_delete_and_copy_are_uncertain(self):
+        launches, _, world = self.run_batch('xcopy /p a.exe Backup\\\ndel /p a.exe\na.exe', [("a.exe", b"a")])
+        self.assertEqual(launches, [("a.exe", "", True, ROOT, b"a")])
+        self.assertIsNone(world.state(ROOT + r"\Backup\a.exe"))
+
     def test_cmd_odd_quoting_and_start_directory(self):
         code = r'cmd /c "start /wait /b "fixture" /d Bin a.exe "two words""'
         self.assertEqual(self.run_batch(code, [(r"Bin\a.exe", b"a")], direct=True)[0],
                          [(r"bin\a.exe", '"two words"', False, ROOT + r"\Bin", b"a")])
         self.assertEqual(self.run_batch('cmd /c "a.exe marker"', [("a.exe", b"a")], direct=True)[0],
                          [("a.exe", "marker", False, ROOT, b"a")])
+        self.assertEqual(self.run_batch('"tool-cmd.exe" /c a.exe', [("tool-cmd.exe", b"t"), ("a.exe", b"a")], direct=True)[0],
+                         [("tool-cmd.exe", "/c a.exe", False, ROOT, b"t")])
 
     def test_archive_tools_and_scoped_unknown_destination(self):
         zipped, tarred = BytesIO(), BytesIO()
@@ -257,6 +385,13 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(launches, [(name, arg, False, ROOT, b"new")
                                     for name, arg in ((r"copy\a.exe", "first"), (r"dest\a.exe", "second"),
                                                       (r"source\a.exe", "source"))])
+
+    def test_robocopy_retry_flags_and_nonzero_copy_status(self):
+        code = ('robocopy Bin Copy *.* /S /R:1 /W:0 && a.exe unexpected\n'
+                'Copy\\a.exe copied\n')
+        launches, disk, _ = self.run_batch(code, [("a.exe", b"a"), (r"Bin\a.exe", b"bin"), (r"Bin\README", b"text")])
+        self.assertEqual(launches, [(r"copy\a.exe", "copied", False, ROOT, b"bin")])
+        self.assertEqual(disk[(ROOT + r"\copy\readme").casefold()], b"text")
 
     def test_launch_bytes_on_both_widths(self):
         data = bytes(pe_fixture())

@@ -30,6 +30,7 @@ SCRIPT_LEX = {
 PS_NUMBERS = re.compile(r"(?:\s*(?:0[xX][\da-fA-F]{1,2}|\d{1,3})\s*,)+\s*(?:0[xX][\da-fA-F]{1,2}|\d{1,3})(?![\w.,])")
 BATCH_DUP = r"[<>]&[0-9]+"
 BATCH_ECHO = r"\becho\("
+BATCH_ECHO_HEAD = re.compile(r"\s*(?:@\s*)?echo(?:[\s.:=,;\\/]|$)", re.I)
 FILE_VERBS = {"copy": "copy", "xcopy": "copy", "move": "move", "ren": "rename", "rename": "rename",
               "del": "delete", "erase": "delete"}
 MODELED_TOOLS = {"cmd", "powershell", "pwsh", "certutil", "wmic", "forfiles", "conhost", "explorer", "pcalua", "rundll32"}
@@ -65,7 +66,8 @@ def _statements(text, kind):
         if not token:
             continue
         if token in opens:
-            nesting += 1
+            if not (batch and not nesting and BATCH_ECHO_HEAD.match(text, start)):
+                nesting += 1
         elif token in closes:
             nesting = max(0, nesting - 1)
             # A block ends its statement without a separator.
@@ -1201,11 +1203,11 @@ class Shell:
                     root, mask = ntpath.split(path)
                     if xcopy:
                         destination = shell_path(target, self.cwd)
-                        return self.transfer_tree(verb, root, destination, guard, True, mask)
+                        return self.transfer_tree(verb, root, destination, guard, True, "*" if mask == "*.*" else mask)
                     items = (child for child, directory in self.entries(root)
                              if not directory and fnmatchcase(ntpath.basename(child).casefold(), mask.casefold()))
                 else:
-                    items = self.glob(path, deleting=verb == "delete", directories=directories) if wildcard else ()
+                    items = self.glob(path, deleting=verb == "delete", directories=directories and not xcopy) if wildcard else ()
                 unknown |= items is None
                 if verb == "delete" and items is None:
                     self.world.affect(path)

@@ -14,31 +14,35 @@ from urllib.parse import urlsplit
 from unpack_formats import DECODER_ERRORS, FormatError, archive_members, decode_stream, detect_format
 from unpack_shell import BATCH_DUP, FILE_VERBS, MAX_FILE, MAX_SCRIPT_LINES, _Output, _branches, _changed, _group
 from unpack_shell import _statements
-from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, MAX_SHELLS, _stem, cmd_head, shell_path, split_command_line
+from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, MAX_SHELLS, _stem, cmd_head, shell_path, split_command_line, start_target
 
 MAX_SCOPES = 32  # SETLOCAL inside SETLOCAL, as in cmd.exe.
 # What may stand in front of a command in cmd.exe.
-CMD_RUNS = re.compile(r'(?:"[^"]*?\bcmd(?:\.exe)?"|(?:[^\s"]*[\\/])?cmd(?:\.exe)?)((?:\s*/(?![ckr])[a-z](?::\w+)?)*)\s*/[ckr]\s*', re.I)
+CMD_RUNS = re.compile(r'(?:"(?:[^"]*[\\/])?cmd(?:\.exe)?"|(?:[^\s"]*[\\/])?cmd(?:\.exe)?)((?:\s*/(?![ckr])[a-z](?::\w+)?)*)\s*/[ckr]\s*', re.I)
 BATCH_COMMENT = re.compile(r"\s*@?\s*(?:::|rem(?:\s|$))", re.I)
+BATCH_LABEL = re.compile(r"^[ \t]*:([^\s:;,=&|()]+)[^\n]*", re.M)
 PATH_MODIFIER = r"~(?i:[fdpnxsatz]*)(?:\$\w+:)?"
 # cmd.exe reads %names% before it splits a line, and !names! when the command runs. One pass from left to right.
 BATCH_PERCENT = re.compile(r"%(?:(?P<percent>%)|(?P<star>\*)|(?P<modifier>" + PATH_MODIFIER + r")?(?P<digit>[0-9])"
                            r"|(?P<name>[^%:\n]+)(?::(?P<change>[^%\n]*))?%)", re.I)
 BATCH_DYNAMIC = {"cd", "cmdcmdline", "cmdextversion", "date", "errorlevel", "highestnumanodenumber", "random", "time"}
-BATCH_DELAYED = re.compile(r"!(?P<name>[^!:\n]+)(?::(?P<change>[^!\n]*))?!")
+BATCH_DELAYED = re.compile(r"!+(?P<name>[^!:\n]+)(?::(?P<change>[^!\n]*))?!")
+BATCH_DELAY_SCAN = re.compile(r"\^(?P<escape>.)|" + BATCH_DELAYED.pattern + r"|(?P<bang>!+)")
 BATCH_CARET = re.compile(r'("[^"\n]*"?)|\^(.?)')
 BATCH_REDIRECT = re.compile(r'"[^"\n]*"|\^.|(?:(?<![^\s)])([0-9]))?(' + BATCH_DUP
-                            + r'|(>>?|<)\s*("[^"]*"|[^\s<>&|)]+))')
+                            + r'|(>>?|<)\s*("[^"]*"|(?:\^.|[^\s<>&|)^])+))')
 CMD_BUILTINS = FILE_VERBS.keys() | {"goto", "call", "exit", "cd", "chdir", "pushd", "popd", "echo", "set",
                                     "if", "for", "start", "md", "mkdir", "rd", "rmdir", "shift", "setlocal", "endlocal",
                                     "rem", "type", "chcp"}
 CMD_ARGS = re.compile(r'(?:"[^"]*"|[^\s;=,"])+')
 COMPARISONS = {"equ": operator.eq, "neq": operator.ne, "lss": operator.lt, "leq": operator.le,
                "gtr": operator.gt, "geq": operator.ge}
-BATCH_TOOLS = {"7z", "7za", "7zr", "unrar", "tar", "expand", "extrac32", "makecab", "robocopy", "replace"}
+BATCH_TOOLS = {"7z", "7za", "7zr", "unrar", "tar", "expand", "extrac32", "makecab", "robocopy", "replace", "xcopy"}
 OBSERVED_TOOLS = {"at", "bcdedit", "bitsadmin", "curl", "mklink", "subst", "vssadmin", "waitfor"}
 BATCH_CODEPAGES = {"437": "cp437", "850": "cp850", "1252": "cp1252", "65001": "utf-8"}
 BATCH_URL = re.compile(r"(?:https?|ftp)://", re.I)
+CMD_EXTENSION_VERSION = 2
+BATCH_UNRESOLVED = re.compile(r"%[~\w][^%\s]*%|%~?[0-9A-Za-z]\b")
 CURL_VALUES = {"-A", "-b", "-c", "-d", "-e", "-H", "-u", "-U", "-x", "-X", "-K", "--header", "--data", "--data-raw",
                "--cookie", "--cookie-jar", "--proxy", "--user", "--proxy-user", "--request", "--referer", "--user-agent", "--config"}
 
@@ -97,7 +101,7 @@ def _path_part(value, modifier, shell):
         if not folders or folders.casefold() == f"%{name.casefold()}%":
             return None
         for folder in shell.world.limit(folders.split(";"), MAX_MENTIONS):
-            candidate = ntpath.join(folder.strip('"'), path)
+            candidate = shell_path(ntpath.join(folder.strip('"'), path), shell.cwd)
             found = shell.exists(candidate)
             if found is None:
                 return None
@@ -159,6 +163,9 @@ def _forfiles_runs(command, args, world, cwd):
 class BatchFiles:
     """How cmd.exe reads its files and command lines."""
 
+    extensions = True
+    argument_tail = ""
+
     def _batch_expand(self, text, pattern=BATCH_PERCENT):
         """Replace %names% or !names! in one pass. What is not known stays as written."""
         self.world.within(len(text) <= MAX_COMMAND_LINE)
@@ -179,47 +186,56 @@ class BatchFiles:
 
     def _batch_reference(self, match):
         found = match.groupdict()
+        if found.get("escape") is not None:
+            return found["escape"]
+        if found.get("bang"):
+            return ""
         if found.get("name") is None:  # %%, %* and %1: a batch file has them, a command line leaves them.
             if not self.path:
                 return None
             if found["percent"]:
                 return "%"
             if found["star"]:
-                return " ".join(self.arguments)[:MAX_COMMAND_LINE]
+                return self.argument_tail[:MAX_COMMAND_LINE]
             number, modifier = int(found["digit"]), found["modifier"]
             params = getattr(self, "parameters", (f'"{self.path}"' if " " in self.path else self.path, *self.arguments))
             value = params[number] if number < len(params) else ""
             if modifier:
+                if number == 0 and modifier != "~" and value.startswith(":"):
+                    value = self.path
                 return _path_part(value, modifier, self)
             return value
         name = found["name"].casefold()
         reference = f"%{name}%"
         if name in self.names:
             value = self.names[name]
-        elif name == "errorlevel" and self.status is not None:
-            value = str(self.status)
-        elif name == "cd" and self.cwd not in ("", None):
-            value = self.cwd
         else:
             value = self.expand(f"%{found['name']}%")
+            if value.casefold() == reference:
+                if name == "errorlevel" and self.status is not None:
+                    value = str(self.status)
+                elif name == "cd" and self.cwd:
+                    value = self.cwd
+                elif name == "cmdextversion" and self.extensions is True:
+                    value = str(CMD_EXTENSION_VERSION)
         if value.casefold() == reference:
-            if name in self.names or name in BATCH_DYNAMIC or not self.path or not self.names_known:
+            if name in self.names or name in BATCH_DYNAMIC or not self.names_known or not self.path and "bang" not in found:
                 return None
             return found["change"] or ""  # Never set. A batch file reads that as nothing, a command line as it stands.
         return _changed(value, found["change"])
 
     def _delayed(self, text):
         """!NAME! takes its value when the command runs, also inside a group."""
-        return self._batch_expand(text, BATCH_DELAYED) if self.delayed else text
+        return self._batch_expand(text, BATCH_DELAY_SCAN) if self.delayed and "!" in text else text
 
     def batch(self, code, doubtful=False, depth=0):
         """Follow labels and the common built-ins that govern execution."""
         code = re.sub(r"(?<!\^)((?:\^\^)*)\^\r?\n", r"\1", code)
         code = "\n".join(line if not BATCH_COMMENT.match(line) and self.world.within(len(line) <= MAX_COMMAND_LINE) else ""
                          for line in self.world.limit(code.split("\n"), MAX_SCRIPT_LINES))
+        code = BATCH_LABEL.sub(r":\1", code)
         parts = list(self.world.limit(_statements(code, ".bat"), MAX_SCRIPT_LINES))
-        labels = {part[1:].casefold(): index for index, (_, part) in enumerate(parts)
-                  if re.fullmatch(r":[^\s:]+", part)}
+        labels = {label[1].casefold(): index for index, (_, part) in enumerate(parts) if (label := BATCH_LABEL.match(part))}
         frame = self._batch_frame(parts, labels, False, depth)
         while True:
             try:
@@ -241,7 +257,9 @@ class BatchFiles:
                 elif not re.match(rb"\s*@?\s*(?:(?:echo\s+off|cls|rem)\b|::|$)", line, re.I):
                     prologue = False
             decoded = "\n".join(lines)
-        self.arguments = _cmd_arguments(command)[1:]
+        program = CMD_ARGS.match(command)
+        self.argument_tail = command[program.end():].lstrip() if program else ""
+        self.arguments = _cmd_arguments(self.argument_tail)
         return self.batch(decoded, self.doubtful)
 
     def _batch_frame(self, parts, labels, doubtful, depth, position=0):
@@ -251,7 +269,8 @@ class BatchFiles:
             return (yield from self._batch_list(parts, labels, doubtful, depth, position))
         finally:
             while len(self.scopes) > self.scope_base:
-                self.scope(*self.scopes.pop())
+                self.extensions, *state = self.scopes.pop()
+                self.scope(*state)
             self.scope_base, self.left = previous
 
     def _batch_for(self, rest, doubtful, depth, parts, labels):
@@ -260,6 +279,7 @@ class BatchFiles:
             return
         options, variable, values, body = loop.groups()
         options = options.strip()
+        values = self._delayed(values)
         waiting = False
         if re.fullmatch(r"/l", options, re.I):
             nums = re.fullmatch(r"\s*(-?\d{1,10})\s*,\s*(-?\d{1,10})\s*,\s*(-?\d{1,10})\s*", values)
@@ -272,14 +292,19 @@ class BatchFiles:
                 elements = (None,)
         elif match := re.fullmatch(r'/f(?:\s+"([^"]*)")?', options, re.I):
             elements = yield from self._batch_for_text(match[1] or "", values, doubtful, depth)
-        elif not options and "%" not in values:
-            elements = []
-            for value in self.world.limit(_cmd_arguments(values), MAX_SCRIPT_LINES):
-                matches = self.glob(value) if "*" in value or "?" in value else (value,)
-                if matches is None:
-                    elements.append(None)
-                else:
-                    elements.extend((match,) for match in self.world.limit(matches, MAX_SCRIPT_LINES))
+        elif options.casefold() in ("", "/d") and "%" not in values:
+            elements = self._batch_for_words(values, bool(options))
+        elif recursive := re.fullmatch(r'/r(?:\s+("[^"]*"|[^\s"]+))?', options, re.I):
+            root = shell_path(recursive[1] or ".", self.cwd)
+            masks = tuple(self.world.limit(_cmd_arguments(values), MAX_MENTIONS))
+            if root and self.exists(root, directory=True) is True and all(
+                    not ntpath.dirname(mask.strip('"')) and re.search(r"[*?]", mask) for mask in masks):
+                elements = ((path,) for path, directory in self.world.limit(self.entries(root), MAX_SCRIPT_LINES)
+                            if not directory and any(
+                    mask.strip('"') in ("*", "*.*") or fnmatchcase(ntpath.basename(path).casefold(), mask.strip('"').casefold())
+                    for mask in masks))
+            else:
+                elements = () if root and self.exists(root, directory=True) is False else (None,)
         else:
             elements = (None,)
         for row in self.world.limit(elements, MAX_SCRIPT_LINES):
@@ -310,6 +335,24 @@ class BatchFiles:
         if waiting:
             return "?:eof"
 
+    def _batch_for_words(self, values, directories):
+        for value in self.world.limit(_cmd_arguments(values), MAX_SCRIPT_LINES):
+            if "*" not in value and "?" not in value:
+                yield (value,)
+                continue
+            paths = self.glob(value, directories=directories)
+            if paths is None:
+                yield None
+                continue
+            for path in self.world.limit(paths, MAX_SCRIPT_LINES):
+                if directories:
+                    if self.exists(path, directory=True) is not True:
+                        continue
+                    path = path.strip('"')
+                    if value.startswith('"'):
+                        path = f'"{path}"'
+                yield (path,)
+
     def _batch_for_text(self, spec, source, doubtful, depth):
         options = {}
         for option in re.finditer(r"(?:^|\s)(usebackq|skip|tokens|eol|delims)(?:=(.*?))?(?=\s+\w+=|\s+usebackq\b|$)", spec, re.I):
@@ -324,17 +367,18 @@ class BatchFiles:
         if source[0] == source[-1] == literal:
             inputs = (source[1:-1],)
         elif source[0] == source[-1] == command:
-            reader = self.__class__(self.world, cwd=self.cwd, delayed=self.delayed, doubtful=doubtful or self.doubtful)
+            reader = self.__class__(self.world, cwd=self.cwd, doubtful=doubtful or self.doubtful)
             reader.names, reader.names_known = self.names.copy(), self.names_known
             reader.batch_encoding = getattr(self, "batch_encoding", "cp1252")
             reader.output = _Output(min(MAX_FILE, max(0, self.world.work)))
             nested = re.sub(r"\^([&|<>^])", r"\1", source[1:-1])
             if wrapper := CMD_RUNS.match(nested):
-                options = wrapper[1].casefold()
-                nested = _cmd_body(nested[wrapper.end():].strip(), options, lambda path: bool(self.exists(path)))
-                if "/u" in options.split():
+                switches = wrapper[1].casefold()
+                nested = _cmd_body(nested[wrapper.end():].strip(), switches, lambda path: bool(self.exists(path)))
+                if "/u" in switches.split():
                     reader.batch_output_encoding = "utf-16le"
-                reader.delayed = options.rfind("/v:on") > options.rfind("/v:off")
+                reader.delayed = switches.rfind("/v:on") > switches.rfind("/v:off")
+                reader.extensions = switches.rfind("/e:off") <= switches.rfind("/e:on")
             yield from reader.batch(nested, doubtful, depth + 1)
             inputs = (reader.output.data,)
         else:
@@ -354,6 +398,7 @@ class BatchFiles:
             wanted.extend(range(int(span[1]), int(span[2] or span[1]) + 1))
             if not self.world.within(len(wanted) <= MAX_MENTIONS):
                 return (None,)
+        wanted.sort()
         word = re.compile("[^" + re.escape(delimiters) + "]+") if delimiters else re.compile(".+", re.S)
         rows = []
         for raw in inputs:
@@ -368,11 +413,11 @@ class BatchFiles:
                 if not line or eol and line.lstrip(delimiters).startswith(eol[0]):
                     continue
                 fields = list(islice(word.finditer(line), max(wanted or [1])))
-                if wanted and max(wanted) > len(fields):
+                if wanted and wanted[0] > len(fields):
                     continue
-                row = [fields[index - 1][0] for index in wanted]
+                row = [fields[index - 1][0] if index <= len(fields) else "" for index in wanted]
                 if remainder:
-                    offset = fields[max(wanted) - 1].end() if wanted else 0
+                    offset = fields[min(max(wanted), len(fields)) - 1].end() if wanted else 0
                     row.append(line[offset:].lstrip(delimiters))
                 if not self.world.within(len(rows) < MAX_SCRIPT_LINES):
                     return rows
@@ -470,7 +515,8 @@ class BatchFiles:
         def strip_redirect(match):
             if not match[2]:
                 return match[0]
-            redirects.append((match[1], match[2], match[3], match[4]))
+            name = BATCH_CARET.sub(lambda m: m[1] or m[2] or "", match[4]) if match[4] else None
+            redirects.append((match[1], match[2], match[3], name))
             return ""
 
         # Remove leading redirections before identifying a group, then read only its trailing ones.
@@ -542,27 +588,41 @@ class BatchFiles:
             test = rest[head.end():]
             unary = re.fullmatch(r'(exist|defined|errorlevel|cmdextversion)\s+("[^"]*"|\S+)\s+(.+)', test, re.I | re.S)
             compare = re.fullmatch(r'("[^"]*"|[^\s=]*)\s*==\s*("[^"]*"|\S+)\s+(.+)', test, re.S)
+
+            def operand(word):
+                return self._delayed(BATCH_CARET.sub(lambda m: m[1] or m[2] or "", word))
+
+            def uncertain(word):
+                return BATCH_UNRESOLVED.search(word) or self.delayed is not False and BATCH_DELAYED.search(word)
+
             known, tail = None, ""
             if unary:
                 key, value, tail = unary.groups()
-                key, value = key.casefold(), self._delayed(value.strip('"'))
+                key, value = key.casefold(), operand(value).strip('"')
                 if key == "exist":
-                    known = self.exists(value)
+                    if "*" in value or "?" in value:
+                        matches = self.glob(value, directories=True)
+                        known = None if matches is None else bool(matches)
+                    else:
+                        known = self.exists(value)
                 elif key == "defined":
                     value = self._batch_name(value)
                     known = None if value is None else bool(value)
                 elif key == "errorlevel" and self.status is not None and re.fullmatch(r"-?[0-9]{1,10}", value):
                     known = self.status >= int(value)
+                elif key == "cmdextversion" and re.fullmatch(r"[0-9]{1,10}", value):
+                    known = False if self.extensions is False else (
+                        CMD_EXTENSION_VERSION >= int(value) if self.extensions is True else None)
             elif compare:
                 first, second, tail = compare.groups()
-                first, second = self._delayed(first), self._delayed(second)
-                if not re.search("[%!]", first + second):
+                first, second = operand(first), operand(second)
+                if not (uncertain(first) or uncertain(second)):
                     known = first.casefold() == second.casefold() if head[1] else first == second
             elif other := re.fullmatch(r'("[^"]*"|\S+)\s+(equ|neq|lss|leq|gtr|geq)\s+("[^"]*"|\S+)\s+(.+)', test, re.I | re.S):
                 first, op, second, tail = other.groups()
-                first, second = self._delayed(first), self._delayed(second)
-                if not re.search("[%!]", first + second):
-                    if all(re.fullmatch(r"[0-9]{1,10}", item) for item in (first, second)):
+                first, second = operand(first), operand(second)
+                if not (uncertain(first) or uncertain(second)):
+                    if all(re.fullmatch(r"[+-]?[0-9]{1,10}", item) for item in (first, second)):
                         first, second = int(first), int(second)
                     elif head[1]:
                         first, second = first.casefold(), second.casefold()
@@ -585,7 +645,7 @@ class BatchFiles:
             return (yield from self._batch_for(rest, doubtful, depth, parts, labels))
         if verb == "goto":
             label = rest.casefold().lstrip(":")
-            return ":eof" if label == "eof" else label
+            return ":eof" if rest.casefold() == ":eof" and self.extensions is True else label
         if verb == "rem":
             return
         if verb == "exit":
@@ -598,14 +658,17 @@ class BatchFiles:
         if verb == "call" and rest.startswith(":"):
             label, *arguments = _cmd_arguments(rest)
             if label[1:].casefold() in labels:
-                previous = self.arguments, getattr(self, "parameters", (self.path, *self.arguments))
-                self.arguments, self.parameters = tuple(arguments), (self.path, *arguments)
+                previous = self.arguments, getattr(self, "parameters", (self.path, *self.arguments)), self.argument_tail
+                self.arguments, self.parameters = tuple(arguments), (label, *arguments)
+                self.argument_tail = rest[len(label):].lstrip()
                 try:
                     flow = yield from self._batch_frame(parts, labels, doubtful, depth + 1, labels[label[1:].casefold()] + 1)
                     if flow in (":exit", "?:exit"):
                         return flow
                 finally:
-                    self.arguments, self.parameters = previous
+                    self.arguments, self.parameters, self.argument_tail = previous
+            else:
+                self.result(False, doubtful)
             return
         if verb == "call":  # CALL reads the %names% of its command once more.
             self.called = True
@@ -628,30 +691,41 @@ class BatchFiles:
             self._batch_set(rest, doubtful, stdin)
             return
         if verb in ("setlocal", "endlocal"):
+            if not self.path:
+                return
             if verb == "setlocal":
                 if not self.world.within(len(self.scopes) - self.scope_base < MAX_SCOPES):
                     return
-                self.scopes.append((self.names.copy(), self.delayed, self.cwd))
-                for option in rest.casefold().split():
+                options = rest.casefold().split()
+                if set(options) - {"enableextensions", "disableextensions", "enabledelayedexpansion", "disabledelayedexpansion"}:
+                    self.result(False, doubtful)
+                    return
+                self.scopes.append((self.extensions, self.names.copy(), self.delayed, self.cwd))
+                for option in options:
                     if option in ("enabledelayedexpansion", "disabledelayedexpansion"):
                         self.delayed = None if doubtful else option.startswith("enable")
-                if rest:
-                    self.result(True, doubtful)
+                    elif option in ("enableextensions", "disableextensions"):
+                        self.extensions = None if doubtful else option.startswith("enable")
+                self.result(bool(rest), doubtful)
             elif len(self.scopes) > self.scope_base:
-                names, delayed, cwd = self.scopes.pop()
+                extensions, names, delayed, cwd = self.scopes.pop()
                 if doubtful:
                     names = {name: value if self.names.get(name) == value else f"%{name}%"
                              for name, value in (self.names | names).items()}
                     delayed = delayed if delayed == self.delayed else None
+                    extensions = extensions if extensions == self.extensions else None
                     cwd = cwd if cwd == self.cwd else None
+                self.extensions = extensions
                 self.scope(names, delayed, cwd)
             return
         if verb in ("cd", "chdir", "pushd", "popd"):
             path = re.sub(r"^/d\s+", "", rest, flags=re.I)
             drive = ntpath.splitdrive(path.strip('"'))[0]
-            if verb in ("cd", "chdir") and (not path or drive and not rest.casefold().startswith("/d ")
-                                           and self.cwd and drive.casefold() != self.cwd[:2].casefold()):
-                self.result(self.exists(path, directory=True) if path and len(path) > 2 else True, doubtful)
+            if verb in ("cd", "chdir") and not path:
+                self._batch_output(self.cwd + "\r\n" if self.cwd else None, doubtful)
+            elif verb in ("cd", "chdir") and drive and not rest.casefold().startswith("/d ") and (
+                    self.cwd and drive.casefold() != self.cwd[:2].casefold()):
+                self.result(self.exists(path, directory=True) if len(path) > 2 else True, doubtful)
             else:
                 self.location(path, doubtful, push=verb == "pushd", pop=verb == "popd")
             return
@@ -695,11 +769,16 @@ class BatchFiles:
             args = _cmd_arguments(rest)
             paths = [arg for arg in args if not arg.startswith("/")]
             switches = {arg.casefold() for arg in args if arg.startswith("/")}
-            if "/b" in switches and switches <= {"/b", "/a-d", "/a:-d"} and len(paths) <= 1:
+            files_only = bool(switches & {"/a-d", "/a:-d"})
+            dirs_only = bool(switches & {"/ad", "/a:d"})
+            if "/b" in switches and switches <= {"/b", "/a-d", "/a:-d", "/ad", "/a:d"} and len(paths) <= 1:
                 path = paths[0].strip('"') if paths else "."
                 if self.exists(path, directory=True) is True:
                     path = ntpath.join(path, "*")
-                items = self.glob(path) if "*" in path or "?" in path else (path,) if self.exists(path) is True else None
+                items = (self.glob(path, directories=not files_only) if "*" in path or "?" in path
+                         else (path,) if self.exists(path) is True else None)
+                if dirs_only and items is not None:
+                    items = tuple(item for item in items if self.exists(item, directory=True) is True)
                 self._batch_output(None if items is None else "".join(ntpath.basename(item.strip('"')) + "\r\n"
                                                                      for item in self.world.limit(items, MAX_MENTIONS)), doubtful)
                 self.result(bool(items) if items is not None else None, doubtful)
@@ -707,7 +786,7 @@ class BatchFiles:
         if _stem(split_command_line(line)[0]) == "certutil" and self.certutil(line, doubtful):
             self._batch_output(None, doubtful)
             return
-        if self.batch_tool(line, doubtful):
+        if verb != "xcopy" and self.batch_tool(line, doubtful):
             self._batch_output(None, doubtful)
             return
         if verb in FILE_VERBS or verb in ("attrib", "md", "mkdir", "rd", "rmdir"):
@@ -718,7 +797,7 @@ class BatchFiles:
         if stdin:
             self.world.unknown_command(line, self.cwd, stdin[:MAX_COMMAND_LINE].decode("cp1252", "replace"))
         self._batch_output(None, doubtful)
-        unresolved = re.search(r"%[~\w][^%\s]*%|%~?[0-9A-Za-z]\b", line)
+        unresolved = BATCH_UNRESOLVED.search(line)
         flow = yield from self._batch_start(line.rstrip(), verb, doubtful or bool(unresolved) or self.delayed is None and "!" in line)
         if flow:
             return flow
@@ -728,6 +807,11 @@ class BatchFiles:
     def _batch_start(self, line, verb, doubtful):
         """Start a program. Another batch file goes on in the same cmd.exe and leaves its variables and its folder behind."""
         called, self.called = self.called, False
+        if verb == "start":
+            _, folder = start_target(line)
+            if folder and self.exists(folder, directory=True) is False:
+                self.result(False, doubtful)
+                return
         program = split_command_line(line)[0]
         self.waits_for, self.returned = "" if verb == "start" else _stem(program), None
         try:
@@ -757,8 +841,8 @@ class BatchFiles:
         if state is None:
             self.world.spend(len(self.names))
             return (self.names.copy(), self.names_known, self.cwd, list(self.locations), self.delayed, list(self.scopes),
-                    self.left)
-        self.names, self.names_known, self.cwd, self.locations, self.delayed, self.scopes, self.left = state
+                    self.left, self.extensions)
+        self.names, self.names_known, self.cwd, self.locations, self.delayed, self.scopes, self.left, self.extensions = state
         return state
 
     def batch_inherit(self, other, doubtful=False):
@@ -768,9 +852,11 @@ class BatchFiles:
             self.names = {name: value if self.names.get(name) == other.names.get(name) else f"%{name}%"
                           for name, value in (self.names | other.names).items()}
             self.cwd = self.cwd if self.cwd == other.cwd else None
+            self.extensions = self.extensions if self.extensions == other.extensions else None
         else:
             self.names, self.cwd, self.locations = dict(other.names), other.cwd, list(other.locations)
             self.status, self.ok, self.delayed = other.status, other.ok, other.delayed
+            self.extensions = other.extensions
             self.batch_encoding = getattr(other, "batch_encoding", "cp1252")
         self.names_known = self.names_known and other.names_known
 
@@ -851,13 +937,13 @@ class BatchFiles:
             self.result(None if None in known else all(known), doubtful)
             return
         if verb == "more":
-            offset = re.fullmatch(r'\+(\d{1,9})(?:\s+("[^"]*"|\S+))?', rest.rstrip())
+            offset = re.fullmatch(r'(?:\+(\d{1,9})(?:\s+|$))?("[^"]*"|\S+)?', rest.rstrip())
             data = (self.read_file(offset[2]) if offset[2] else stdin) if offset else None
             if data is None or not self.world.spend(len(data)):
                 self._batch_output(None, doubtful)
                 self.result(None, doubtful)
                 return
-            output = b"".join(islice(BytesIO(data), int(offset[1]), None))
+            output = b"".join(islice(BytesIO(data), int(offset[1] or 0), None))
             self._batch_output(output, doubtful)
             self.result(True, doubtful)
             return
@@ -898,9 +984,16 @@ class BatchFiles:
         parts = split_command_line(line)
         flags = ("-decode", "-decodehex")
         mode = next((arg.casefold() for arg in parts[1:] if arg.casefold() in flags), "")
-        if not mode:
-            return False
         operands = [arg for arg in parts[1:] if not arg.startswith("-")]
+        if not mode:
+            options = {arg.casefold() for arg in parts[1:] if arg.startswith("-")}
+            if {"-urlcache", "-f"} <= options and operands and operands[-1].casefold() != "delete" and BATCH_URL.match(operands[0]):
+                self.world.observation("download-url", operands[0], doubtful)
+                if "-split" in options and len(operands) == 2:
+                    self.write_file(operands[1], (None,), True)
+                self.status = self.ok = None
+                return True
+            return False
         if len(operands) not in (2, 3):
             self.result(False, doubtful)
             return True
@@ -938,6 +1031,10 @@ class BatchFiles:
         verb = _stem(program)
         if verb not in BATCH_TOOLS:
             return False
+        if verb == "xcopy":
+            head = re.match(r'"[^"]*"|\S+', line)
+            self._batch_files(verb, line[head.end():].lstrip(), doubtful)
+            return True
         if verb == "robocopy":
             return self._robocopy(args, doubtful)
         if verb == "replace":
@@ -1009,7 +1106,8 @@ class BatchFiles:
     def observe_tool(self, verb, args, line, doubtful):
         if verb not in OBSERVED_TOOLS and not (verb in ("net", "net1") and args and args[0].casefold() == "use"):
             return False
-        if verb == "bitsadmin" and args and args[0].casefold() in ("/transfer", "/addfile"):
+        if verb == "bitsadmin" and args and args[0].casefold() in ("/transfer", "/addfile") and (
+                args[0].casefold() != "/transfer" or "/upload" not in (arg.casefold() for arg in args[2:])):
             for url, path in self.world.limit(zip(args, args[1:]), MAX_MENTIONS):
                 if BATCH_URL.match(url):
                     self.world.observation("download-url", url, doubtful)
@@ -1033,8 +1131,16 @@ class BatchFiles:
                     outputs.append(None)
                 elif arg.startswith("--output="):
                     outputs.append(arg.partition("=")[2])
-                elif arg.startswith("-o") and not arg.startswith("--"):
-                    outputs.append(arg[2:])
+                elif arg.startswith("--output-dir="):
+                    folder = arg.partition("=")[2]
+                elif arg.startswith("--url=") and BATCH_URL.match(url := arg.partition("=")[2]):
+                    urls.append(url)
+                    self.world.observation("download-url", url, doubtful)
+                elif short := re.fullmatch(r"-[fLskS#vg]*(o|O)(.*)", arg):
+                    if short[1] == "o" and not short[2]:
+                        flag = "-o"
+                    elif short[1] == "o" or not short[2]:
+                        outputs.append(short[2] if short[1] == "o" else None)
                 elif BATCH_URL.match(arg):
                     urls.append(arg)
                     self.world.observation("download-url", arg, doubtful)
@@ -1152,7 +1258,7 @@ class BatchFiles:
         paths = [arg for arg in args if not arg.startswith("/")]
         flags = {arg.casefold() for arg in args if arg.startswith("/")}
         supported = {"/s", "/e", "/is", "/it", "/njh", "/njs", "/np", "/ndl", "/nfl"}
-        if len(paths) < 2 or flags - supported:
+        if len(paths) < 2 or any(not re.fullmatch(r"/[rw]:[0-9]{1,10}", flag) for flag in flags - supported):
             return False
         source, target, *masks = paths
         if self.exists(source, directory=True) is not True:
@@ -1163,7 +1269,7 @@ class BatchFiles:
         if self.mkdir(dst, doubtful, force=True) is False:
             self.result(False, doubtful)
             return True
-        status = True
+        copied = False
         for item, directory in self.entries(src):
             relative = ntpath.relpath(item, src)
             if not flags & {"/s", "/e"} and "\\" in relative:
@@ -1171,7 +1277,7 @@ class BatchFiles:
             target = ntpath.join(dst, relative)
             if directory and "/e" in flags:
                 self.mkdir(target, doubtful, force=True)
-            elif not directory and any(fnmatchcase(ntpath.basename(item).casefold(), mask.casefold())
+            elif not directory and any(mask in ("*", "*.*") or fnmatchcase(ntpath.basename(item).casefold(), mask.casefold())
                                        for mask in masks or ("*",)):
                 self.mkdir(ntpath.dirname(target), doubtful, force=True)
                 exists = self.exists(target)
@@ -1180,9 +1286,8 @@ class BatchFiles:
                     continue
                 ambiguous = exists is None or exists and (data is None or old is None or len(data) == len(old))
                 wrote = self.write_file(target, (data,), doubtful or ambiguous)
-                status = None if wrote is None or status is None else status and wrote
-        self.result(status, doubtful)
-        self.status = None  # Successful copies can still set a nonzero exit code.
+                copied |= wrote is True
+        self.status, self.ok = None, False if copied and not doubtful else None
         return True
 
     def _batch_files(self, verb, rest, doubtful):
@@ -1193,6 +1298,9 @@ class BatchFiles:
         args = [arg.strip('"') for arg in tokens if not arg.startswith("/")
                 and not (verb == "attrib" and re.fullmatch(r"[+-][a-z]", arg, re.I))]
         if verb in FILE_VERBS:
+            if verb == "xcopy" and "/l" in options:
+                self.result(None, doubtful)
+                return
             op = FILE_VERBS[verb]
             if verb == "copy" and "+" in args:
                 args = [arg for arg in args if arg != "+"]
@@ -1202,14 +1310,21 @@ class BatchFiles:
                     args.append(args[0])  # With no destination, COPY concatenates into its first operand.
             modes = re.findall(r'"[^"]*"|(?<!\S)/([ab])(?=\s|$)', rest, re.I) if verb == "copy" else []
             mode = next((mode.casefold() for mode in reversed(modes) if mode), None)
+            if verb in ("copy", "xcopy") and len(args) == 1:
+                args.append(".")
             if verb == "xcopy" and len(args) >= 2 and self.exists(args[-1]) is not True:
                 if not args[-1].endswith(("\\", "/")):
-                    doubtful |= "/i" not in options or not (self.exists(args[0], directory=True) or re.search(r"[?*]", args[0]))
-                    if "/i" in options:
+                    if "/i" in options and (self.exists(args[0], directory=True) is True or re.search(r"[?*]", args[0])):
                         args[-1] += "\\"
+                    else:
+                        doubtful = True
+                        if target := shell_path(args[-1], self.cwd):
+                            self.world.affect(target, tree=True)
             replace = None if "/-y" in options and op not in ("delete", "rename") else op != "rename"
-            if verb == "copy" and op == "copy" and args and self.exists(args[0], directory=True) is True:
+            if (verb == "copy" and op == "copy" or verb == "xcopy" and not options & {"/s", "/e"}) and (
+                    args and self.exists(args[0], directory=True) is True):
                 args[0] = ntpath.join(args[0], "*")
+            doubtful |= "/p" in options and (op == "delete" or verb == "xcopy") or verb == "xcopy" and "/w" in options
             success = self.change_files(op, args, doubtful, replace=replace, join=verb == "copy",
                                         ascii_copy=mode == "a" if mode else None, directories=verb in ("xcopy", "move", "ren", "rename"),
                                         recurse=bool(options & {"/s", "/e"}), xcopy=verb == "xcopy")

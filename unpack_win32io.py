@@ -782,13 +782,21 @@ class Win32IO:
             if ntpath.basename(program).casefold().removesuffix(".exe") in ("regsvr32", "rundll32"):
                 return ()
             # A shell tries every extension of PATHEXT in one folder before it goes on to the next.
-            if folder is not None and not ntpath.splitext(program)[1] and (found := on_path(part, folder)):
-                return found
+            if folder is not None and not ntpath.splitext(program)[1]:
+                extensions = path_extensions()
+                if found := on_path(part, folder, extensions):
+                    return found
+                if ".exe" not in extensions and _stem(program) not in SHELLS | RUNNERS | WINDOWS_TOOLS:
+                    return []
             return [(item, *match, calls, world.state(item["path"]) is not True) for item in (self.own_file, *self.disk.values())
                     if world.state(item["path"]) is not False and not self.path_removed(item["path"])
                     and (match := started_as(part, item["path"], folder, allow_relative=folder is None))] or on_path(part, folder)
 
-        def on_path(part, folder):
+        def path_extensions():
+            listed = world.expand("%PATHEXT%").casefold().split(";", 32)[:32]
+            return tuple(ending for ending in listed if re.fullmatch(r"\.\w+", ending)) or PATH_EXTENSIONS
+
+        def on_path(part, folder, extensions=None):
             """The program of a command that names no folder, or no extension, where Windows finds it by itself."""
             first = re.match(r'(powershell )?(?:& ?)?("[^"]+"|[^\s"]+)', part)
             name = first[2].strip('"') if first else ""
@@ -797,8 +805,7 @@ class Win32IO:
                 return []
             names = [name]
             if not ntpath.splitext(name)[1]:
-                listed = [ending for ending in world.expand("%PATHEXT%").casefold().split(";", 32)[:32] if re.fullmatch(r"\.\w+", ending)]
-                names = [name + ending for ending in ([".ps1"] if first[1] else []) + (listed or list(PATH_EXTENSIONS))]
+                names = [name + ending for ending in ((".ps1",) if first[1] else ()) + (extensions or path_extensions())]
             for entry in (place,) if place else (folder or "", *world.expand("%PATH%")[:8191].split(";", 32)[:32]):
                 root = shell_path(entry.strip(' "'), folder)
                 for path in (ntpath.join(root, name) for name in names) if root else ():
@@ -919,7 +926,10 @@ class Win32IO:
             part = inner
             if start_dir:
                 folder = target_dir = shell_path(start_dir, folder)
-                if folder is not None and world.state(folder, directory(folder), directory=True) is not True:
+                state = world.state(folder, directory(folder), directory=True) if folder is not None else None
+                if state is False:
+                    return
+                if state is None:
                     folder = target_dir = None
             if not part:
                 return

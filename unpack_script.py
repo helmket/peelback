@@ -75,8 +75,12 @@ def _command_contexts(command, world, cwd, depth, doubtful):
     if inner != command and _stem(split_command_line(inner)[0]) in MODELED_TOOLS | BATCH_TOOLS | OBSERVED_TOOLS and not (
             POWERSHELL_RUNS.match(command) and _unread_target(inner)):
         current = shell_path(folder, cwd) if folder else cwd
-        if current and folder and world.state(current, world.directory(current), directory=True) is not True:
-            current = None
+        if current and folder:
+            state = world.state(current, world.directory(current), directory=True)
+            if state is False:
+                return
+            if state is None:
+                current = None
         yield from command_contexts(inner, world, current, depth + 1, doubtful or current is None)
         return
     shell = CMD_RUNS.match(command)
@@ -86,6 +90,7 @@ def _command_contexts(command, world, cwd, depth, doubtful):
                          ntpath.splitext(path)[1].casefold() in (".exe", ".com", ".bat", ".cmd"))
         delayed = options.rfind("/v:on") > options.rfind("/v:off")
         reader = _Shell(world, cwd=cwd, delayed=delayed, doubtful=doubtful)
+        reader.extensions = options.rfind("/e:off") <= options.rfind("/e:on")
         if "/u" in options.split():
             reader.batch_output_encoding = "utf-16le"
         caller = world.waiting_for("cmd")
