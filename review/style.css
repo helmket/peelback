@@ -145,6 +145,7 @@ li { margin-block:4px }
 .password { display:flex; flex-wrap:wrap; align-items:flex-end; gap:16px; margin-top:16px }
 .password label { flex:0 1 320px; margin:0 }
 .password input { display:block; width:100%; margin-top:4px }
+.password p { flex-basis:100%; margin:0; font-weight:650 }
 .output .link:not(:first-child) { margin-inline:8px }
 .outcome > details { border-top:1px solid var(--border); margin:0; padding-block:8px }
 .outcome > details:last-child { padding-bottom:0 }

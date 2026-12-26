@@ -40,6 +40,9 @@ START = "Start Peelback with docker compose up -d --build in the project folder.
 GUIDE = ("Peelback unpacks packed Windows executables and archives in an isolated container, without running them on this computer. "
          "Call unpack_file first for a summary of the findings. Then use read_report for "
          "details, and list_files and read_file for the recovered files. ")
+# The words of Python and libarchive for contents that need a password, as in engine.js.
+LOCKED = re.compile(r"is encrypted, password required|bad password|incorrect passphrase|passphrase required", re.I)
+UNREADABLE = re.compile(r"content is encrypted|header is encrypted|encrypted data is not|encryption support", re.I)
 INTEGRITY_WARNING = "Saved files failed the integrity check. Report evidence withheld. Use list_files or unpack the input again."
 
 
@@ -267,7 +270,7 @@ def _add_list(result, key, items, limit=20):
             result[key + "_omitted"] = len(items) - limit
 
 
-def _summary(folder, stage, files, mismatches):
+def _summary(folder, stage, files, mismatches, password=""):
     if mismatches:
         return _integrity_notice(mismatches)
     report = _json(stage, "report.json", files["report.json"])
@@ -321,6 +324,17 @@ def _summary(folder, stage, files, mismatches):
     if behavior:
         result["behavior"] = behavior
     _add_list(result, "warnings", [clean_text(item[:500]) + ("..." if len(item) > 500 else "") for item in warnings])
+    said = "\n".join(str(item) for item in (*warnings, report.get("error"), report.get("extraction", {}).get("reason"),
+                                           *(item.get("reason") for item in layers)))
+    if LOCKED.search(said):
+        result["password_needed"] = (("The password did not open everything. " if password else "Encrypted contents were not opened. ")
+                                     + "Ask the user for the password and call unpack_file again with it.")
+    elif UNREADABLE.search(said):
+        result["not_opened"] = ("Encrypted contents were not opened. Peelback reads encrypted ZIP files only, so a password "
+                                "does not help. The user has to extract this archive.")
+    if ("password_needed" in result or "not_opened" in result) and result.get("final_result_note", "").startswith(
+            "Part of the contents was left out"):
+        del result["final_result_note"]
     _add_list(result, "report_sections", list(report), 50)
     return result
 
@@ -338,14 +352,15 @@ def unpack_file(arguments):
         size = os.fstat(stream.fileno()).st_size
         if not 0 < size <= LIMIT:
             raise ValueError("Select a nonempty regular file up to 128 MiB.")
-        data = _http_unpack(path, stream, size, arguments.get("password", ""))
+        password = arguments.get("password", "")
+        data = _http_unpack(path, stream, size, password)
     folder.parent.mkdir(parents=True, exist_ok=True)
     folder = folder.parent.resolve(strict=True) / folder.name
     with tempfile.TemporaryDirectory(prefix=".peelback-", dir=folder.parent) as scratch:
         stage = Path(scratch)
         _extract(data, stage)
         files = _files(stage)
-        summary = _summary(folder, stage, files, _integrity(stage, files))
+        summary = _summary(folder, stage, files, _integrity(stage, files), password)
         if folder.is_symlink():
             raise ValueError("Use an empty or new output_dir.")
         # POSIX can replace an empty directory atomically.
@@ -513,6 +528,9 @@ def read_file(arguments):
     folder = _resolve_result(arguments["result"])
     path = arguments["path"]
     offset, length, view = arguments.get("offset", 0), arguments.get("length", 4096), arguments.get("view", "text")
+    # unpack_file gives the final program as a full path, which is easy to pass on as it is.
+    if Path(path).is_absolute() and Path(path).is_relative_to(folder):
+        raise ValueError(f"Pass the path relative to the result folder: {Path(path).relative_to(folder).as_posix()}")
     with _result_file(folder, path) as stream:
         size = os.fstat(stream.fileno()).st_size
         if view == "text":
@@ -549,7 +567,7 @@ TOOLS = [
      "claims to be (about), what it did in the emulator (behavior) and what its linked functions allow (can), which is no proof of use.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "Local regular file path."},
        "output_dir": {"type": "string", "description": "Optional empty output folder."},
-       "password": {"type": "string", "description": "Password of the archive. The usual ones for samples, such as infected, are tried anyway."}},
+       "password": {"type": "string", "description": "Password of an encrypted ZIP; other encrypted archives cannot be opened. The usual ones for samples, such as infected, are tried anyway."}},
        "required": ["path"]},
      "annotations": {"readOnlyHint": False}},
     {"name": "read_report", "description": "Read verified report sections. Follow next_offset and join the pages to parse the section JSON.",
@@ -563,7 +581,7 @@ TOOLS = [
      "annotations": {"readOnlyHint": True}},
     {"name": "read_file", "description": "Read result bytes as text, hex, or strings. Follow next_offset for the next page.",
      "inputSchema": {"type": "object", "properties": {"result": {"type": "string", "description": "Result id or folder."},
-       "path": {"type": "string", "description": "Relative file path inside the result."},
+       "path": {"type": "string", "description": "File path relative to the result folder, as in layers and list_files."},
        "offset": {"type": "integer", "minimum": 0, "description": "Byte offset, 0 by default."},
        "length": {"type": "integer", "minimum": 0, "maximum": 16384,
                   "description": "Byte count, up to 16 KiB. Defaults to 4096. Text pages honor character boundaries."},

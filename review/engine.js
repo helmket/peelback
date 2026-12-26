@@ -262,10 +262,14 @@ function reviewEngine() {
     // The words of Python and libarchive for a member that needs a password. A file name alone must not match.
     const said = [...list(item.warnings ?? doc.warnings), reason].join('\n');
     const locked = /is encrypted, password required|bad password|incorrect passphrase|passphrase required/i.test(said);
-    const unreadable = /content is encrypted|encrypted data is not|encryption support/i.test(said);
+    const unreadable = /content is encrypted|header is encrypted|encrypted data is not|encryption support/i.test(said);
     const messages = [];
     const packedStart = 'Peelback did not find where the original program starts, so the file still begins in the code of the packer.';
-    const failed = doc.status === 'failed' || doc.error || doc.status === 'blocked' || doc.extraction?.status === 'blocked';
+    // An archive that only a password stands in the way of is not a run that broke.
+    const shut = (locked || unreadable) && !candidates.length && doc.format !== 'pe';
+    const failed = !shut && (doc.status === 'failed' || doc.error || doc.status === 'blocked' || doc.extraction?.status === 'blocked');
+    const full = list(item.warnings ?? doc.warnings).some(w => /output limit|payloads than Peelback keeps/.test(w));
+    let extracted = 0;
     let heading;
     if (!item.checks) {
       heading = 'Saved report';
@@ -357,9 +361,11 @@ function reviewEngine() {
       heading = 'Payload extracted';
       messages.push('This file is a loader. Peelback saved the data it released while it ran in the emulator.');
     } else if (output?.[0] === 'Rebuilt file') {
-      heading = partial ? 'Incomplete rebuild' : doc.rebuilt_pe.entry_unknown ? 'Sections recovered' : 'Executable rebuilt';
+      heading = partial ? 'Incomplete rebuild' : doc.rebuilt_pe.entry_unknown ? 'Sections recovered' : 'Program unpacked';
       messages.push(missing ? 'Peelback could not recover ' + missing + (missing === 1 ? ' section.' : ' sections.') :
-        partial ? 'Peelback saved a rebuilt file but could not recover all the data.' : 'The saved file matches the report.');
+        partial ? 'Peelback saved a rebuilt file but could not recover all the data.' :
+        doc.rebuilt_pe.entry_unknown ? 'The saved file matches the report.' :
+        'Peelback unpacked this file and saved a copy of the program.');
       if (doc.rebuilt_pe.entry_unknown) messages.push(packedStart);
       const quality = doc.reconstruction_quality;
       if (quality?.imports?.complete === false) messages.push('Some links to Windows libraries are missing.');
@@ -455,20 +461,40 @@ function reviewEngine() {
       messages.push('Peelback opens Windows programs and archives. It does not read this kind of file, scripts included, ' +
         'so nothing in it was checked.');
     } else {
-      const paths = new Set(list(doc.layers).filter(layer => layer?.retained !== false).map(layer => layer?.path).filter(Boolean));
-      const count = paths.size || (output ? 1 : 0);
-      heading = !count ? locked || unreadable ? 'Protected by a password' : 'No files extracted' : count === 1 ? 'Peelback extracted one file' :
-        'Peelback extracted ' + count + ' files';
-      if (count || !(locked || unreadable)) messages.push(!count ? reason || (partial ? 'Peelback could not open the contents. See Warnings for the reason.' :
-        'Peelback found no supported content to extract.') :
+      // Count the files themselves, not the archive levels around them or what Peelback made from them.
+      const inside = directLayers(doc);
+      const parents = new Set(inside.map(layer => layer.parent));
+      const files = inside.filter(layer => layer.retained !== false && (layer.executable || !parents.has(layer.id)));
+      const paths = new Set(files.map(layer => layer.path).filter(Boolean));
+      extracted = paths.size || (output ? 1 : 0);
+      heading = !extracted ? locked || unreadable ? 'Protected by a password' : 'No files extracted' :
+        extracted === 1 ? 'Peelback extracted one file' : 'Peelback extracted ' + extracted + ' files';
+      if (!(locked || unreadable || extracted && full)) messages.push(!extracted ? reason ||
+        (partial ? 'Peelback could not open the contents. See Warnings for the reason.' :
+          'Peelback found no supported content to extract.') :
         partial ? 'Some contents could not be recovered. Open Files to see what was saved.' :
         'Open Files to preview or save individual files.');
     }
     if (locked || unreadable) {
-      messages.push('Some of the contents are protected by a password. Peelback did not open them, so nothing in them was checked.' +
+      messages.push((heading === 'Protected by a password' ? 'The contents are' : 'Some of the contents are') +
+        ' protected by a password. Peelback did not open them, so nothing in them was checked.' +
         (locked ? '' : ' It reads encrypted ZIP files only. Extract this archive yourself and add the files.'));
     }
-    if (typeof doc.final_result_note === 'string') messages.push(doc.final_result_note);
+    if (full) messages.push('Some files or data did not fit. See Warnings for what was left out.');
+    if (extracted && (locked || unreadable || full)) messages.push('Open Files to see what was saved.');
+    if (!['pe','batch','unknown'].includes(doc.format)) {
+      const scripts = list(doc.layers).filter(layer => layer?.status === 'unsupported' &&
+        /\.(bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|hta|lnk|sh|reg|py)$/i.test(layer.name));
+      if (scripts.length) {
+        messages.push('Peelback does not read or run scripts, so ' + (scripts.length === 1 ? scripts[0].name + ' was' :
+          scripts.length + ' scripts, such as ' + scripts[0].name + ', were') + ' not checked.');
+      }
+    }
+    // A password or a full output already says why something is missing.
+    if (typeof doc.final_result_note === 'string' &&
+        !((locked || unreadable || full) && doc.final_result_note.startsWith('Part of the contents was left out'))) {
+      messages.push(doc.final_result_note);
+    }
     // Layers that were not opened elsewhere on the way to the program on offer.
     if (heading !== 'Nesting limit reached' && list(doc.layers).some(layer => layer?.depth_limit)) {
       messages.push('Some programs have more inside that was not opened because of the nesting limit. ' +
@@ -485,9 +511,6 @@ function reviewEngine() {
     if (omittedOverlay) messages.push('The rebuilt file is missing ' + omittedOverlay + ' appended bytes because of the output limit.');
     messages.push(...list(doc.resources?.left_out).filter(note => typeof note === 'string'));
     if (doc.transport_limited) messages.push('The full results exceeded the output limit. This report lists the results that fit.');
-    if (list(item.warnings ?? doc.warnings).some(w => /output limit|payloads than Peelback keeps/.test(w))) {
-      messages.push('Some files or data did not fit. See Warnings for what was left out.');
-    }
     if (problems.length) messages.push('Some file checks failed. See the file checks below for details.');
     return {heading, messages, partial:output?.[0] === 'Innermost program' ? rebuiltPart : partial,
       extension:output?.[0] === 'Innermost program' && (final.dll || own?.dll || own?.mapped_dll) ? '.dll' : undefined,
@@ -541,6 +564,7 @@ function reviewEngine() {
           endedEarly && !result && !parents.has(analyzed.id) ? 'Check not finished' :
           analyzed.status === 'partial' && layer.executable && !result && !parents.has(analyzed.id) ?
             (analyzed.still_packed ? 'Possibly still packed' : 'Not fully analyzed') :
+          analyzed.status === 'partial' && !layer.executable && !parents.has(analyzed.id) ? 'Could not unpack' :
           analyzed.status === 'payload-extracted' && !parents.has(analyzed.id) ? 'Loader' :
           analyzed.still_packed && layer.status === 'duplicate' ? 'Same as an earlier layer, possibly still packed' :
           states[layer.status] ?? (analyzed.still_packed ? 'Possibly still packed' :

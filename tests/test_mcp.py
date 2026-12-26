@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "review" / "mcp_server.py"
 
 
-def make_zip(extra=None, mismatch=None, final_path="data.bin"):
+def make_zip(extra=None, mismatch=None, final_path="data.bin", warning=None):
     sample = b"Hello\x1b\xc2\x85\n" + "Wide\0écho\0".encode("utf-16le")
     report = {"format": "pe", "status": "decoded", "input": {"name": "a.exe"},
               "layers": [{"id": 3, "name": "a.exe", "format": "pe", "status": "decoded",
@@ -28,7 +28,7 @@ def make_zip(extra=None, mismatch=None, final_path="data.bin"):
               "final_result": {"path": final_path, "layer": 3, "status": "partial", "not_emulated": True},
               "still_packed": True, "packer_candidates": [{"family": "FSG"}],
               "final_result_note": "A better program was not kept.",
-              "warnings": ["x" * 19994 + "🙂" + "é" * 1000 + "\udce9"],
+              "warnings": [warning] if warning else ["x" * 19994 + "🙂" + "é" * 1000 + "\udce9"],
               "actions": [{"what": "Started a program", "detail": "sample command"}, {"what": "Printed text", "detail": "Hi\x1b"}]}
     report_bytes = json.dumps(report).encode()
     files = {"report.json": report_bytes, "summary.md": b"summary\n", "data.bin": sample, "rebuilt.exe": b"MZrebuilt",
@@ -60,6 +60,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
     mismatch = None
     rejection = None
     final_path = "data.bin"
+    warning = None
     started = threading.Event()
 
     def do_HEAD(self):
@@ -85,7 +86,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
         self.started.set()
         if type(self).delay:
             time.sleep(type(self).delay)
-        body = make_zip(type(self).extra, type(self).mismatch, type(self).final_path)
+        body = make_zip(type(self).extra, type(self).mismatch, type(self).final_path, type(self).warning)
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(body)))
@@ -162,6 +163,7 @@ class MCPTests(unittest.TestCase):
         FakeHandler.extra = None
         FakeHandler.mismatch = FakeHandler.rejection = None
         FakeHandler.final_path = "data.bin"
+        FakeHandler.warning = None
         FakeHandler.started.clear()
         self.client = Client(self.env)
         self.assertEqual(self.client.request("initialize", {"protocolVersion": "2024-11-05"})["result"]["protocolVersion"], "2024-11-05")
@@ -201,6 +203,17 @@ class MCPTests(unittest.TestCase):
         self.client = Client(self.env)
         files = self.value("list_files", result=summary["result"])["files"]
         self.assertEqual(next(item["sha256"] for item in files if item["path"] == "data.bin"), summary["final"]["sha256"])
+
+    def test_locked_contents_say_what_to_do_and_full_paths_are_read(self):
+        FakeHandler.warning = "Skipped ZIP member a.exe: Bad password for file 'a.exe'"
+        summary = self.value("unpack_file", path=str(self.source))
+        self.assertIn("Ask the user for the password", summary["password_needed"])
+        again = self.value("unpack_file", path=str(self.source), password="wrong")
+        self.assertIn("did not open", again["password_needed"])
+        full = self.call("read_file", {"result": summary["result"], "path": summary["final"]["path"]})
+        self.assertIn("relative to the result folder: data.bin", full["content"][0]["text"])
+        FakeHandler.warning = "The archive header is encrypted, but currently not supported"
+        self.assertIn("a password does not help", self.value("unpack_file", path=str(self.source))["not_opened"])
 
     def test_report_paging_and_file_views(self):
         folder = Path(self.temp.name) / "custom"

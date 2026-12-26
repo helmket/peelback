@@ -525,6 +525,19 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None,
             lost.append(kind)
 
 
+def passwords_to_try(password):
+    """The given password, also in the character sets that Windows programs write into a ZIP, or the usual ones."""
+    if not password:
+        return SAMPLE_PASSWORDS
+    words = [password]
+    for codec in () if password.isascii() else ("cp437", "cp850", "cp1252"):
+        try:
+            words.append(password.decode().encode(codec))
+        except UnicodeError:
+            pass
+    return tuple(dict.fromkeys(words))
+
+
 def _archive_members(data, kind, limit, password, warnings, archive_library):
     if kind in CONTAINER_GUIDANCE:
         raise FormatError(CONTAINER_GUIDANCE[kind])
@@ -567,7 +580,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                 if member.compress_type == 99:
                     aes[name.encode("utf-8" if member.flag_bits & 0x800 else "cp437")] = name
                     continue
-                for guess in (password,) if password or not member.flag_bits & 1 else SAMPLE_PASSWORDS:
+                for guess in passwords_to_try(password) if member.flag_bits & 1 else (None,):
                     try:
                         with archive.open(member, pwd=guess) as stream:
                             contents = bounded_read(stream, limit)
@@ -575,6 +588,8 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                     except ZIP_ERRORS as exc:
                         problem = exc
                 else:
+                    if member.flag_bits & 1 and isinstance(problem, (zipfile.BadZipFile, zlib.error)):
+                        problem = f"{problem}, probably because of a bad password"  # One in 256 passes the first check.
                     warnings.skip(f"Skipped ZIP member {name[:200]}: {problem}")
                     continue
                 yield name, contents
@@ -672,7 +687,7 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, o
                 installed = True
         if not installed:
             raise FormatError(f"Installed libarchive does not support {kind}")
-        for word in (password,) if password else SAMPLE_PASSWORDS:
+        for word in passwords_to_try(password):
             require_ok(bind("archive_read_add_passphrase", c.c_int, pointer, c.c_char_p)(reader, word))
         require_ok(bind("archive_read_open_memory", c.c_int, pointer, c.c_char_p, c.c_size_t)(
             reader, data, len(data)

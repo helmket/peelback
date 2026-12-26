@@ -3,7 +3,7 @@ const engine = reviewEngine();
 const $ = id => document.getElementById(id);
 const unpackEndpoint = document.documentElement.dataset.unpack;
 if (unpackEndpoint) {
-  $('intro').textContent = 'Select a packed executable or archive, then choose Unpack. Open an output folder to check a previous run.';
+  $('intro').textContent = 'Select a suspicious program or archive, then choose Unpack. Open an output folder to check a previous run.';
 } else {
   // Peelback only runs from its containers. A copy opened from disk shows how to start it.
   document.querySelector('#welcome h1').textContent = 'Start Peelback with Docker';
@@ -35,6 +35,8 @@ const TOOL_FILES = {ilspy:'C# source from ILSpy', mergen:'Code at the entry poin
   novmp:'Routine as VTIL, from NoVmp', vmpunpack:'Unpacked by vmpunpack'};
 // The endings a program can have, so that an unpacked library is saved as a library.
 const programName = /\.(exe|dll|sys|scr|ocx|cpl|com)$/i;
+// The report whose password was just refused. Only the path is kept, and only while the page is open.
+let refused;
 const empty = (name, detail) => el('div', 'panel empty', title(name), text(detail));
 const line = (...nodes) => el('div', 'line', ...nodes);
 function button(name, click, cls = '') {
@@ -271,7 +273,7 @@ function openSession(data) {
 async function add(items, run) {
   if (!items.length) throw Error('No files selected');
   if (items.length > 10000) throw Error('Choose up to 10,000 files');
-  const next = new Map(rows);
+  const next = new Map([...rows].filter(([path]) => !run?.replace || !path.startsWith(run.replace)));
   const incoming = new Set();
   let bytes = 0, changed = 0;
   const total = items.reduce((n,item) => n + item.file.size + 1, 0);
@@ -370,7 +372,8 @@ function extractArchive(row) {
     notice('Extracted ' + items.length + (items.length === 1 ? ' file' : ' files') + ' in memory. Use Save file to keep individual entries.');
   });
 }
-function unpackLocal(row, password = '') {
+// `spent` is the folder of an earlier try that opened nothing, which the new one takes the place of.
+function unpackLocal(row, password = '', spent) {
   work('Unpacking ' + row.file.name, async () => {
     if (row.size > 128 * 1024 * 1024) throw Error('Use the CLI for inputs over 128 MiB.');
     $('meter').removeAttribute('value');
@@ -398,12 +401,19 @@ function unpackLocal(row, password = '') {
     }, {kind:'ZIP'});
     const base = row.path + '.unpacked';
     let prefix = base;
-    const used = new Set(all().map(r => r.path.slice(0,r.path.lastIndexOf('/'))));
-    for (let i = 2; used.has(prefix) || entries.some(e => rows.has(prefix + '/' + e.path)); i++) {
+    const kept = all().filter(r => !spent || !r.path.startsWith(spent + '/'));
+    const used = new Set(kept.map(r => r.path.slice(0,r.path.lastIndexOf('/'))));
+    const taken = new Set(kept.map(r => r.path));
+    for (let i = 2; used.has(prefix) || entries.some(e => taken.has(prefix + '/' + e.path)); i++) {
       prefix = base + '-' + i;
     }
     await add(entries.map(e => ({...e, extracted:true, path:prefix + '/' + e.path})),
-      {report:prefix + '/report.json',sha256:row.sha256,bundle});
+      {report:prefix + '/report.json',sha256:row.sha256,bundle,replace:spent && spent + '/'});
+    const item = results.find(r => r.path === prefix + '/report.json');
+    if (password && item && engine.describeResult(rows.get(item.path).doc,item).locked) {
+      refused = item.path;
+      render();
+    }
     window.scrollTo(0,0);
   });
 }
@@ -588,15 +598,21 @@ function previewFile(row, folder = '') {
   dialog.showModal();
 }
 
-function passwordForm(row) {
+function passwordForm(row, spent, wrong) {
   const input = el('input');
   Object.assign(input,{type:'password',autocomplete:'off',required:true,maxLength:80});
   const send = el('button','primary','Unpack with password');
   const form = el('form','password',el('label','','Archive password',input),send);
   form.onsubmit = event => {
     event.preventDefault();
-    unpackLocal(row,input.value);
+    refused = undefined;
+    unpackLocal(row,input.value,spent);
   };
+  if (wrong) {
+    const note = el('p','','That password did not open everything that is locked. Check it and try again.');
+    note.setAttribute('role','alert');
+    form.prepend(note);
+  }
   return form;
 }
 
@@ -629,7 +645,7 @@ function reportsView() {
   const name = String(doc.input?.name || 'output');
   const actions = el('div','actions output');
   if (result?.file) {
-    const stem = name.replace(programName,'');
+    const stem = name.replace(programName,'').replace(/\.(zip|7z|gz|tgz|rar)$/i,'');
     const suffix = extension ?? programName.exec(result.file.name)?.[0] ?? '.exe';
     let filename = result.file.name;
     if (outputKind === 'Section map') filename = stem + '.sections.bin';
@@ -651,7 +667,12 @@ function reportsView() {
   if (row.bundle) actions.append(button('Download all (.zip)', () => download(name+'.results.zip',row.bundle),'link'));
   if (actions.childElementCount) header.append(actions);
   const source = locked && unpackEndpoint && all().find(r => r.file && r.sha256 === doc.input?.sha256);
-  if (source) header.append(passwordForm(source));
+  if (source) {
+    const empty = heading === 'Protected by a password' && row.bundle && folder;
+    header.append(passwordForm(source, empty ? folder.slice(0,-1) : undefined, refused === item.path));
+  } else if (locked && unpackEndpoint) {
+    header.append(text('To enter the password, add the archive again and choose Unpack.'));
+  }
   const checked = panel(title('Checks and details'));
   const output = el('div','',header,...programPanels(row));
   const made = engine.list(doc.backends).flatMap(run => Object.hasOwn(TOOL_FILES,run?.backend) ?
@@ -850,13 +871,16 @@ function compareView() {
   const paths = all().filter(r => r.file && r.sha256).map(r => r.path);
   if (paths.length < 2) return empty('Select two local files', 'Add both files to compare their contents byte by byte.');
   if (!paths.includes(settings.left)) settings.left = paths[0];
-  if (!paths.includes(settings.right)) settings.right = paths.find(p => p !== settings.left);
+  if (!paths.includes(settings.right)) {
+    // Peelback's own report files are rarely what a person wants to compare.
+    const others = paths.filter(p => p !== settings.left);
+    settings.right = others.find(p => !engine.workingFile(p)) ?? others[0];
+  }
   function side(key) {
     const r = rows.get(settings[key]);
     const box = panel(dropdown(key === 'left' ? 'First file' : 'Second file',paths,r.path,
       p => {settings[key] = p; comparison = null; render();}), title(size(r.size)), el('code','',r.sha256));
-    const other = rows.get(settings[key === 'left' ? 'right' : 'left']);
-    if (engine.isReport(r.doc) || engine.isReport(other.doc)) {
+    if (engine.isReport(r.doc)) {
       const doc = r.doc;
       box.append(text('Format: ' + (doc?.format || 'Unknown')), text('Status: ' + (doc?.status || 'Unknown')),
         text('Recovered sections: ' + engine.list(doc?.recovered_sections).length),
@@ -890,7 +914,8 @@ function compareView() {
 
 function networkView() {
   const sources = logs();
-  if (!sources.length) return empty('No saved network events', 'Add a network.json file or a folder containing one.');
+  if (!sources.length) return empty('No network activity saved',
+    'This list fills when a program tries to connect while Peelback unpacks it, or when you add a network.json file.');
   const summary = engine.logSummary(sources);
   const events = sources.flatMap(r => r.doc.events.map(e => ({e, path:r.path, mode:r.doc.mode})));
   const {input,content} = searchable('eventFilter','Search hosts, URLs or APIs', q => {

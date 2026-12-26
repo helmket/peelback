@@ -161,6 +161,61 @@ function serve() {
     await page.locator('#recent').waitFor();
     assert.equal(await page.locator('#sessions .resume').count(),5);
     assert.equal(await page.locator('#sessions').getByText('dropped.txt').count(),0);
+    // A refused password is said, a new try replaces the empty one, and the download drops the archive ending.
+    const packed = Buffer.from('archive'), program = Buffer.from('program');
+    const zip = files => {
+      const parts = [], central = [];
+      let at = 0;
+      for (const [name,data] of files) {
+        const local = Buffer.alloc(30), entry = Buffer.alloc(46), crc = require('node:zlib').crc32(data);
+        local.writeUInt32LE(0x04034b50);
+        local.writeUInt16LE(name.length,26);
+        entry.writeUInt32LE(0x02014b50);
+        for (const [buffer,offset] of [[local,14],[entry,16]]) [crc,data.length,data.length].forEach((value,i) =>
+          buffer.writeUInt32LE(value,offset + 4*i));
+        entry.writeUInt16LE(name.length,28);
+        entry.writeUInt32LE(at,42);
+        parts.push(local,Buffer.from(name),data);
+        central.push(entry,Buffer.from(name));
+        at += 30 + name.length + data.length;
+      }
+      const end = Buffer.alloc(22), size = Buffer.concat(central).length;
+      end.writeUInt32LE(0x06054b50);
+      end.writeUInt16LE(files.length,8);
+      end.writeUInt16LE(files.length,10);
+      end.writeUInt32LE(size,12);
+      end.writeUInt32LE(at,16);
+      return Buffer.concat([...parts,...central,end]);
+    };
+    const input = {name:'locked.zip',sha256:hash(packed)};
+    const locked = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'partial',
+      warnings:["Skipped ZIP member a.exe: Bad password for file 'a.exe'"]}))]]);
+    const open = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'decoded',
+      rebuilt_pe:{path:'a.exe',size:program.length,sha256:hash(program)}}))],['a.exe',program]]);
+    await page.unroute('**/api/unpack');
+    await page.route('**/api/unpack',route => route.fulfill({contentType:'application/zip',
+      body:route.request().headers()['x-peelback-password'] === 'right' ? open : locked}));
+    await page.click('#reset').catch(() => {});
+    await page.setInputFiles('#files',{name:'locked.zip',mimeType:'application/zip',buffer:packed});
+    await page.locator('.files .primary.unpack').click();
+    await page.getByRole('heading',{name:'Protected by a password'}).waitFor();
+    assert.equal(await page.getByRole('alert').count(),0);
+    await page.getByLabel('Archive password').fill('wrong');
+    await page.getByRole('button',{name:'Unpack with password'}).click();
+    await page.getByRole('alert').filter({hasText:'did not open'}).waitFor();
+    assert.equal(await page.locator('#view select').count(),0);
+    await page.getByLabel('Archive password').fill('right');
+    await page.getByRole('button',{name:'Unpack with password'}).click();
+    await page.getByRole('heading',{name:'Program unpacked'}).waitFor();
+    await page.getByText('locked.rebuilt.exe',{exact:true}).waitFor();
+    await page.locator('nav button').filter({hasText:'Compare'}).click();
+    assert.equal(await page.getByLabel('Second file').inputValue(),'locked.zip.unpacked/a.exe');
+    assert.doesNotMatch(await page.locator('#view').innerText(),/Unknown/);
+    // A report without its archive says how to get the password form.
+    await page.click('#reset');
+    await page.setInputFiles('#files',json('report.json',{format:'zip',input,status:'partial',
+      warnings:["Skipped ZIP member a.exe: Bad password for file 'a.exe'"]}));
+    await page.getByText('add the archive again and choose Unpack').waitFor();
     assert.deepEqual(errors,[]);
     console.log('Passed local file, folder, drop, report, comparison, network, session and mobile checks');
   } finally {

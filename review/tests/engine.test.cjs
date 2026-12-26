@@ -139,10 +139,10 @@ test('a matching rebuild and a Windows loading test are separate results', () =>
   const doc = {format:'pe', rebuilt_pe:{path:'image.exe'}};
   const item = {checks:[{path:'image.exe',kind:'Rebuilt file',state:'Match'}]};
   const result = engine.describeResult(doc,item);
-  assert.equal(result.heading,'Executable rebuilt');
+  assert.equal(result.heading,'Program unpacked');
   assert.equal(result.verifiedPath,'image.exe');
   assert.match(result.messages.join(' '),/Windows is still unknown/);
-  assert.match(result.messages[0],/matches the report/);
+  assert.match(result.messages[0],/unpacked this file and saved a copy/);
   doc.reconstruction_quality = {normal_windows_loading_verified:true};
   doc.sections_without_file_data = [{section:'missing'}];
   const partial = engine.describeResult(doc,item);
@@ -178,7 +178,7 @@ test('a damaged program and an unknown entry point are named', () => {
   assert.equal(engine.describeResult(doc,item).heading,'Sections recovered');
   assert.match(engine.describeResult(doc,item).messages.join(' '),/still begins in the code of the packer/);
   delete doc.rebuilt_pe.entry_unknown;
-  assert.equal(engine.describeResult(doc,item).heading,'Executable rebuilt');
+  assert.equal(engine.describeResult(doc,item).heading,'Program unpacked');
 });
 
 test('hex previews retain absolute offsets and replace nonprinting characters', () => {
@@ -540,6 +540,34 @@ test('a partial run still says what was saved', () => {
   assert.match(say({layers}).messages.join(' '),/stores another program.*Not everything could be recovered/);
   assert.equal(say({wrappers:{pyinstaller:{items:[{},{}]}}}).heading,'Files found inside');
   assert.doesNotMatch(say({wrappers:{pyinstaller:{items:[{}]}}}).messages.join(' '),/saved no/);
+});
+
+test('an archive that needs a password is not reported as a broken run', () => {
+  for (const reason of ['The file content is encrypted, but currently not supported',
+    'The archive header is encrypted, but currently not supported']) {
+    const locked = engine.describeResult({format:'7z',status:'blocked',layers:[{id:0,parent:null,reason}],
+      final_result_note:'Part of the contents was left out, so the final program may be missing.'},{checks:[]});
+    assert.deepEqual([locked.heading,locked.messages.length],['Protected by a password',1]);
+    assert.match(locked.messages[0],/^The contents are protected/);
+  }
+});
+
+test('an archive counts its files, not its levels, and says scripts were not checked', () => {
+  const file = (id,parent,name,extra) => ({id,parent,name,path:'layers/' + id,...extra});
+  const result = engine.describeResult({format:'gzip',status:'decoded',layers:[{id:0,parent:null,name:'a.tar.gz'},
+    file(1,0,'decoded.bin'),file(2,1,'a.exe',{executable:true}),file(3,2,'unpacked.exe',{executable:true}),
+    file(4,1,'run.bat',{status:'unsupported'})]},{checks:[]});
+  assert.equal(result.heading,'Peelback extracted 2 files');
+  assert.match(result.messages.join(' '),/run\.bat was not checked/);
+});
+
+test('a full output is said once, and an inner archive that did not open is not partly unpacked', () => {
+  const doc = {format:'zip',status:'partial',warnings:['Archive extraction reached the layer-count or output limit.'],
+    final_result_note:'Part of the contents was left out, so the final program may be missing.',
+    layers:[{id:0,parent:null},{id:1,parent:0,depth:1,name:'inner.zip',status:'partial',path:'layers/1'}]};
+  assert.deepEqual(engine.describeResult(doc,{checks:[]}).messages,
+    ['Some files or data did not fit. See Warnings for what was left out.','Open Files to see what was saved.']);
+  assert.equal(engine.layerRows(doc,[],[])[0].state,'Could not unpack');
 });
 
 function storedZip(name, extra = Buffer.alloc(0), flags = 0) {

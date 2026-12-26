@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from unpack_formats import (MEI_MAGIC, FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream, detect_format,
-                            find_archive, find_libarchive)
+                            find_archive, find_libarchive, passwords_to_try)
 from unpack_triage import packer_evidence
 from unpack_wrappers import extract_asar, extract_pyinstaller
 
@@ -118,6 +118,13 @@ class ContainerTests(unittest.TestCase):
                     warnings, lost = [], []
                     self.assertEqual(list(archive_members(blob, "zip", 1024, password, warnings, None, lost)), expected)
                     self.assertEqual((len(warnings), lost), (0, []) if expected else (1, ["zip"]))
+
+        self.assertEqual(passwords_to_try("\u00e9".encode()), (b"\xc3\xa9", b"\x82", b"\xe9"))
+        # A wrong password that passes the one-byte check of the format gives garbage.
+        chance = next(word for word in (b"%d" % n for n in range(4096)) if zipfile._ZipDecrypter(word)(classic[35:47])[11] == 0xbc)
+        warnings = []
+        self.assertEqual(list(archive_members(classic, "zip", 1024, chance, warnings)), [])
+        self.assertIn("bad password", warnings[0])
 
     @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
     def test_ar_member(self):
