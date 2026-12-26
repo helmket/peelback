@@ -297,9 +297,6 @@ def _summary(folder, stage, files, mismatches, password=""):
     _add_list(result, "layers", [{k: item[k] for k in layer_keys if k in item and item[k] not in (None, "")}
                                  for item in layers])
     final = report.get("final_result") or report.get("rebuilt_pe") or {}
-    if not final and report.get("extraction", {}).get("path"):
-        final = next((item for item in layers if item.get("path") == report["extraction"]["path"]
-                      and item.get("format") == "pe"), {})
     if info := files.get(final.get("path")):
         layer = next((item for item in layers if item["id"] == final.get("layer", final.get("id"))), {})
         started = (layer.get("path") == info["path"] and layer.get("run") == "started" and not layer.get("launch_uncertain")

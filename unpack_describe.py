@@ -185,6 +185,9 @@ def about(data, pe, signer=None, admin=False):
     kind = ("driver" if pe.subsystem == 1 else "DLL" if pe.characteristics & 0x2000 else
             "command line program" if pe.subsystem == 3 else "desktop program" if pe.subsystem == 2 else "program")
     bits = {0x14C: 32, 0x8664: 64, 0xAA64: 64}.get(pe.machine)
+    header = pe.file_offset(pe.cli_rva, 20) if pe.cli_rva and bits == 32 else None
+    if header is not None and struct.unpack_from("<I", data, header + 16)[0] & 3 == 1:
+        bits = None  # Only .NET code, and no flag that asks for 32-bit. Windows picks what fits.
     found = {"kind": kind, "bits": bits, "managed": bool(pe.cli_rva)}
     at, _ = _pe_data_directory(data, pe, 2)
     section = next((section for section in pe.sections if at and section.rva <= at < section.rva + section.raw_size), None)

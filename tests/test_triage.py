@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.test_recovery import CODE, DATA, build_pe
-from unpack import PE, Region, gzip_resources, pe_candidates
+from unpack import PE, Region, gzip_resources, pe_candidates, qml_candidates
 from unpack_carve import load_image, pe_at
 from unpack_decode import MAX_SCAN, Budget, find_encoded
 from unpack_triage import (P256_POINTS, _without_curve_tables, clean_urls, compute_imphash, encoded_managed_resource,
@@ -204,6 +204,17 @@ class StaticPartsTests(unittest.TestCase):
             self.assertEqual(next(found), 1)
             self.assertTrue(budget.spend())
             self.assertEqual((next(found), budget.seconds), (2, 3))
+
+    def test_qml_is_found_until_the_budget_is_used_up(self):
+        text = b"import QtQuick\nItem { }\n"
+        packed = zlib.compress(text)
+        region = Region(".rdata", 0x1000, struct.pack(">I", len(text)) + text + struct.pack(">II", len(packed) + 4, len(text)) +
+                        packed, "file", 0)
+        self.assertEqual([(kind, plain) for _, _, kind, plain in qml_candidates([region], Budget())],
+                         [("qt-plain", text), ("qt-zlib", text)])
+        budget = Budget(len(text) + 1)
+        self.assertEqual(len(list(budget.timed(qml_candidates([region], budget)))), 1)
+        self.assertTrue(budget.exhausted)
 
     def test_a_key_is_found_past_the_first_search_window(self):
         program = build_pe([(b".text", 0x1000, b"\xc3" * 16, CODE)])

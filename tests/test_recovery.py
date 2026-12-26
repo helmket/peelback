@@ -31,7 +31,7 @@ from unpack_formats import FormatError
 from unpack_iat import rebuild_with_imports
 import unpack_oep
 from unpack_oep import NothingUnpacked
-from unpack_start import Launch, Start, WRITTEN_TO
+from unpack_start import Launch, MAX_WAYS, Start, WRITTEN_TO
 from unpack_triage import encoded_managed_resource, loader_signs, packing_signs, parse_pe_imports
 from unpack_loader import Child
 from unpack_network import NetworkCapture
@@ -372,6 +372,7 @@ class DotNetTests(unittest.TestCase):
         data = self.assembly({"first": b"x", "second": b"y"}, heap_sizes=0x40)
         found = inspect_dotnet(data, PE.parse(data))
         self.assertEqual([item["name"] for item in found["manifest_resources"]], ["first", "second"])
+        self.assertEqual(inspect_dotnet(data, PE.parse(data), warnings=[], deadline=0)["resources_omitted"], 2)
 
     def test_native_clr_entry_is_reported_as_an_rva(self):
         data = bytearray(self.assembly({}))
@@ -497,6 +498,7 @@ class LimitTests(unittest.TestCase):
         clock.probed(unpack.MAX_PROBING)
         self.assertEqual((clock.allow(True, True), clock.allow(True, False)), (unpack.MAX_EMULATION, 0))
         self.assertEqual(EmulationTime(1, follow=True).allow(True, True), 0)
+        self.assertEqual((clock.reading(20), EmulationTime(-60, follow=True).reading(20)), (20, 1))
 
     def test_output_that_does_not_fit_is_described_and_counted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -641,6 +643,16 @@ class LayerTests(unittest.TestCase):
             for layer in walker.layers[kind == "pe":3]:
                 del layer["executable"]
             self.assertEqual((walker.final_result()["layer"], walker.final_note), (5, None), kind)
+        # What was seen to start counts more than what only lies there, wherever it comes in the archive.
+        for first, second, layer, uncertain in (("released", "started", 6, False), ("started", "released", 5, False),
+                                                ("started", "started", 5, True)):
+            walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner,
+                                 *[(at, "payload-extracted", {"sha256": "copy"}) for at in (1, 2)],
+                                 *[(at, "inspected", {"run": run}) for at, run in ((3, first), (4, second))])
+            for item in walker.layers[:3]:
+                del item["executable"]
+            found = walker.final_result()
+            self.assertEqual((found["layer"], "uncertain" in found), (layer, uncertain))
 
     def test_a_bundled_library_alone_is_not_the_main_program(self):
         walker = self.walker((None, "decoded", {"format": "dotnet-bundle"}), (0, "extracted", {"dll": True}))
@@ -670,6 +682,12 @@ class LayerTests(unittest.TestCase):
         self.assertEqual([(entry["name"], entry["run"]) for entry in visited],
                          [("file.exe", "started"), ("near.exe", None), ("other.bin", None), ("twin.exe", None)])
         self.assertEqual([item["size"] for item in visited[0]["copies"]], [len(loaded)])
+        # Copies in different folders of an archive find different files next to them, so each way to start counts.
+        paths = [Start.archive_path(f"{folder}/main.exe") for folder in "abcdef"]
+        walker.visit = lambda *_, start=None, **__: visited.append(start) or {}
+        walker.follow([Payload("main.exe", unpack.IN_WRAPPER[0], PROGRAM, start=Start.archive_member(PROGRAM, path, {}))
+                       for path in paths[:1] + paths], walker.layers[0])
+        self.assertEqual([way.program for way in (visited[-1], *visited[-1].others)], paths[:MAX_WAYS])
 
     def test_a_program_started_without_headers_gives_way_to_its_intact_file(self):
         for wide in (False, True):

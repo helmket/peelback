@@ -98,6 +98,13 @@ class DescribeTests(unittest.TestCase):
             self.assertEqual(named[1:], ["Its signature names Example Ltd. Peelback does not check whether the signature is valid.",
                                          "It asks for administrator rights when it starts."])
 
+    def test_only_managed_code_that_asks_for_it_is_called_32_bit(self):
+        for wide, flags, bits in ((False, 1, None), (False, 3, 32), (False, 0x20003, 32), (False, 0, 32), (True, 1, 64)):
+            header = struct.pack("<IHHIII", 72, 2, 5, 0, 0, flags).ljust(72, b"\0")
+            data = build_pe([(b".text", 0x1000, header, CODE)], wide, directories={14: (0x1000, 72)})
+            found = about(data, PE.parse(data))
+            self.assertEqual((found.get("bits"), found["text"][0].count("-bit .NET")), (bits, int(bool(bits))), hex(flags))
+
     def test_actions_name_what_the_emulator_saw(self):
         report = {"backends": [{"backend": "vmpunpack"}, {
             "restarts": ["a.exe -x"],

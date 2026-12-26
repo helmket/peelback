@@ -1,10 +1,12 @@
 """Bounded ECMA-335 .NET metadata parser, Costura.Fody resource extractor, and optional ilspycmd adapter."""
 
 from hashlib import sha256
+import math
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import time
 import zlib
 
 from unpack_carve import pe_at
@@ -39,7 +41,7 @@ def _sanitize_name(name):
     return safe_member_name(name.replace("\\", "/").rsplit("/", 1)[-1].lstrip("."), 100, "resource.bin")
 
 
-def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT):
+def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT, deadline=math.inf):
     """Parse CLI header, ECMA-335 metadata streams, P/Invokes, and extract Costura.Fody assemblies."""
     if not pe.cli_rva:
         return None
@@ -250,7 +252,10 @@ def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT)
         imp_sz = coded(2, (0x26, 0x23, 0x27))
         if rc[0x28] > MAX_RESOURCES:
             omitted(f"Only the first {MAX_RESOURCES} of {rc[0x28]} .NET resources were inspected.", rc[0x28] - MAX_RESOURCES)
-        for i in range(min(rc[0x28], MAX_RESOURCES)):
+        for i in range(count := min(rc[0x28], MAX_RESOURCES)):
+            if time.monotonic() > deadline:
+                omitted(f"Reading the .NET resources took too long. {count - i} were not inspected.", count - i)
+                break
             row_off = toffs[0x28] + i * rsz
             r_offset, r_flags = struct.unpack_from("<II", image, row_off)
             nidx = _read_index(image, row_off + 8, str_sz)

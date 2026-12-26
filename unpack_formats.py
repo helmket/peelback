@@ -73,6 +73,8 @@ TEXT_START = re.compile(rb"[A-Za-z0-9+/=\s]*")  # What the start of encoded text
 WHITESPACE = b" \t\n\r\x0b\x0c"
 MAX_NOTES = 32
 HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
+# Zeros and end records of ZIP archives, which hold no data of their own.
+PADDING = re.compile(rb"(?:\0*PK\x05\x06.{18}){0,64}\0*", re.DOTALL)
 
 
 def zip_end(data):
@@ -98,6 +100,12 @@ def zip_end(data):
         else:
             at += 4
     return found if found >= 0 else last
+
+
+def zip_stop(data, end):
+    """Where a ZIP is over. Its comment belongs to it as long as that is a text."""
+    stop = end + 22 + int.from_bytes(data[end + 20:end + 22], "little")
+    return end + 22 if b"\0" in data[end + 22:stop].strip(b"\0") else stop
 
 
 def zip_stream(data, end):
@@ -626,14 +634,14 @@ def lock_of(message):
     return "unsupported" if re.search("encrypt|decrypt|crypto", message, re.I) else None
 
 
-def data_behind(data, stop, limit, warnings):
-    """What follows the end of an archive, as one more member.
+def data_behind(data, stop, limit, warnings, before=None):
+    """What follows the end of an archive, up to the next one, as one more member.
 
-    Zeros are padding, a signed cabinet ends in its signature, and a second end record of a ZIP was reported as damaged.
+    Zeros are padding, a signed cabinet ends in its signature, and further end records of a ZIP hold nothing.
     """
-    rest = data[stop:].lstrip(b"\0")
+    rest = data[PADDING.match(data, stop).end():before]
     signature = rest.startswith(b"\x30\x82") and len(rest) - 12 < int.from_bytes(rest[2:4], "big") <= len(rest) - 4
-    if len(rest) < 16 or signature or rest.startswith(b"PK\x05\x06"):  # libarchive can stop inside the last few bytes of an end record.
+    if len(rest) < 16 or signature:  # libarchive can stop inside the last few bytes of an end record.
         return
     if len(rest) > limit:
         warnings.skip("More data follows the end of the archive. It is over the output limit.")
@@ -664,7 +672,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
                 yield from data_behind(data, archive.offset, limit, warnings)
     elif kind == "zip":
         end = zip_end(data)
-        members, damage, stop = [], None, 0
+        members, damage, spans = [], None, []
         try:
             archive = zipfile.ZipFile(zip_stream(data, end))
         except ZIP_ERRORS as exc:
@@ -678,21 +686,21 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
                     if disk or directory_disk or count != total:  # Malware also sets these in a whole archive.
                         warnings.skip("This ZIP says it is one part of a split archive. Files in the other parts are missing.")
                 members = archive.infolist()
+                spans.append((min((member.header_offset for member in members), default=archive.start_dir), zip_stop(data, end)))
                 yield from zip_members(data, archive, members, limit, password, warnings, archive_library)
             if not beyond:
                 return
         starts = {member.header_offset for member in members}
         read = damage is None
-        if read:
-            stop = end + 22 + int.from_bytes(data[end + 20:end + 22], "little")
         for number, (base, part, archive, members) in enumerate(joined_zips(data, end, members, warnings), int(read)):
             if number:
                 warnings.append(JOINED_ZIPS)
             else:
                 warnings.skip(f"{damage}. Peelback read an earlier directory in the file.")
             read = True
-            stop = max(stop, base + len(part) + int.from_bytes(part[-2:], "little"))
-            starts.update(base + member.header_offset for member in members)
+            places = {base + member.header_offset for member in members}
+            spans.append((min(places), zip_stop(data, base + len(part) - 22)))
+            starts |= places
             # In a folder of its own, because both archives can hold a different file of the same name.
             folder = f"earlier-zip-{number}/" if number else ""
             for name, blob in zip_members(part, archive, members, limit, password, warnings, archive_library):
@@ -702,7 +710,10 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
         if data.startswith(b"PK\x03\x04") and 0 not in starts:
             warnings.skip("No directory lists the first member of this ZIP file. The file may be cut off, and members may be missing.")
         elif beyond:
-            yield from data_behind(data, stop, limit, warnings)
+            spans = merged(spans)
+            following = [start for start, _ in spans[1:]] if damage is None else []
+            for (_, stop), before in zip(spans if damage is None else spans[-1:], (*following, None)):
+                yield from data_behind(data, stop, limit, warnings, before)
     elif kind == "asar":
         outside = 0
         for name, start, size in asar_files(data, external=warnings.skip):

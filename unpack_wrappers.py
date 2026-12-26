@@ -1,9 +1,11 @@
 """Bounded extractors for PyInstaller MEI archives, Electron ASAR bundles, and PE overlays."""
 
 from hashlib import sha256
+import math
 from pathlib import Path
 import re
 import struct
+import time
 import zlib
 
 from unpack_formats import (ARCHIVE_FORMATS, CONTAINER_GUIDANCE, FormatError, Notes, asar_files, detect_format,
@@ -76,8 +78,8 @@ class MemberBudget:
 class Members:
     """Saves what a wrapper contains. A member that cannot be saved costs a warning and never the report."""
 
-    def __init__(self, label, folder, warnings, limit, files):
-        self.label, self.folder = label, folder
+    def __init__(self, label, folder, warnings, limit, files, deadline=math.inf):
+        self.label, self.folder, self.deadline = label, folder, deadline
         self.budget = MemberBudget(limit, files)
         self.items, self.total, self.used, self.limited, self.lost = [], 0, set(), False, False
         self.notes = Notes(label, warnings)
@@ -103,7 +105,6 @@ class Members:
         limit = self.budget.add(blob, (name, declared, ended, details))
         if limit:
             self.leave_out(f"{self.label} {limit} limit reached. Some members were not extracted.")
-        return self.budget.passed_over <= MAX_PASSED_OVER
 
     def _save(self, name, blob, declared, ended, details):
         incomplete = not ended or declared is not None and len(blob) != declared
@@ -130,6 +131,13 @@ class Members:
         self.limited = True
         self.warn(text)
 
+    def finished(self):
+        """Whether the rest stays unread. Members that are damaged or passed over cost time, but no output."""
+        if time.monotonic() > self.deadline:
+            self.leave_out(f"Reading the {self.label} archive took too long. Later members were not read.")
+            return True
+        return self.budget.passed_over > MAX_PASSED_OVER
+
     def report(self, kind, outside, **details):
         for _, blob, (name, declared, ended, metadata) in self.budget.kept:
             self._save(name, blob, declared, ended, metadata)
@@ -141,11 +149,11 @@ class Members:
                 "extracted_count": len(self.items), "total_bytes": self.total, "items": self.items}
 
 
-def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
+def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES, deadline=math.inf):
     """Extract an Electron ASAR archive into out_dir with strict bounds."""
     if not is_asar(data):
         raise FormatError("Not a valid ASAR archive")
-    members = Members("ASAR", out_dir, warnings, limit, files)
+    members = Members("ASAR", out_dir, warnings, limit, files, deadline)
     outside = 0
     view = memoryview(data)
     for name, start, size in asar_files(data, external=members.skip):
@@ -153,12 +161,14 @@ def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MA
             outside += 1
         elif size > limit:
             members.leave_out(f"Skipped ASAR member over output limit: {name}")
-        elif not members.add(name, view[start:start + size], size):
+        else:
+            members.add(name, view[start:start + size], size)
+        if members.finished():
             break
     return members.report("asar", outside)
 
 
-def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
+def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES, deadline=math.inf):
     """Locate and extract a PyInstaller MEI CArchive from a PE or overlay."""
     cookie = pyinstaller_cookie(data)
     if cookie is None:
@@ -166,7 +176,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
     archive_start, toc_off, toc_end, cookie_len, pyver = cookie
     pylib = data[toc_end + 24:toc_end + cookie_len].split(b"\0", 1)[0].decode("utf-8", "replace")
 
-    members = Members("PyInstaller", out_dir, warnings, limit, files)
+    members = Members("PyInstaller", out_dir, warnings, limit, files, deadline)
     cur, outside = archive_start + toc_off, 0
     legacy_key = has_pyz = has_pylib = False
     while cur < toc_end:
@@ -186,9 +196,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
         has_pyz |= tcode == ord("z")
         if pylib and tcode in (ord("b"), ord("n")):
             has_pylib |= raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == pylib.casefold()
-        if members.budget.passed_over > MAX_PASSED_OVER:
-            continue
-        if tcode == ord("o"):
+        if tcode == ord("o") or members.finished():
             continue
         if tcode == ord("d"):
             members.skip(f"PyInstaller dependency {raw_name} is stored outside this CArchive.")
@@ -219,7 +227,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
                           **({"pyz_status": "encrypted" if legacy_key else "nested archive"} if has_pyz else {}))
 
 
-def inspect_pe_overlay(data, pe, stage, warnings, room=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
+def inspect_pe_overlay(data, pe, stage, warnings, room=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES, deadline=math.inf):
     """Run the PyInstaller and ASAR extractors when matched, then save the PE overlay itself.
 
     room and files are how much may be written. The extracted files come first, since the overlay is part of the input.
@@ -232,7 +240,7 @@ def inspect_pe_overlay(data, pe, stage, warnings, room=MAX_WRAPPER_BYTES, files=
         count = sum(item["extracted_count"] for item in wrappers.values())
         try:
             found = extract(source, stage / "wrappers" / kind, warnings, min(room, MAX_WRAPPER_BYTES) - used,
-                            min(files, MAX_WRAPPER_FILES) - count) if source else None
+                            min(files, MAX_WRAPPER_FILES) - count, deadline) if source else None
         except FormatError as exc:
             warnings.append(f"{label} extraction failed: {exc}")
         else:

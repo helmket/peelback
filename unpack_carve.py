@@ -265,14 +265,14 @@ def has_pe(data):
     return any(_headers(data, match.start()) for match in islice(re.finditer(rb"MZ", data), MAX_HEADERS))
 
 
-def find_pes(data, limit=16, start=0, address=None):
+def find_pes(data, limit=16, start=0, address=None, budget=None):
     """Yield (offset, file bytes, layout) for every PE in a buffer, skipping those nested in an earlier one.
 
     `address` is where the buffer was in memory, so that images adjusted to run there can be put back.
     """
     found = 0
     position = data.find(b"MZ", start)
-    while position >= 0 and found < limit:
+    while position >= 0 and found < limit and (budget is None or budget.spend()):
         result = pe_at(data, position, None, None if address is None else address + position)
         if result is None:
             position = data.find(b"MZ", position + 1)

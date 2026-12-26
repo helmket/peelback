@@ -38,7 +38,7 @@ from unpack_formats import (
     FormatError, LimitError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
     detect_format, find_archive, upx_decode, zip_start,
 )
-from unpack_start import RUN_RANK, Start, WRITTEN_TO
+from unpack_start import MAX_WAYS, RUN_RANK, Start, WRITTEN_TO
 import unpack_triage
 import unpack_unicorn
 from unpack_unicorn_ext import lost_record
@@ -49,6 +49,7 @@ import unpack_yara
 MAX_INPUT = 512 * 1024 * 1024
 MAX_BATCH_FILES = 128
 MAX_LAYER_FILES = 256
+READING_SECONDS = 20  # For the archives and resources that one program carries.
 READING_GRACE = 10  # Seconds after the time limit in which archives and streams are still read.
 MAX_OUTPUT_FILES = 900
 REPORT_FILES = "report.json", "summary.md"
@@ -66,6 +67,7 @@ MAX_INFLATED = 512 * 1024 * 1024  # Bytes that the compressed resources of one f
 MIN_SEARCH, MAX_SEARCH = 64 * 1024 * 1024, 384 * 1024 * 1024  # Bytes that the search for embedded files may copy.
 # How a payload showed up while the loader ran, from the strongest evidence to the weakest.
 REPACKED = "unpacked executable, opened again"
+IN_WRAPPER = "file in the PyInstaller archive", "file in the ASAR archive"
 NO_SIGNS = "No signs of packing. Emulated to make sure."
 INJECTION_IMPORT_SIGN = "Imports the calls that start code in another process"
 REPORT_ROOM = 256 * 1024  # For the reports themselves.
@@ -448,6 +450,8 @@ def pe_candidates(regions, xor_keys, budget):
                 if pos < 0 or pos + 64 > len(region.data):
                     break
                 cursor = pos + len(marker)
+                if not budget.spend():
+                    return
                 view = memoryview(region.data)[pos:]
                 dos = bytes(view[:64]).translate(table) if key else view
                 nt = struct.unpack_from("<I", dos, 0x3C)[0]
@@ -562,7 +566,7 @@ def is_qml(data):
     return text.startswith("import ") and "{" in text and text.rstrip().endswith("}")
 
 
-def qml_candidates(regions):
+def qml_candidates(regions, budget):
     for region in regions:
         data = region.data
         for match in QML_START.finditer(data):
@@ -571,6 +575,8 @@ def qml_candidates(regions):
                 continue
             size = struct.unpack_from(">I", data, start - 4)[0]
             if 0 < size <= MAX_QML and start + size <= len(data):
+                if not budget.spend(size):
+                    return
                 plain = data[start:start + size]
                 if is_qml(plain):
                     yield region, start - 4, "qt-plain", plain
@@ -582,6 +588,8 @@ def qml_candidates(regions):
             end = start + stored - 4
             if not (4 < stored <= MAX_QML and 0 < size <= MAX_QML and end <= len(data)):
                 continue
+            if not budget.spend(stored + size):
+                return
             try:
                 decoder = zlib.decompressobj()
                 plain = decoder.decompress(data[start:end], size + 1)
@@ -642,6 +650,10 @@ class EmulationTime:
         if not suspected:
             limit = min(limit, PROBE_SECONDS, self.probing)
         return limit if limit >= 1 else 0
+
+    def reading(self, seconds):
+        """Seconds for a step that reads what a file holds. All steps after the time limit share the grace period."""
+        return max(1, min(seconds, self.deadline + READING_GRACE - time.monotonic()))
 
     def probed(self, seconds):
         self.probing -= seconds
@@ -809,7 +821,7 @@ def overlay_payloads(overlay, saved, budget):
     if detect_format(overlay) not in FINAL_FORMATS:
         yield Payload("overlay.bin", "data appended to the file", overlay, saved=saved)
         return
-    for number, (offset, blob, _) in enumerate(find_pes(overlay, MAX_OVERLAY_PES + 1)):
+    for number, (offset, blob, _) in enumerate(budget.timed(find_pes(overlay, MAX_OVERLAY_PES + 1, budget=budget))):
         if number == MAX_OVERLAY_PES:
             budget.full = True
             break
@@ -844,11 +856,11 @@ def holds_program(data, opts, budget, depth=3):
     return bool(lost)
 
 
-def member_payloads(wrapper, kind, stage, opts):
+def member_payloads(wrapper, kind, stage, opts, seconds):
     """The programs among the files of a PyInstaller or ASAR archive, and archives with one. Libraries belong to its runtime."""
     label = {"asar": "ASAR", "pyinstaller": "PyInstaller"}[kind]
     files, disk, budget = [], {}, unpack_decode.Budget(MAX_SEARCH)
-    budget.deadline = time.monotonic() + unpack_decode.SEARCH_SECONDS
+    budget.deadline = time.monotonic() + seconds
     for item in wrapper["items"]:
         saved = f"wrappers/{kind}/{item['path']}"
         blob = (stage / saved).read_bytes()
@@ -1145,6 +1157,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                       "rebuilt_iat_entries", "rebuilt_iat_dlls", "dumped_payloads", "lost_payloads", "behavior", "restarts"):
                 if u_extra.get(k):
                     uni_record[k] = u_extra[k]
+            # Peelback itself tries copies of a file in other folders. Nothing was seen to start them.
+            tried = {way.command for way in start.others if not way.launch.run}
+            if "restarts" in uni_record:
+                uni_record["restarts"] = [command for command in uni_record["restarts"] if command not in tried]
             if "exports_run" in uni_record:
                 uni_record["exports_total"] = unpack_triage.exports_to_run(data, original)[1]
             uni_dumped_payloads, started_files = u_extra.get("dumped_payloads") or [], u_extra.get("started_files") or []
@@ -1431,7 +1447,9 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         auth = unpack_triage.inspect_authenticode(data, original)
         if auth:
             report["authenticode"] = auth
-    wrappers = unpack_wrappers.inspect_pe_overlay(overlay_data, overlay_pe, stage, warnings, output.left(), output.members_left())
+    reading_ends = time.monotonic() + clock.reading(READING_SECONDS)
+    wrappers = unpack_wrappers.inspect_pe_overlay(overlay_data, overlay_pe, stage, warnings, output.left(), output.members_left(),
+                                                  reading_ends)
     if "overlay" in wrappers and overlay_data is not data:
         wrappers["overlay"]["source"] = "emulator restart"
     if wrappers:
@@ -1439,7 +1457,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     if original.cli_rva:
         with tempfile.TemporaryDirectory(prefix="unpack-dotnet-") as scratch:
             dn_info = unpack_dotnet.inspect_dotnet(data, original, stage=Path(scratch), warnings=warnings,
-                                                   limit=min(unpack_dotnet.MAX_RESOURCE_OUT, output.left()))
+                                                   limit=min(unpack_dotnet.MAX_RESOURCE_OUT, output.left()), deadline=reading_ends)
             if dn_info:
                 saved = {}
                 for key in ("costura_extracted", "inflated", "embedded_images"):
@@ -1475,8 +1493,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         drivers.append({"origin": "input", **unpack_triage.inspect_driver_pe(data, original, digest)})
     embedded_payloads = []
     embedded_at = set()
-    budget = unpack_decode.Budget(min(max(4 * len(data), MIN_SEARCH), MAX_SEARCH))
-    for embedded, blob, item in chain(pe_candidates(regions, keys, budget), encoded_candidates(regions, budget)):
+    budget = unpack_decode.Budget(min(max(4 * len(data), MIN_SEARCH), MAX_SEARCH), clock.reading(unpack_decode.SEARCH_SECONDS))
+    for embedded, blob, item in chain(budget.timed(pe_candidates(regions, keys, budget)), encoded_candidates(regions, budget)):
         location = item["rva"], item["source"], item["source_offset"]
         if location in embedded_at:
             continue
@@ -1523,8 +1541,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             **output.save(f"resources/{prefix}-file-{offset:08x}.bin", blob),
         })
 
-    qml_seen = set()
-    for region, pos, encoding, blob in qml_candidates(regions):
+    qml_seen, qml_budget = set(), unpack_decode.Budget(MAX_SEARCH, clock.reading(unpack_decode.SEARCH_SECONDS))
+    for region, pos, encoding, blob in qml_budget.timed(qml_candidates(regions, qml_budget)):
         qml_digest = sha256(blob).hexdigest()
         if qml_digest in qml_seen:
             continue
@@ -1537,6 +1555,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
             **region.location(pos), "encoding": encoding,
             **output.save(f"qml/{name}", blob),
         })
+    if qml_budget.exhausted:
+        warnings.append("The search for QML files reached a limit of time or size. Some may be missing.")
 
     restored = {item["rva"] for item in report["recovered_sections"]}
     if zero_filled:
@@ -1572,7 +1592,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         found += resource_payloads(pe_res.get("rcdata") or (), stage)
         archives = [kind for kind in ("asar", "pyinstaller") if kind in wrappers]
         for kind in archives:
-            found += member_payloads(wrappers[kind], kind, stage, opts)
+            found += member_payloads(wrappers[kind], kind, stage, opts, clock.reading(unpack_decode.SEARCH_SECONDS))
         if appended and not archives:
             found += overlay_payloads(appended, wrappers["overlay"].get("path", ""), budget)
         found += [Payload(Path(item["path"]).name, "Costura resource", (stage / item["path"]).read_bytes(), saved=item["path"])
@@ -1813,6 +1833,12 @@ class LayerWalker:
                           (RUN_RANK[source.run], -start.launch.order) > (RUN_RANK[target.run], -prior.launch.order)) or
                           start.launch.uncertain and not prior.launch.run and not prior.launch.uncertain):
                 target.payload = replace(target.payload, start=start.of(target.payload.data))
+            elif start and prior and {source.payload.origin, target.payload.origin} <= {*IN_WRAPPER}:
+                # A copy in another folder finds other files next to it.
+                ways = {way.state(): way for way in (prior, *prior.others, start)}
+                both = prior.of(prior.data)
+                both.others = tuple(ways.values())[1:MAX_WAYS]
+                target.payload = replace(target.payload, start=both)
             target.run = max(target.run, source.run, key=RUN_RANK.get)
             if target.run != target.payload.run:
                 target.payload = replace(target.payload, run=target.run)
@@ -2063,8 +2089,7 @@ class LayerWalker:
             entry.update(status="partial", retained=False, reason=LAYER_LIMIT)
             return entry
         # A program can do something else when it gets other arguments or finds other files.
-        archive_member = parent is not None and (self.layers[parent]["format"] in ARCHIVE_FORMATS or
-                                                 origin in ("file in the PyInstaller archive", "file in the ASAR archive"))
+        archive_member = parent is not None and (self.layers[parent]["format"] in ARCHIVE_FORMATS or origin in IN_WRAPPER)
         states = [way.state() for way in (start, *start.others)] if start and (start.launch.run or archive_member) else [None]
         analyzed = self.starts.setdefault(digest, {}).setdefault(kind, {})
         reused = next((analyzed[state] for state in states if state in analyzed), None)
@@ -2231,28 +2256,38 @@ class LayerWalker:
             return sorted(choices.values(), key=lambda item: item["id"])
 
         def contains_program(item, deep=False):
-            """The outermost programs in it by digest, or with deep also the programs inside those."""
-            pending, checked, programs = [item], set(), set()
+            """The outermost programs in it, with the evidence that they run. With deep also the programs inside those."""
+            pending, checked, programs = [item], set(), {}
             while pending:
                 child = pending.pop()
                 key = original(child)["id"]
                 if runs(child):
-                    programs.add(original(child)["sha256"])
+                    digest = original(child)["sha256"]
+                    programs[digest] = max(programs.get(digest, evidence(child)), evidence(child))
                 if key not in checked and (deep or not runs(child)):
                     checked.add(key)
                     pending.extend(children.get(key, ()))
             return programs
 
         def furthest(items):
-            """Of copies of one program, the one that most came out of. They can lie next to different files."""
-            return max(items, key=lambda item: len(contains_program(item, deep=True)))
+            """Of copies of one program, the one that was seen to start another, or that most came out of.
+
+            They can lie next to different files.
+            """
+            reached = [contains_program(item, deep=True) for item in items]
+            weights = [(max(programs.values()), len(programs)) for programs in reached]
+            best = weights.index(max(weights))
+            if not uncertainty and any(weight == weights[best] and programs.keys() != reached[best].keys()
+                                       for weight, programs in zip(weights, reached)):
+                uncertainty["uncertain"] = True
+            return items[best]
 
         def undecided(layer, programs):
             return (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
                     "is the main one. The layers list each of them.")
 
         def beside(item):
-            return item.get("origin") in ("file in the PyInstaller archive", "file in the ASAR archive") or (
+            return item.get("origin") in IN_WRAPPER or (
                 item["format"] in ARCHIVE_FORMATS | STREAM_FORMATS and
                 item.get("origin") in ("archive appended to the file", "data appended to the file"))
 
@@ -2465,7 +2500,7 @@ def analyze(data, path, kind, forced, opts, stage, password, *, used=0):
 def worker_backend_choices(data, pe):
     """Select only managed code or file-backed entries associated with a protector."""
     if pe.cli_rva:
-        if unpack_dotnet.inspect_dotnet(data, pe):
+        if unpack_dotnet.inspect_dotnet(data, pe, deadline=0):  # Only whether it can be read counts, not the resources.
             yield "ilspy", "The final program contains .NET metadata"
         return
     if pe.machine != 0x8664:

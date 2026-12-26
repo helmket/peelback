@@ -356,6 +356,19 @@ class ContainerTests(unittest.TestCase):
             data = empty[:-2] + struct.pack("<H", len(comment)) + comment + much + b"PK\5\6" + much
             self.assertEqual(list(archive_members(data, "zip", 1 << 20, None, [])),
                              [("data-behind-the-archive.bin", much + b"PK\5\6" + much)])
+        one, two = packed.getvalue(), io.BytesIO()
+        with zipfile.ZipFile(two, "w") as archive:
+            archive.writestr("b", b"2")
+        behind = [("data-behind-the-archive.bin", program)]
+        for data, expected in (
+                (one + program + empty[:8] + b"\1\0\1\0" + empty[12:], [("earlier-zip-1/a", b"1"), *behind]),  # Its one entry has no directory.
+                (one + program + empty, [("earlier-zip-1/a", b"1"), *behind]),
+                (one + program + two.getvalue(), [("b", b"2"), ("earlier-zip-1/a", b"1"), *behind]),
+                (one + program + two.getvalue() + program, [("b", b"2"), ("earlier-zip-1/a", b"1"), *behind, *behind]),
+                (one + empty + program, listed + behind),
+                (one[:-2] + struct.pack("<H", len(program)) + program, listed + behind),
+                (one[:-2] + struct.pack("<H", 28) + b"An ordinary comment in a ZIP", listed)):
+            self.assertEqual(list(archive_members(data, "zip", 1 << 20, None, [])), expected)
         joined = b"settings" + packed.getvalue() + program
         self.assertEqual((find_archive(joined), find_archive(bytes(1 << 17) + joined), detect_format(b"\x7fELF" + joined)), (8, 0, "elf"))
 
@@ -406,6 +419,18 @@ class ContainerTests(unittest.TestCase):
         for extract, data in ((extract_asar, truncated_asar), (extract_pyinstaller, dependency)):
             with self.subTest(extract=extract.__name__), tempfile.TemporaryDirectory() as folder:
                 self.assertTrue(extract(data, Path(folder), [])["members_lost"])
+
+    def test_reading_a_wrapper_ends_at_the_deadline(self):
+        from tests.test_cli import asar, pyinstaller
+        for extract, data in ((extract_asar, asar({"files": {name: {"offset": "0", "size": 4} for name in "ab"}}, b"part")),
+                              (extract_pyinstaller, pyinstaller([(b"a", b"part"), (b"b", b"part")]))):
+            with self.subTest(extract=extract.__name__), tempfile.TemporaryDirectory() as folder:
+                self.assertEqual(extract(data, Path(folder), [])["extracted_count"], 2)
+            with self.subTest(extract=extract.__name__), tempfile.TemporaryDirectory() as folder:
+                report = extract(data, Path(folder), warnings := [], deadline=0)
+                self.assertTrue(report["limit_reached"])
+                self.assertLess(report["extracted_count"], 2)
+                self.assertEqual(len(warnings), 1)
 
     def test_pyinstaller_cookie_uses_archive_layout(self):
         script = b"print('hello')\n"
