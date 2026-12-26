@@ -314,7 +314,7 @@ def _summary(folder, stage, files, mismatches):
         for backend in doc.get("backends", ()):
             seen.setdefault("restarts", []).extend(backend.get("restarts") or ())
             for key, entries in (backend.get("behavior") or {}).items():
-                if key in ("commands", "files_written", "processes", "registry_written", "starts_not_followed"):
+                if key in ("changes", "commands", "files_written", "processes", "registry_written", "starts_not_followed"):
                     seen.setdefault(key, []).extend(entries)
     _add_list(result, "packers", list(packers))
     behavior = {}

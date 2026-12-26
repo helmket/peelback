@@ -36,6 +36,7 @@ WINDOWS_TOOLS = {"at", "attrib", "auditpol", "bcdedit", "bitsadmin", "certutil",
                  "icacls", "net", "net1", "netsh", "powercfg", "reg", "sc", "schtasks", "setx", "shutdown", "subst", "takeown",
                  "taskkill", "vssadmin", "wbadmin", "wevtutil", "wmic"}
 MAX_TOOL_LINES = 48
+MISSING = object()
 # What leaves the contents of the files it names alone. Droppers use rights, firewall and Defender settings before a start.
 READ_COMMANDS = {"echo", "ping", "timeout", "type", "dir", "attrib", "if", "findstr", "gc", "gi", "gci", "ls", "unblock-file",
                  "out-null", "where", "start", "start-process", "saps", "invoke-item", "ii", "import-module", "ipmo", "icacls",
@@ -115,7 +116,8 @@ class World:
     def __init__(self, expand=str, exists=lambda _: None, glob=lambda _: None, directory=lambda _: None,
                  read=lambda _: None, write=lambda path, data: None, tree=lambda _: (), may_write=lambda _: True,
                  observe=None):
-        self.expand, self.exists, self.glob, self.directory = expand, exists, glob, directory
+        self.expand_default, self.exists, self.glob, self.directory = expand, exists, glob, directory
+        self.shells = ()  # The shells that wait for what they started, the outermost first.
         self.read, self.write, self.may_write = read, write, may_write
         self.tree = tree
         self.files, self.files_known = {}, True
@@ -124,22 +126,53 @@ class World:
         self.write_room = MAX_WRITES
         self.work = MAX_WORK  # What all scripts of one launch have left together.
         self.cuts = 0
+        self.faults = []  # Errors of the reader itself, each of which ended one script.
         self.active = True  # Scheduled commands have not changed the disk.
         self.job_files = None
         self.pending_jobs = []
         self.observe = observe
         self.observations = []
 
+    @contextmanager
+    def started_by(self, shell):
+        """What a shell starts gets the environment that the shell has by then."""
+        shells = self.shells
+        self.shells = (*shells, shell)
+        try:
+            yield
+        finally:
+            self.shells = shells
+
+    def expand(self, text):
+        """Fill in variables of the environment. A shell passes on what it made of them."""
+        names = re.findall(r"%([^%]+)%", text) if self.shells else ()
+        if not any(shell.variable(name) is not MISSING for name in names for shell in self.shells):
+            return self.expand_default(text)
+
+        def value(match):
+            passed = next((found for shell in reversed(self.shells) if (found := shell.variable(match[1])) is not MISSING), MISSING)
+            return self.expand_default(match[0]) if passed is MISSING else match[0] if passed is None else passed
+
+        return re.sub(r"%([^%]+)%", value, text)
+
+    def environment(self):
+        """The variables that the shells on the way have changed."""
+        return {name: value for shell in self.shells for key in shell.names if (name := shell.environment_name(key))
+                if isinstance(value := shell.variable(name), str)}
+
     def observation(self, kind, value, doubtful):
         entry = kind, value, doubtful or not self.active
-        if entry not in self.observations and self.within(len(self.observations) < 64) and self.spend(len(value)):
+        if (not {entry, (kind, value, False)} & set(self.observations) and self.within(len(self.observations) < 64)
+                and self.spend(len(value))):
             self.observations.append(entry)
             if self.observe is not None:
                 self.observe(*entry)
 
-    def note_tool(self, command, doubtful):
-        if len(self.observations) < MAX_TOOL_LINES and _stem((split_command_line(command) or ("",))[0]) in WINDOWS_TOOLS:
-            self.observation("windows-tool", command, doubtful)
+    def note_tool(self, command, doubtful, tool=False):
+        """Remember a line that runs one of Windows' own tools. tool says that the caller already knows it is one."""
+        if len(self.observations) < MAX_TOOL_LINES and (
+                tool or _stem((split_command_line(command) or ("",))[0]) in WINDOWS_TOOLS):
+            self.observation("windows-tool", command[:1024], doubtful)
 
     @property
     def cut(self):
@@ -241,12 +274,13 @@ class World:
         if not scheduled or not self.active:
             yield
             return
+        shells = self.shells
         with self.shadow_files():
-            self.active = False
+            self.active, self.shells = False, ()  # Windows starts these later, with an environment of its own.
             try:
                 yield
             finally:
-                self.active = True
+                self.active, self.shells = True, shells
 
     @contextmanager
     def background_job(self, identity):
@@ -975,6 +1009,20 @@ class Shell:
         self.steps = MAX_SCRIPT_LINES
         self.level = 0  # How many shells this one runs inside.
         self.output = None  # Output for a file or pipe.
+
+    @staticmethod
+    def environment_name(key):
+        """The environment variable that is kept under this key: a batch file's as it is, one of PowerShell after $env:."""
+        key = key if isinstance(key, str) else "$"
+        return key[5:] if key.startswith("$env:") else "" if key.startswith("$") else key
+
+    def variable(self, name):
+        """What the script made of a variable of the environment. None is a value that cannot be told."""
+        name = name.casefold()
+        value = self.names.get("$env:" + name, self.names.get(name, MISSING))
+        if value is MISSING or isinstance(value, str) and not re.search(r"%[^%]+%|\$unknown", value):
+            return value
+        return None
 
     def step(self, text):
         """Count one more statement. False when the script has had its share."""

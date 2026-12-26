@@ -4,10 +4,12 @@ import base64
 from io import BytesIO
 import signal
 import time
+import tracemalloc
 import unittest
+from unittest import mock
 import zipfile
 
-from tests.test_batch import followed
+from tests.test_batch import followed, started
 from tests.test_cli import pe_fixture
 from unpack_script import World, command_contexts, script_contexts
 from unpack_wsh_syntax import ENCODED, ENCODED_ORDER, decode_script
@@ -31,6 +33,8 @@ def scan(path, data, files=(), command=""):
     steps = (script_contexts(path, data, world, command, "C:\\T") if path else command_contexts(command, world, "C:\\T"))
     found = [("?" if doubtful else "") + line for line, doubtful, _ in steps]
     del disk[path.casefold()]
+    if world.faults:
+        raise world.faults[0]
     return found, disk, world.cut
 
 
@@ -182,10 +186,14 @@ class WindowsScriptHostTests(unittest.TestCase):
     def test_requested_addresses_are_kept(self):
         world = World()
         source = ('var u = "https://exam" + "ple.invalid/a";\nvar x = new ActiveXObject("MSXML2.XMLHTTP.6.0");\n'
-                  'x.open("GET", u, false);\nx.send();\nif (x.status == 200) {\n x.open("POST", "https://example.invalid/b"); }')
+                  'x.open("GET", u, false);\nx.send();\nif (x.status == 200) {\n x.open("POST", "https://example.invalid/b"); x.send(1) }\n'
+                  'if (x.status == 201) { x.open("GET", "https://example.invalid/c") } else { x.open("GET", "https://example.invalid/d") }\n'
+                  'x.send();\nx.open("GET", "https://example.invalid/never");')
         list(script_contexts("C:\\T\\go.js", source.encode(), world, "", "C:\\T"))
         self.assertEqual(world.observations, [("download-url", "https://example.invalid/a", False),
-                                              ("download-url", "https://example.invalid/b", True)])
+                                              ("request-url", "https://example.invalid/b", True),
+                                              ("download-url", "https://example.invalid/c", True),
+                                              ("download-url", "https://example.invalid/d", True)])
 
     def test_loops_and_recursion_stay_bounded_and_keep_what_follows(self):
         worm = (f'Set w = {SHELL}\nDo While True\n w.Run "tick.exe"\n WScript.Sleep 5000\nLoop\nw.Run "never.exe"')
@@ -209,10 +217,12 @@ class WindowsScriptHostTests(unittest.TestCase):
                     'ReDim a(99999999999, -1)', 'For i = 1 To "&hZZ"\nNext', 'If "&hZZ" Then x = 1', 'Dim a(3)\na("1e999") = 1',
                     'x = getResource(Array(1))', 'x = Mid("abc", 0)', 'WScript.Sleep "x"',
                     'Set d = CreateObject("Scripting.Dictionary")\nd.Add Array(1), 2\nd(Array(1)) = d(Array(1))',
-                    'Set x = CreateObject("Msxml2.DOMDocument").createElement("a")\nx.dataType = Rnd\ny = x.nodeTypedValue')),
+                    'Set x = CreateObject("Msxml2.DOMDocument").createElement("a")\nx.dataType = Rnd\ny = x.nodeTypedValue',
+                    'x = Round(1.5, -999999999)', 'Dim a(2)\nx = UBound(a, 999999999)')),
                 ("js", f'\n{JSHELL}.Run("a.exe")', (
                     'var x = "0xZZ"; x++', 'var a = []; a["1e999"] = 1', 'switch ("0xZZ") { case 1: break }',
-                    'var x = new RegExp("(", "zz"); x.exec("a")', 'var f = function() { return 1 }', 'var x = "abc".substr(1 / 0, "x")'))):
+                    'var x = new RegExp("(", "zz"); x.exec("a")', 'var x = parseInt("1", -36)', 'var x = parseInt("1", 99)',
+                    'var f = function() { return 1 }', 'var x = "abc".substr(1 / 0, "x")'))):
             for source in sources:
                 with self.subTest(source=source):
                     self.assertEqual(starts(kind, source + run), ["a.exe"])
@@ -231,6 +241,49 @@ class WindowsScriptHostTests(unittest.TestCase):
         page = f'<a "><b <hta:application id=me><script "><script>{JSHELL}.Run("a.exe")</script>'
         self.assertEqual(starts("hta", page), ["a.exe"])
 
+    def test_lists_that_hold_themselves_many_times_do_not_become_text(self):
+        source = "a = 'x'; " + "".join(f"a = [{','.join(['a'] * 30)}]; " for _ in range(8))
+        tracemalloc.start()
+        try:
+            for use in ("b = '' + a", "b = a.join('')", "b = [a].toString()"):
+                with self.subTest(use=use):
+                    self.assertEqual(starts("js", f"{source}{use}; {JSHELL}.Run('a.exe')"), ["a.exe"])
+            self.assertLess(tracemalloc.get_traced_memory()[1], 200 << 20)
+        finally:
+            tracemalloc.stop()
+
+    def test_a_damaged_archive_is_not_unpacked(self):
+        archive = BytesIO()
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as handle:
+            handle.writestr("b.txt", "text " * 100)
+        data = bytearray(archive.getvalue())
+        data[35:45] = b"\xff" * 10
+        source = ('Set s = CreateObject("Shell.Application")\ns.NameSpace("C:\\T").CopyHere s.NameSpace("C:\\T\\a.zip").Items\n'
+                  f'{SHELL}.Run "a.exe"').replace("\\\\", "\\")
+        found, disk, _ = scan("C:\\T\\go.vbs", source.encode(), {"C:\\T\\a.zip": bytes(data)})
+        self.assertEqual((found, sorted(disk)), (["a.exe"], ["c:\\t\\a.zip"]))
+
+    def test_a_fault_of_the_reader_ends_only_its_script(self):
+        world = World()
+        with mock.patch("unpack_wsh.Runner.run", side_effect=IndexError):
+            self.assertEqual(list(script_contexts("C:\\T\\go.js", b"x", world)), [])
+        self.assertEqual((world.cut, world.files_known, len(world.faults)), (True, False, 1))
+
+    def test_the_host_runs_the_jobs_and_the_engine_of_its_command_line(self):
+        job = '<job id="%s"><resource id="r">%s.exe</resource><script language="VBScript">%s.Run getResource("r")</script></job>'
+        files = {"C:\\T\\x.wsf": ("<package>" + "".join(job % (name, name, SHELL) for name in ("One", "Two")) + "</package>").encode(),
+                 "C:\\T\\x.vbs": f'{SHELL}.Run "vb.exe"'.encode(), "C:\\T\\x.js": f'{SHELL}.Run "vb.exe"'.encode(),
+                 "C:\\T\\y.vbs": f"var s = {JSHELL}; s.Run(WScript.Arguments(0));".encode()}
+        for name, options, expected in (
+                ("x.wsf", "", ["One.exe", "?Two.exe"]), ("x.wsf", "//Job:Two", ["Two.exe"]), ("x.wsf", "//job:none", []),
+                ("x.wsf", "//job:two //job:one", ["Two.exe", "One.exe"]), ("x.vbs", "//B", ["vb.exe"]),
+                ("x.vbs", "//E:JScript", [f'?$unknown {SHELL}.Run "vb.exe"']), ("x.js", "//E:VBScript", ["vb.exe"]), ("y.vbs", "//nologo //E:jscript a.exe //b", ["a.exe"])):
+            with self.subTest(name=name, options=options):
+                path = f"C:\\T\\{name}"
+                found, _, cut = scan(path, files[path], files=files, command=f'"{path}" {options}')
+                self.assertEqual((found, cut), (expected, False))
+        self.assertTrue(scan("C:\\T\\x.vbs", files["C:\\T\\x.vbs"], command='"C:\\T\\x.vbs" //E:Python')[2])
+
     def test_a_dictionary_with_an_unknown_key_may_hold_every_key(self):
         source = (f'Set d = CreateObject("Scripting.Dictionary")\nd.Add "a", 1\nIf d.Exists("b") Then {SHELL}.Run "never.exe"\n'
                   f'If d.Exists("a") Then {SHELL}.Run "a.exe"\nd.Add Rnd, 2\nIf d.Exists("b") Then {SHELL}.Run "b.exe"')
@@ -238,6 +291,41 @@ class WindowsScriptHostTests(unittest.TestCase):
 
 
 class FollowedScriptHostTests(unittest.TestCase):
+    def test_programs_are_found_through_the_path_that_a_script_leaves(self):
+        program = bytes(pe_fixture())
+        helper, other = r"C:\Tools\helper.exe", r"C:\More\other.exe"
+        files = {helper: program, other: program, "here.exe": program, r"C:\Tools\here.exe": program,
+                 r"C:\More\tool.bat": "helper.exe /t", "set.bat": "set PATH=%PATH%;C:\\More\nother /s\ntool\n",
+                 "go.ps1": "$env:Path += ';C:\\More'; other.exe /p",
+                 "go.vbs": f'Set w = {SHELL}\nw.Environment("Process")("PATH") = "C:\\More"\nw.Run "other.exe /v"\n'
+                           'w.Environment("User")("PATH") = "C:\\Tools"\nw.Run "helper.exe /v"'}
+        tool = ("started", r'"C:\More\tool.bat"', False)
+        for command, expected in (
+                ("cmd /c helper.exe /a", {("started", rf'"{helper}" /a', False)}), ("cmd /c helper", {("started", rf'"{helper}"', False)}),
+                ("cmd /c start helper /b", {("started", rf'"{helper}" /b', False)}), ("cmd /c other.exe", set()),
+                ("cmd /c here.exe", {("started", r'"C:\Work\here.exe"', False)}), ("cmd /c calc.exe", set()),
+                ("cmd /c set PATH=C:\\More&other.exe /c", {("started", rf'"{other}" /c', False)}),
+                ("cmd /c set PATH=C:\\More&cmd /c other.exe /d", {("started", rf'"{other}" /d', False)}),
+                ("cmd /c set PATH=C:\\More&helper.exe", set()),
+                ("set.bat", {("started", rf'"{other}" /s', False), tool, ("started", rf'"{helper}" /t', False)}),
+                ("powershell -File go.ps1", {("started", rf'"{other}" /p', False)}),
+                ("wscript go.vbs", {("started", rf'"{other}" /v', False)})):
+            with self.subTest(command=command):
+                launches, _, _ = followed(command, files)
+                self.assertEqual({way for way in launches if "set.bat" not in way[1]}, expected)
+
+    def test_host_options_before_the_file_choose_what_runs(self):
+        program = bytes(pe_fixture())
+        wsf = ("<package>" + "".join(f'<job id="{name}"><script language="VBScript">{SHELL}.Run "{name}.exe"</script></job>'
+                                     for name in ("one", "two")) + "</package>")
+        for command, expected in (("cscript //nologo //Job:two go.wsf", started(r'"C:\Work\two.exe"')),
+                                  ("cscript go.wsf", started(r'"C:\Work\one.exe"') | {(None, r'"C:\Work\two.exe"', True)}),
+                                  ("wscript //E:JScript go.vbs", {(None, r'"C:\Work\one.exe"', True)}), ("wscript go.vbs", started(r'"C:\Work\one.exe"'))):
+            with self.subTest(command=command):
+                launches, _, _ = followed(command, {"one.exe": program, "two.exe": program, "go.wsf": wsf,
+                                                    "go.vbs": f'{SHELL}.Run "one.exe"'})
+                self.assertEqual({way for way in launches if ".exe" in way[1]}, expected)
+
     def test_a_shortcut_that_a_script_saves_into_startup_is_a_start(self):
         launches, _, _ = followed(r"wscript C:\Work\go.vbs", {"a.exe": bytes(pe_fixture()), "go.vbs":
                                   f'Set w = {SHELL}\nSet l = w.CreateShortcut(w.SpecialFolders("Startup") & "\\x.lnk")\n'

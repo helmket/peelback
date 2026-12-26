@@ -1455,10 +1455,12 @@ class DroppedFiles(Pipes):
         self.launch_objects = self._object_state()
         self.launch_mappings = self._mapping_state()
         self.win32.launch_state = self._launch_state
+        self.win32.system_programs = frozenset(f"{unpack_win32io.SYSTEM_DIR}\\{name}".casefold() for name in SYSTEM_PROGRAMS)
         self._init_pipes()
 
-    def _launch_state(self, environment, registry_only=False, *, inherited=False):
-        """Save only changes to the guest defaults and identify changes made by this process."""
+    def _launch_state(self, environment, registry_only=False, *, inherited=False, passed=()):
+        """Save only changes to the guest defaults and identify changes made by this process. passed holds the variables
+        that a script set for what it starts."""
         def delta(before, after):
             return {key: after.get(key) for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
 
@@ -1482,6 +1484,9 @@ class DroppedFiles(Pipes):
             self.sync_sections()
         explicit = environment is not None and not registry_only and not inherited
         values = self.ENVIRONMENT if registry_only else self.environment if environment is None else environment
+        if passed:
+            names = {name.casefold(): name for name in values}
+            values = {**values, **{names.get(name, name.upper()): value[:1024] for name, value in dict(passed).items()}}
         objects = {} if registry_only else self._object_state()
         mappings = {} if registry_only else self._mapping_state()
         changed_env = {} if registry_only else {key: (self.launch_environment.get(key), value) for key, value in
@@ -1981,6 +1986,8 @@ class DroppedFiles(Pipes):
     def _unlink_file(self, key):
         item = self.win32.remove_path(key)
         self._sync_file(item["data"])
+        if "known" in item:
+            self.win32.note_change("Deleted a file", item["path"])
         if not item["data"] and not item.get("launches"):
             return
         deleted = self.win32.deleted_files
@@ -2609,6 +2616,7 @@ class ChildProcesses:
             self.suspended_state_bytes -= child.launch[5]
             child.launch = None
         child.exit_code = code
+        self.win32.note_change("Ended a program", child.name)
         return 1
 
     def api_GetExitCodeProcess(self, a):
@@ -3080,6 +3088,7 @@ class ChildProcesses:
                                         for (key, name), value in self.win32.potential_starts.items()],
             "script_actions": [{"kind": kind, "value": value, "doubtful": doubtful}
                                for (kind, value), doubtful in self.win32.script_actions.items()],
+            "changes": [{"what": what, "detail": detail} for what, detail in self.win32.changes],
             "reboot_file_moves": [{"source": source, "target": target or None} for source, target in self.win32.reboot_moves],
             "printed": self.win32.printed.splitlines()[:40],
         }

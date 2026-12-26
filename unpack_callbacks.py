@@ -265,6 +265,7 @@ class Callbacks(Waits):
             return self.win32.fail(6)
         service["command"] = command or service["command"]
         self._register_service(service["name"], "update", command, a[2] & DWORD)
+        self.win32.note_change("Disabled a Windows service" if a[2] & DWORD == 4 else "Changed a Windows service", service["name"])
         return 1
 
     def api_DeleteService(self, a):
@@ -274,6 +275,7 @@ class Callbacks(Waits):
         if self.services.get(service["name"]) is service:
             del self.services[service["name"]]
             self.win32.registration_actions(("service", service["name"]), "delete", None, True)
+            self.win32.note_change("Deleted a Windows service", service["name"])
         return 1
 
     def api_StartService(self, a, wide):
@@ -283,6 +285,7 @@ class Callbacks(Waits):
         if self.win32.registrations.get(("service", service["name"]), (0, (), True))[2] is False:
             return self.win32.fail(SERVICE_DISABLED)
         service["state"] = SERVICE_RUNNING
+        self.win32.note_change("Started a Windows service", service["name"])
         self._launch(self.win32.hosted_service(service["name"], service["command"]), service=True)
         return 1
 
@@ -296,6 +299,8 @@ class Callbacks(Waits):
     def api_ControlService(self, a):
         service = self._service(a[0])
         if service and a[1] & DWORD == 1:
+            if service["state"] != SERVICE_STOPPED:
+                self.win32.note_change("Stopped a Windows service", service["name"])
             service["state"] = SERVICE_STOPPED
         return self._give_status(a[0], a[2])
 

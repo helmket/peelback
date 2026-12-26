@@ -718,8 +718,8 @@ function programPanels(row) {
   if (lists.length || (emulated && doc.about)) {
     const did = panel(title('What it did in the emulator'),text(lists.length ?
       'Peelback ran the code without Windows and without a network. Nothing here happened on your computer.' :
-      'Peelback ran the code without Windows and without a network. It wrote no files, changed no settings, ' +
-      'started no programs and contacted nobody before the run ended.'));
+      'Peelback ran the code without Windows and without a network. Until the run ended, it saw no written files, no changes ' +
+      'to the registry or to services, no started programs and no network contacts.'));
     for (const {name,groups} of lists.slice(0,12)) {
       if (lists.length > 1 || name !== doc.input?.name) did.append(el('h3','',name));
       const facts = el('dl','facts');

@@ -552,9 +552,13 @@ def started_as(part, path, cwd=None, allow_relative=False):
                         or program == "regasm" and re.search(r"(?i)(?:^|\s)[/-]regfile(?:[:\s]|$)", part)):
                     continue
             if program in ("wscript", "cscript"):
-                if any(not word.startswith("//") for word in split_command_line(before.strip())[1:]):
+                options = split_command_line(before.strip())[1:]
+                if not all(option.startswith("//") for option in options):
                     continue
-                return f'"{path}"' + _arguments(part[end:], quoted), "started"
+                # The engine and the jobs decide what runs. The host also takes them after the file.
+                chosen = "".join(f' "{option}"' if " " in option else " " + option for option in options
+                                 if option.casefold().startswith(("//e:", "//job:")))
+                return f'"{path}"' + chosen + _arguments(part[end:], quoted), "started"
             if program in POWERSHELL and re.search(r"(?<!\S)-f(?:i|il|ile)?\s+$", before, re.I):
                 return (f'"{path}"' + _arguments(part[end:], quoted), "started") if path.casefold().endswith(".ps1") else None
             # What follows is for the runner, except after PowerShell's own option and inside the same quotes.

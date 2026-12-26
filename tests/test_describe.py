@@ -69,6 +69,7 @@ class DescribeTests(unittest.TestCase):
                               {"name": "child.exe", "memory_written": False}, {"name": "c.exe", "memory_written": True}],
                 "files_written": [{"path": "C:\\a", "size": 1200}],
                 "registry_written": [{"key": "HKCU\\Run", "name": "x", "value": "a.exe"}],
+                "changes": [{"what": "Stopped a Windows service", "detail": "WinDefend"}],
                 "script_actions": [{"kind": "download-url", "value": "https://example.test/a", "doubtful": False},
                                    {"kind": "windows-tool", "value": "vssadmin delete shadows", "doubtful": True}],
                 "reboot_file_moves": [{"source": "C:\\a", "target": None}, {"source": "C:\\b", "target": "C:\\c"}],
@@ -78,6 +79,7 @@ class DescribeTests(unittest.TestCase):
             ("Started a program", "cmd /c x"), ("Tried to start something that Peelback could not follow", "s.Run a"),
             ("Ran again as", "a.exe -x"), ("Ran code inside another program", "explorer.exe"), ("Wrote into another program", "c.exe"),
             ("Wrote a file", "C:\\a (1,200 bytes)"), ("Changed the registry", "HKCU\\Run\\x = a.exe"),
+            ("Stopped a Windows service", "WinDefend"),
             ("A script downloads from", "https://example.test/a"), ("A script or command line may run a Windows tool", "vssadmin delete shadows"),
             ("Set Windows to delete a file at the next start", "C:\\a"), ("Set Windows to move a file at the next start", "C:\\b to C:\\c"),
             ("Made checks that can reveal a debugger", "IsDebuggerPresent, INT 2D"),
@@ -85,6 +87,14 @@ class DescribeTests(unittest.TestCase):
             ("Made other checks that can reveal analysis", "EnumWindows"), ("Printed text", "one\ntwo"),
             ("Tried to reach", "example.test:80")])
         self.assertEqual(actions({}), [])
+
+    def test_every_ability_belongs_to_an_area_with_functions(self):
+        for names, area, can in ((("GetOpenFileNameW", "GetSaveFileNameA"), "Windows, mouse and keyboard", "ask for a file to open or save"),
+                                 (("URLDownloadToFileW",), "Network", "download files")):
+            with self.subTest(names=names):
+                found = capabilities({"USER32.dll": list(names)})
+                self.assertEqual([(item["area"], item["count"], [ability["can"] for ability in item["abilities"]]) for item in found],
+                                 [(area, len(names), [can])])
 
 
 if __name__ == "__main__":

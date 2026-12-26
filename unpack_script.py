@@ -13,6 +13,7 @@ from unpack_start import start_target
 from unpack_wsh import SCRIPT_KINDS, run_script, script_text
 from unpack_wsh_syntax import MAX_SOURCE
 
+HOSTED_KINDS = {".vbs", ".vbe", ".js", ".jse", ".wsf"}  # What Windows Script Host opens, with its own options after //.
 # Methods of WScript.Shell, Shell.Application and WMI. The code that mshta is given on its line is read where it runs.
 SCRIPT_STARTS = re.compile(r"""^(?!\s*(?:"[^"]*?|[^"\s]*?)mshta(?:\.exe)?"?\s+"?(?:vbscript|javascript|about):)"""
                            r""".*?\.(run|exec|shellexecute|create)\b""", re.I | re.S)
@@ -30,11 +31,29 @@ def command_steps(command, *world):
 
 
 def _commands(steps, world, doubtful=False):
-    """Keep the emitted commands within the Windows command line limit."""
-    for command, guard, cwd in steps:
+    """Keep the emitted commands within the Windows command line limit, and a fault of the reader within its script."""
+    while True:
+        try:
+            command, guard, cwd = next(steps)
+        except StopIteration:
+            return
+        except TimeoutError:
+            raise
+        except Exception as error:  # The report says that this script was not read to its end.
+            world.faults.append(error)
+            world.within(False)
+            world.affect(None)
+            return
         limit = MAX_SCRIPT if command.casefold().startswith("powershell register-scheduledtask ") else MAX_COMMAND_LINE
         world.within(len(command) <= limit)
         yield command[:limit], doubtful or guard, cwd
+
+
+def _passed_on(shell, steps):
+    """What a shell starts, each with the environment that the shell has by then."""
+    for step in steps:
+        with shell.world.started_by(shell):
+            yield step
 
 
 def command_contexts(command, world, cwd="", depth=0, doubtful=False):
@@ -69,7 +88,7 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         reader = _Shell(world, cwd=cwd, delayed=delayed, doubtful=doubtful)
         if "/u" in options.split():
             reader.batch_output_encoding = "utf-16le"
-        for part, guard, folder in reader.batch(rest, doubtful):
+        for part, guard, folder in _passed_on(reader, reader.batch(rest, doubtful)):
             yield from command_contexts(part, world, folder, depth + 1, doubtful or guard)
         return
     shell = POWERSHELL_RUNS.match(command)
@@ -88,7 +107,7 @@ def _command_contexts(command, world, cwd, depth, doubtful):
             except (ValueError, IndexError):
                 yield _unknown_start(command), True, cwd
                 return
-            yield from _commands(reader.powershell(_script_code(code, ".ps1")), world, doubtful)
+            yield from _commands(_passed_on(reader, reader.powershell(_script_code(code, ".ps1"))), world, doubtful)
         elif kind == "file":
             target = split_command_line(code)[0]
             if target.casefold().endswith(".ps1"):
@@ -100,7 +119,7 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         else:
             if len(code) >= 2 and code[0] == code[-1] == '"':
                 code = code[1:-1]
-            yield from _commands(reader.powershell(_script_code(code, ".ps1")), world, doubtful)
+            yield from _commands(_passed_on(reader, reader.powershell(_script_code(code, ".ps1"))), world, doubtful)
         return
     program, *args = split_command_line(command)
     tool = _stem(program)
@@ -151,7 +170,8 @@ def _command_contexts(command, world, cwd, depth, doubtful):
     if not observed:
         world.unknown_command(inner, shell_path(folder, cwd) if folder else cwd)
     if tool in ("mshta", "rundll32", "regsvr32", "wscript", "cscript"):
-        yield from _commands(_hosted(tool, command, args, world, cwd, doubtful), world, doubtful)
+        reader = _Shell(world, cwd=cwd, doubtful=doubtful)
+        yield from _commands(_passed_on(reader, _hosted(tool, command, args, reader)), world, doubtful)
 
 
 def _runner_command(tool, command, args, cwd, world):
@@ -178,9 +198,17 @@ def _runner_command(tool, command, args, cwd, world):
     return '"' + options["-a"] + '" ' + options.get("-c", ""), cwd
 
 
-def _hosted(tool, command, args, world, cwd, doubtful):
+def _host_options(arguments):
+    """The arguments for a script, and what those for its host choose: the engine, None for an unknown one, and the jobs."""
+    options = [argument for argument in arguments if argument.startswith("//")]
+    chosen = next((option[4:].casefold() for option in options if option.casefold().startswith("//e:")), "")
+    engine = "vbs" if chosen.startswith("vbs") else "js" if re.match(r"(?:j|java|ecma|live)script|js$|\{16d51579-", chosen) else None
+    jobs = [option[6:].casefold() for option in options if option.casefold().startswith("//job:")]
+    return [argument for argument in arguments if not argument.startswith("//")], engine if chosen else "", jobs
+
+
+def _hosted(tool, command, args, reader):
     """Script code that a command line holds itself or names with another extension than a script's."""
-    reader = _Shell(world, cwd=cwd, doubtful=doubtful)
     named = engine = ""
     if tool == "mshta":
         tail = re.match(r'\s*(?:"[^"]*"|\S+)\s*(.*)', command, re.S)[1].strip()
@@ -200,15 +228,14 @@ def _hosted(tool, command, args, world, cwd, doubtful):
         if any(_stem(arg) in ("scrobj", "scrobj.dll") for arg in args):
             named, engine = next((arg[3:] for arg in args if arg[:3].lower() == "/i:"), ""), ".sct"
     else:
-        chosen = next((arg[4:].lower() for arg in args if arg.lower().startswith("//e:")), "")
-        engine = "vbs" if chosen.startswith("vbs") else "js" if chosen.startswith(("jscript", "javascript")) else ""
-        named = next((arg for arg in args if not arg.startswith("//")), "")
+        args, engine, _ = _host_options(args)
+        named = args[0] if args else ""
     if not named or not engine or "://" in named or ntpath.splitext(named)[1].lower() in SCRIPT_KINDS and tool != "regsvr32":
         return
     data = reader.read_file(reader.expand(named))
     if data is not None:
-        reader.path = shell_path(reader.expand(named), cwd) or ""
-        reader.arguments = [arg for arg in args[args.index(named) + 1:]] if named in args else []
+        reader.path = shell_path(reader.expand(named), reader.cwd) or ""
+        reader.arguments = args[args.index(named) + 1:] if named in args else []
         yield from run_script(engine, script_text(data), reader)
 
 
@@ -223,23 +250,28 @@ def script_steps(path, data, expand, command="", *files):
 
 
 def script_contexts(path, data, world, command="", cwd="", doubtful=False):
-    yield from _commands(_script_contexts(path, data, world, command, cwd, doubtful), world, doubtful)
+    shell = _Shell(world, path, split_command_line(command)[1:], cwd, doubtful=doubtful)
+    yield from _commands(_passed_on(shell, _script_contexts(path, data, shell, command)), world, doubtful)
 
 
-def _script_contexts(path, data, world, command, cwd, doubtful):
+def _script_contexts(path, data, shell, command):
     kind = ntpath.splitext(path)[1].lower()
     if kind not in (".bat", ".cmd", ".ps1", *SCRIPT_KINDS):
         return
-    arguments = split_command_line(command)[1:]
+    world = shell.world
     if kind in SCRIPT_KINDS:
-        shell = _Shell(world, path, arguments, cwd, doubtful=doubtful)
+        jobs = ()
+        if kind in HOSTED_KINDS:
+            shell.arguments, engine, jobs = _host_options(shell.arguments)
+            if not world.within(engine is not None):
+                return
+            kind = engine or kind
         world.within(len(data) <= MAX_SOURCE)
-        yield from run_script(kind, script_text(data), shell)
+        yield from run_script(kind, script_text(data), shell, jobs)
         return
     text = _script_string(data)
     if not world.within(len(data) <= MAX_SCRIPT):
         text = text[:text.rfind("\n") + 1]
-    shell = _Shell(world, path, arguments, cwd, doubtful=doubtful)
     if kind in (".bat", ".cmd"):
         raw = bytes(data[:MAX_SCRIPT])
         if len(data) > MAX_SCRIPT:
@@ -251,7 +283,7 @@ def _script_contexts(path, data, world, command, cwd, doubtful):
         return
     text = _script_code(text, kind)
     shell.ps_source = data
-    yield from shell.powershell(shell.ps_params(text, arguments))
+    yield from shell.powershell(shell.ps_params(text, shell.arguments))
 
 
 def script_commands(path, data, expand, command=""):

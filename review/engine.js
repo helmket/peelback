@@ -476,7 +476,9 @@ function reviewEngine() {
   // How another program started a file, and with which command line.
   function launchLines(launches) {
     const verbs = {started:['Started','Possibly started'],scheduled:['Set to run later','Possibly set to run later']};
-    const lines = list(launches).filter(way => way && Object.hasOwn(verbs,way.run)).map(way => {
+    // A start that may not happen has no run of its own.
+    const runs = list(launches).map(way => way?.uncertain && !way.run ? {...way,run:'started'} : way);
+    const lines = runs.filter(way => way && Object.hasOwn(verbs,way.run)).map(way => {
       const path = String(way.path ?? ''), line = String(way.command ?? '');
       const command = !line || !path || line.toLowerCase().includes(path.toLowerCase()) ? line || path : path + ' with the command line ' + line;
       return verbs[way.run][way.uncertain ? 1 : 0] + (way.method ? ' by ' + way.method : '') + (command ? ': ' + (command.length > 300 ? command.slice(0,300) + '...' : command) : '');

@@ -1,5 +1,6 @@
 """The Windows functions that both emulators share, asked by a real program."""
 
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -748,6 +749,7 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual((bytes(box.win32.process_file(old)["data"]), box.win32.write(other, b"")), (b"new", True))
                 self.assertEqual(rename(":stream"), 1)
                 self.assertEqual(box.api_SetFileInformationByHandle((handle, 4, delete, 1)), 1)
+                self.assertEqual(box.behavior()["changes"][0], {"what": "Moved its own file", "detail": f"{old} to {new}"})
 
     def test_a_launch_lives_as_long_as_the_run_value_or_service_that_causes_it(self):
         for wide, box in _boxes():
@@ -791,10 +793,29 @@ class ModelTests(unittest.TestCase):
                 box.api_ChangeServiceConfig((manual, 0xFFFFFFFF, 3, 0xFFFFFFFF, 0), True)
                 self.assertTrue(box.api_StartService((manual, 0, 0), True))
                 self.assertEqual(launches(), ["started"])
+                self.assertTrue(box.api_ControlService((manual, 1, box._heap(64))))
+                self.assertEqual(box.behavior()["changes"], [{"what": what, "detail": detail} for what, detail in (
+                    ("Deleted a registry value", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\app"),
+                    ("Deleted a registry key", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                    ("Disabled a Windows service", "auto"), ("Changed a Windows service", "auto"), ("Deleted a Windows service", "auto"),
+                    ("Disabled a Windows service", "manual"), ("Changed a Windows service", "manual"),
+                    ("Started a Windows service", "manual"), ("Stopped a Windows service", "manual"))])
                 services = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\late"
                 box.win32.registry_actions(services, "create", "Start", "4", True)
                 self.assertEqual(box.win32.registry_actions(services, "create", "ImagePath", path, True), ())
                 self.assertEqual(len(box.win32.registry_actions(services, "create", "Start", "2", True)), 1)
+
+    def test_a_program_gets_the_variables_of_the_script_that_starts_it(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                path, script = "C:\\Work\\a.exe", "C:\\Work\\go.bat"
+                for name, data in ((path, box.data), (script, b"set KEY=secret\r\nset path=C:\\Work\r\na.exe\r\n")):
+                    self.assertTrue(box.win32.write(box.win32.open_created(name, 0x40000000, 2), data))
+                box.win32.note_started(script)
+                launch, = box.win32.disk[path.casefold()]["launches"]
+                given = json.loads(launch.context)["environment"]
+                self.assertEqual({name.casefold(): value for name, value in given.items()}, {"key": "secret", "path": "C:\\Work"})
+                self.assertNotIn("KEY", box.environment)
 
     def test_a_service_inside_svchost_starts_its_dll(self):
         path = "C:\\Work\\service.dll"

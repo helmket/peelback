@@ -11,6 +11,7 @@ result, or Again to have the same call repeated later.
 """
 
 import math
+import re
 import struct
 
 import unpack_win32io
@@ -1703,7 +1704,7 @@ class Windows(Menus):
     def api_GetDlgItemInt(self, a):
         child = self._item(a[0], a[1])
         digits = child.text.strip() if child else ""
-        valid = digits.lstrip("-" if a[3] & DWORD else "").isdigit() and len(digits) < 12
+        valid = bool(re.fullmatch(r"-?[0-9]{1,10}" if a[3] & DWORD else r"[0-9]{1,10}", digits))
         if a[2]:
             self._w32(a[2], int(valid))
         return int(digits) & DWORD if valid else 0

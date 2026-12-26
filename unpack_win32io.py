@@ -13,14 +13,15 @@ from xml.etree import ElementTree
 
 from unpack_carve import _headers, image_identity
 from unpack_script import SCRIPT_STARTS, command_contexts, script_contexts
-from unpack_shell import MAX_FILE, MAX_SCRIPT, MAX_SCRIPT_STARTS, MAX_WORK, UTF16_BOM, World, _script_string
-from unpack_start import (ASSOCIATED, SHORTCUTS, Launch, MAX_WAYS, RUNNERS, RUN_RANK, _stem, USER_HOME, dll_invocation,
+from unpack_shell import MAX_FILE, MAX_SCRIPT, MAX_SCRIPT_STARTS, MAX_WORK, UTF16_BOM, WINDOWS_TOOLS, World, _script_string
+from unpack_start import (ASSOCIATED, SHELLS, SHORTCUTS, Launch, MAX_WAYS, RUNNERS, RUN_RANK, _stem, USER_HOME, dll_invocation,
                           process_candidates, registry_file, registry_start, shell_path, shortcut_target, split_command_line)
 from unpack_start import PS_REGISTRY, _ps_parameters, ps_task_invocation, start_target, started_as, with_program
 from unpack_wsh import SCRIPT_KINDS
 
 SCRIPTS = (".bat", ".cmd", ".ps1", *SCRIPT_KINDS)
 PROGRAMS = (".exe", ".com", ".scr", ".pif", ".dll", *SCRIPTS)
+PATH_EXTENSIONS = (".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf")  # In the order of PATHEXT.
 STARTUP = USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
 COMMON_STARTUP = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
 STARTUP_DIRS = {STARTUP.casefold(), COMMON_STARTUP.casefold()}
@@ -176,6 +177,7 @@ class Win32IO:
         self.local_dlls = {}
         self.cwd = start.launch.cwd
         self.program = start.program
+        self.system_programs = frozenset()  # The programs that the emulated PC came with, by their full path.
         self.own_file = {"path": start.program, "data": start.data}  # The path changes when the program renames its file.
         self.script_steps = MAX_SCRIPT_STEPS
         self.unresolved_launches = []
@@ -192,6 +194,7 @@ class Win32IO:
         self.service_mains = {}  # The function that starts a service inside svchost, by the key that names it.
         self.registry_imports = []
         self.script_actions = {}  # What scripts ask for besides starts, as (kind, text), with whether that is doubtful.
+        self.changes = {}  # What the sample ended, stopped or deleted, as (words, what it was).
         self.script_bytes = {}  # Programs and code that scripts only hold in memory, by where they go.
         self.launch_count = 0
         self.sleeps = 0
@@ -200,7 +203,7 @@ class Win32IO:
         self.expand = lambda text: {"%appdata%": SPECIAL_FOLDERS[0x1A], "%temp%": TEMP_DIR, "%tmp%": TEMP_DIR,
                                     "%path%": SYSTEM_DIR + ";" + WINDOWS_DIR + ";" + WINDOWS_DIR + "\\System32\\Wbem"}.get(
                                         text.casefold(), text)
-        self.launch_state = lambda environment, registry_only=False: ("", "", "")
+        self.launch_state = lambda environment, registry_only=False, passed=(): ("", "", "")
         self.launch_state_bytes = 0
         self.file_versions, self.version_paths, self.snapshot_bytes = {}, {}, 0
         self.console = False
@@ -245,6 +248,7 @@ class Win32IO:
         for file in self.files.values():
             if self.is_program(file.get("name", "")):
                 file["name"] = target
+        self.note_change("Moved its own file", f"{self.own_file['path']} to {target}")
         self.remove_path(self.own_file["path"].casefold())
         self.removed_paths.pop(target.casefold(), None)
         self.own_file["path"] = target
@@ -466,6 +470,10 @@ class Win32IO:
         key = kind, value if isinstance(value, bytes) else value[:1024]
         if key in kept or len(kept) < MAX_NOTES:
             kept[key] = kept.get(key, True) and doubtful
+
+    def note_change(self, words, what):
+        if len(self.changes) < MAX_NOTES:
+            self.changes[words, what[:1024]] = None
 
     def note_reboot_move(self, source, target):
         if len(self.reboot_moves) < MAX_SCRIPT_STARTS and (source, target) not in self.reboot_moves:
@@ -765,7 +773,24 @@ class Win32IO:
                 return ()
             return [(item, *match, calls, world.state(item["path"]) is not True) for item in (self.own_file, *self.disk.values())
                     if world.state(item["path"]) is not False and not self.path_removed(item["path"])
-                    and (match := started_as(part, item["path"], folder, allow_relative=folder is None))]
+                    and (match := started_as(part, item["path"], folder, allow_relative=folder is None))] or on_path(part, folder)
+
+        def on_path(part, folder):
+            """The program that is found through PATH because the command names no folder and its own folder has no such file."""
+            first = re.match(r'(?:powershell )?("[^"]+"|[^\s"]+)', part)
+            name = first[1].strip('"') if first else ""
+            if not name or re.search(r"[\\/:*?]", name) or _stem(name) in SHELLS | RUNNERS | WINDOWS_TOOLS:
+                return []
+            names = [name] if ntpath.splitext(name)[1] else [name + extension for extension in PATH_EXTENSIONS]
+            for entry in world.expand("%PATH%")[:8191].split(";", 32)[:32]:
+                root = shell_path(entry.strip(' "'), folder)
+                for path in (ntpath.join(root, name) for name in names) if root else ():
+                    if path.casefold() in self.system_programs:
+                        return []
+                    item = self.own_file if self.is_program(path) else self.disk.get(path.casefold())
+                    if item and world.state(path) is not False and not self.path_removed(path):
+                        return [(item, f'"{item["path"]}"{part[first.end():]}', "started", (), world.state(path) is not True)]
+            return []
 
         def expand(text):
             if environment is None:
@@ -1030,9 +1055,12 @@ class Win32IO:
             wide_batch = item["path"].casefold().endswith((".bat", ".cmd")) and item["data"][:2] in UTF16_BOM
             doubtful = doubtful or not runnable or state is not True or wide_batch
             kind = None if doubtful else kind
-            if scheduled not in snapshots:
-                snapshots[scheduled] = context or (("", "", "") if mapped_dll else self.launch_state(environment, scheduled))
-            snapshot, changes, named_changes = snapshots[scheduled]
+            passed = {} if scheduled else dict(islice(world.environment().items(), 64))
+            version = scheduled, *passed.items()
+            if version not in snapshots:
+                snapshots[version] = context if context and not passed else (("", "", "") if mapped_dll else
+                                                                             self.launch_state(environment, scheduled, passed=passed))
+            snapshot, changes, named_changes = snapshots[version]
             if self.launch_state_bytes + len(snapshot) > MAX_LAUNCH_STATE:
                 snapshot, changes, named_changes = "", "", ""
             program_digest = ""

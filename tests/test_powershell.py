@@ -34,6 +34,7 @@ class PowerShellTests(unittest.TestCase):
                       directory=lambda path: path.casefold() == CWD.casefold(),
                       read=lambda path: disk.get(path.casefold()), write=write)
         steps = list(script_contexts(PATH, code.encode(), world, command, CWD))
+        self.assertEqual(world.faults, [])
         return steps, world, disk
 
     def launches(self, steps, target=TARGET):
@@ -220,6 +221,22 @@ class PowerShellTests(unittest.TestCase):
         self.assertEqual(world.observations, [("assembly-bytes", b"\1\2\3", False),
                                               ("add-type-source", "public class Fixture {}", False)])
         self.assertTrue(any(doubtful and command.startswith("$") for command, doubtful, _ in steps))
+
+    def test_what_changes_windows_is_noted(self):
+        lines = ("Stop-Service WinDefend -Force", "Set-MpPreference -DisableRealtimeMonitoring $true", "sc.exe stop WinDefend",
+                 "Remove-Item HKLM:\\Software\\X -Recurse", "Remove-ItemProperty -Path HKCU:\\Software\\X -Name y", "kill -Name a",
+                 "[Microsoft.Win32.Registry]::SetValue('HKEY_CURRENT_USER\\a','b','c')", "Clear-EventLog -LogName System",
+                 "vssadmin.exe delete shadows /all")
+        for line in lines:
+            with self.subTest(line=line):
+                _, world, _ = self.read(line)
+                self.assertEqual(world.observations, [("windows-tool", line, False)])
+        _, world, _ = self.read("if ($unknown) { Stop-Process -Name a }")
+        self.assertEqual(world.observations, [("windows-tool", "Stop-Process -Name a", True)])
+        for line in ("Get-Service WinDefend", "Remove-Item C:\\Work\\x.txt", "Get-ItemProperty HKLM:\\Software\\X", "sc x.txt y",
+                     "Start-Process demo.exe", "'Stop-Service a'"):
+            with self.subTest(line=line):
+                self.assertEqual(self.read(line)[1].observations, [])
 
     def test_one_bad_operation_preserves_the_rest(self):
         text = ("$x = 'a'.Substring(-1); iex $x; "

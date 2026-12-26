@@ -1635,6 +1635,7 @@ class Desktop(Callbacks):
         if self.registry.get(self.reg_handles.get(key), {}).pop(name.lower(), None) is None:
             return False
         self.win32.registry_actions(self.key_names[key], "delete", name, "", True)
+        self.win32.note_change("Deleted a registry value", self.key_names[key] + "\\" + name)
         return True
 
     def _delete_key(self, path, recursive=False, keep=False):
@@ -1651,6 +1652,7 @@ class Desktop(Callbacks):
                 del self.registry[name]
         if found:
             self.win32.registry_actions(path, "delete", "", "", True, all_values=True, recursive=recursive)
+            self.win32.note_change("Deleted a registry key", path)
         return 0 if found else 2
 
     def api_RegDeleteKey(self, a, wide, recursive=False):

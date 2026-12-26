@@ -16,7 +16,8 @@ from unpack_win32io import Win32IO
 
 
 ROOT = r"C:\Work"
-PC = {"%temp%": r"C:\Users\Alex\AppData\Local\Temp", "%appdata%": r"C:\Users\Alex\AppData\Roaming"}
+PC = {"%temp%": r"C:\Users\Alex\AppData\Local\Temp", "%appdata%": r"C:\Users\Alex\AppData\Roaming",
+      "%path%": r"C:\Windows\System32;C:\Tools"}
 SCRIPT = ntpath.join(ROOT, "probe.cmd")
 
 
@@ -99,6 +100,7 @@ class BatchTests(unittest.TestCase):
                 if match := started_as(target, name, cwd):
                     seen.append((ntpath.relpath(name, ROOT), match[0].partition('" ')[2], doubtful or world.state(name) is not True,
                                  cwd, disk[name]))
+        self.assertEqual(world.faults, [])
         return seen, disk, world
 
     def test_for_range_nested_and_argument_suffix(self):

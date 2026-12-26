@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from decimal import Decimal
 from io import BytesIO
 from itertools import islice
+import lzma
 import math
 import ntpath
 import re
@@ -18,8 +19,9 @@ from subprocess import list2cmdline
 import threading
 import time
 import zipfile
+import zlib
 
-from unpack_shell import MAX_FILE, MAX_SCRIPT_STARTS, READ_METHODS, UTF16_BOM, _method_command
+from unpack_shell import MAX_FILE, MAX_SCRIPT_STARTS, MISSING, READ_METHODS, UTF16_BOM, _method_command
 from unpack_start import shell_path, shortcut_data
 from unpack_wsh_syntax import ELEMENT, MAX_SOURCE, NULL, decode_script, open_tags, page_parts, parse, wsf_jobs
 
@@ -27,6 +29,7 @@ SCRIPT_KINDS = (".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".sct", "
 PAGE_KINDS = (".hta", ".htm", ".html", ".sct", ".wsc")
 MAX_STEPS = 1_200_000  # Statements and loop turns of all scripts of one launch: a few seconds.
 MAX_ITEMS = 1 << 20  # Elements of one array.
+MAX_DIMENSIONS = 3
 MAX_TEXT = 8 << 20  # One string or byte array.
 MAX_BUILT = 64 << 20  # Text, bytes and elements that one script may hold at a time.
 MAX_COPIED = 1 << 31  # What its operators may copy while they build them.
@@ -76,7 +79,6 @@ class _Value:
 
 
 UNKNOWN = _Value()
-MISSING = object()
 
 
 class Signal(Exception):
@@ -173,13 +175,21 @@ def text_of(value, vbs=True, depth=0):
     if value is NULL:
         return "null"
     if isinstance(value, list) and not vbs and depth < 4:
-        parts = [("" if item is None or item is NULL else text_of(item, vbs, depth + 1)) for item in value]
-        if sum(map(len, parts)) > MAX_TEXT:
-            raise _Unknown
-        return ",".join(parts)
+        return joined(value, ",", lambda item: text_of(item, vbs, depth + 1))
     if isinstance(value, Obj) and value.kind in ("file", "folder", "element"):
         return known(value.props.get("path" if value.kind != "element" else "text", UNKNOWN))
     raise _Unknown
+
+
+def joined(items, separator, text):
+    """The items as one text, given up as soon as it gets too long."""
+    parts, size = [], 0
+    for item in items:
+        parts.append("" if item is None or item is NULL else text(item))
+        size += len(parts[-1]) + len(separator)
+        if size > MAX_TEXT:
+            raise _Unknown
+    return separator.join(parts)
 
 
 def byte_values(value):
@@ -492,7 +502,7 @@ class Runner:
         total = 1
         for length in lengths:
             total *= max(length, 1)  # Each part of an empty array still takes its place.
-        if total > MAX_ITEMS or len(lengths) > 3:
+        if total > MAX_ITEMS or len(lengths) > MAX_DIMENSIONS:
             return UNKNOWN
         self.hold(total * 8)
 
@@ -1044,6 +1054,9 @@ class Runner:
             self.put(owner, index, value)
         elif isinstance(owner, Obj) and owner.kind == "dictionary" and keys:
             self.dictionary_put(owner, keys[0], value)
+        elif isinstance(owner, Obj) and owner.kind == "environment" and keys:
+            if owner.props["own"] and isinstance(keys[0], str):
+                self.put(self.shell.names, keys[0].casefold(), value if isinstance(value, str) else UNKNOWN)
         elif isinstance(owner, Obj) and keys and keys[0] is not UNKNOWN:
             try:
                 self.put(owner.props, text_of(keys[0], False).casefold(), value)
@@ -1448,11 +1461,7 @@ class Runner:
     def vbs_join(items, separator=" "):
         if not isinstance(items, list):
             raise _Unknown
-        separator = text_of(known(separator))
-        parts = [text_of(known(item)) for item in items]
-        if sum(map(len, parts)) + len(separator) * len(parts) > MAX_TEXT:
-            raise _Unknown
-        return separator.join(parts)
+        return joined(items, text_of(known(separator)), lambda item: text_of(known(item)))
 
     @staticmethod
     def vbs_filter(items, what, include=True, compare=None):
@@ -1465,7 +1474,7 @@ class Runner:
 
     @staticmethod
     def vbs_ubound(items, dimension=1):
-        for _ in range(integer(known(dimension)) - 1):
+        for _ in range(min(integer(known(dimension)), MAX_DIMENSIONS + 1) - 1):
             items = items[0]
         if not isinstance(items, (list, bytes)):
             raise _Unknown
@@ -1577,7 +1586,10 @@ class Runner:
 
     @staticmethod
     def vbs_round(value, digits=0):
-        return whole(round(number(known(value)), integer(known(digits))))
+        digits = integer(known(digits))
+        if not 0 <= digits <= 22:
+            raise _Unknown
+        return whole(round(number(known(value)), digits))
 
     @staticmethod
     def vbs_isnumeric(value):
@@ -1849,7 +1861,7 @@ class Runner:
         if method == "shellexecute" and len(values) > 2 and values[2] not in ("", None):
             folder = shell_path(values[2] if isinstance(values[2], str) else "$unknown", folder)
         command = _method_command(method, [values[0], *(value if isinstance(value, str) else "" for value in values[1:2])])
-        command = re.sub(r"%[\w()]+%", lambda m: self.shell.expand(m[0]), self.shell.expand(command.strip()))
+        command = self.expand(command.strip())
         yield command, self.doubtful() or bool(re.search(r"%[\w()]+%", command)), folder
 
     def scheduled(self, name, command, arguments=""):
@@ -1862,7 +1874,7 @@ class Runner:
         run = '"' + command + '"' if " " in command else command
         if isinstance(arguments, str) and arguments:
             run += " " + arguments
-        run = re.sub(r"%[\w()]+%", lambda m: self.shell.expand(m[0]), run)
+        run = self.expand(run[:1 << 16])
         name = name if isinstance(name, str) and name else "script"
         yield (list2cmdline(["schtasks", "/create", "/tn", name, "/f", "/sc", "once", "/tr", run]), self.doubtful(),
                self.shell.cwd)
@@ -1965,9 +1977,10 @@ class Runner:
             if base in (0, 16) and text[:2].casefold() == "0x":
                 base, text = 16, text[2:]
             base = base or (8 if len(text) > 1 and text[0] == "0" else 10)
-            digits = "0123456789abcdefghijklmnopqrstuvwxyz"[:base]
-            found = re.match("[" + digits + "]{1,64}", text.casefold())
-            return whole(sign * int(found[0], base)) if found and 2 <= base <= 36 else UNKNOWN
+            if not 2 <= base <= 36:
+                return UNKNOWN
+            found = re.match("[" + "0123456789abcdefghijklmnopqrstuvwxyz"[:base] + "]{1,64}", text.casefold())
+            return whole(sign * int(found[0], base)) if found else UNKNOWN
         if name == "parseFloat":
             found = re.match(r"\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d{1,3})?", text_of(known(first), False), re.I)
             return whole(float(found[0])) if found else UNKNOWN
@@ -2139,11 +2152,7 @@ class Runner:
     def array_method(self, owner, name, values, scope):
         first = values[0] if values else None
         if name == "join":
-            separator = "," if first is None else text_of(known(first), False)
-            parts = ["" if item is None or item is NULL else text_of(known(item), False) for item in owner]
-            if sum(map(len, parts)) + len(separator) * len(parts) > MAX_TEXT:
-                raise _Unknown
-            found = separator.join(parts)
+            found = joined(owner, "," if first is None else text_of(known(first), False), lambda item: text_of(known(item), False))
             self.charge(len(found))
             return found
         if name in ("reverse", "sort"):
@@ -2250,7 +2259,7 @@ class Runner:
         if name == "expandenvironmentstrings":
             return self.expand(first)
         if name == "environment":
-            return Obj("environment")
+            return Obj("environment", own=not values or isinstance(first, str) and first.casefold() == "process")
         if name == "specialfolders":
             folders = {"desktop": "%USERPROFILE%\\Desktop", "startup": r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup",
                        "startmenu": r"%APPDATA%\Microsoft\Windows\Start Menu",
@@ -2287,12 +2296,17 @@ class Runner:
         parts = re.split(r"(%[\w()]+%)", value)
         if len(value) > 1 << 16:
             return UNKNOWN
-        parts[1::2] = map(self.shell.expand, parts[1::2])
+        parts[1::2] = map(self.variable, parts[1::2])
         return "".join(parts)
+
+    def variable(self, reference):
+        """The value of %name%, or the reference itself when it has none that the model knows."""
+        value = self.shell.variable(reference[1:-1])
+        return self.shell.expand(reference) if value is MISSING else reference if value is None else value
 
     def on_environment(self, owner, name, values, scope):
         if name in ("item", "") and values and isinstance(values[0], str):
-            found = self.shell.expand(f"%{values[0]}%")
+            found = self.variable(f"%{values[0]}%")
             return UNKNOWN if found == f"%{values[0]}%" else found
         return UNKNOWN
         yield
@@ -2391,7 +2405,7 @@ class Runner:
                         if room < 0:
                             break
                         entries.append((parts, None if info.flag_bits & 1 else archive.read(info)))
-            except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, EOFError, ValueError):
+            except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, OSError, RuntimeError, NotImplementedError, EOFError, ValueError):
                 data = None
         if data is None:
             self.world.affect(shell_path(target, self.shell.cwd), tree=True)
@@ -2553,7 +2567,19 @@ class Runner:
 
     def on_http(self, owner, name, values, scope):
         if name == "open" and len(values) > 1 and isinstance(values[1], str):
-            self.shell.world.observation("download-url", values[1], self.doubtful())
+            get = isinstance(values[0], str) and values[0].casefold() == "get"
+            request = "download-url" if get else "request-url", values[1]
+            self.put(owner.props, "request", request)
+            asked = owner.props.setdefault("asked", [])  # What may have been opened last, also in branches that may not run.
+            if not self.doubt:
+                asked.clear()
+            if request not in asked and len(asked) < 16:
+                asked.append(request)
+        elif name == "send":
+            request = owner.props.get("request")
+            certain = isinstance(request, tuple)
+            for kind, url in [request] if certain else owner.props.get("asked", ()):
+                self.shell.world.observation(kind, url, self.doubtful() or not certain)
         return MISSING
         yield
 
@@ -2950,42 +2976,45 @@ def elements_of(text):
     return found
 
 
-def run_script(extension, text, shell):
+def run_script(extension, text, shell, jobs=()):
     """What a script starts, as (command, doubtful, folder). The extension says what holds it, "vbs" or "js" bare code."""
     text = decode_script(text)
-    resources, elements, parts = {}, {}, []
+    shell.wmi = shell.wmi or "win32_process" in text.casefold()
 
     def part(kind, code, source, runs):
         if source:
             data = shell.read_file(source if ntpath.splitdrive(source)[0] else
                                    ntpath.join(ntpath.dirname(shell.path), source)) if "://" not in source else None
             if data is None:
-                return
+                return ()
             code = decode_script(script_text(data))
-        parts.append((kind, code, runs))
+        return ((kind, code, runs),)
 
     if extension == ".wsf":
-        jobs = list(islice(wsf_jobs(text), 32))
-        objects = {}
-        for index, (_, scripts, found, declared) in enumerate(jobs):
-            resources.update(found)
-            objects.update(declared)
-            for kind, code, source, _ in scripts:
-                part(kind, code, source, not index)
+        # Every job is a script of its own. The host runs the first one, or those that its command line names.
+        found = list(islice(wsf_jobs(text), 32))
+        chosen = [job for name in jobs for job in found if job[0].casefold() == name] if jobs else found[:1]
+        for _, scripts, resources, objects in chosen:
+            parts = [one for kind, code, source, _ in scripts for one in part(kind, code, source, True)]
+            yield from _run_parts(shell, parts, resources, {}, objects)
+        for _, scripts, resources, objects in () if jobs else found[1:]:
+            with shell.world.forecasting(True):
+                parts = [one for kind, code, source, _ in scripts for one in part(kind, code, source, False)]
+                yield from _run_parts(shell, parts, resources, {}, objects)
     elif extension in PAGE_KINDS:
-        elements, objects = elements_of(text), {}
         first = "vbs" if extension == ".htm" else "js"
-        for kind, code, source, runs in page_parts(text, extension in (".sct", ".wsc"), first):
-            part(kind, code, source, runs)
+        parts = [one for found in page_parts(text, extension in (".sct", ".wsc"), first) for one in part(*found)]
+        yield from _run_parts(shell, parts, {}, elements_of(text), {})
     else:
-        kind = "vbs" if extension in ("vbs", ".vbs", ".vbe") else "js"
-        objects = {}
-        parts.append((kind, text, True))
+        yield from _run_parts(shell, [("vbs" if extension in ("vbs", ".vbs", ".vbe") else "js", text, True)], {}, {}, {})
+
+
+def _run_parts(shell, parts, resources, elements, objects):
+    """What the scripts of one page or job start. They share their names."""
     runner = Runner(shell, resources, elements)
     for name, progid in objects.items():
         made = runner.create(progid)
         runner.scopes["vbs"].vars[name.casefold()] = runner.scopes["js"].vars[name] = made
-    shell.wmi = shell.wmi or "win32_process" in text.casefold()
     try:
         for index, step in enumerate(runner.run(parts)):
             if not shell.world.within(index < MAX_STARTS):

@@ -9,7 +9,7 @@ Drop an executable or archive onto the page, then choose **Unpack** beside its n
 The panels below the result describe the program that came out:
 
 - **About** says what kind of program it is, who claims to have made it, and which web addresses its text contains. A file can claim any name.
-- **What it did in the emulator** lists programs it started, files and registry values it wrote, other processes it changed and text it printed. **Ran again as** means that Peelback ran the file once more with that command line, because it started itself or because the loader starts it in more than one way.
+- **What it did in the emulator** lists programs it started, files and registry values it wrote or deleted, services it changed, other processes it changed or ended, and text it printed. **Ran again as** means that Peelback ran the file once more with that command line, because it started itself or because the loader starts it in more than one way.
 - **What it can do** counts the Windows functions the program links to, by purpose. Open a row to see their names. Many harmless programs link to the same functions.
 - **What the file is made of** compares the file you gave with the program inside. A packed file is mostly compressed or encrypted data.
 

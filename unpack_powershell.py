@@ -16,7 +16,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 import zlib
 
 from unpack_shell import MAX_NESTING, MAX_SCRIPT, MAX_SCRIPT_LINES, MAX_SCRIPT_STARTS, MAX_TOKENS, MODELED_TOOLS, PS_NUMBERS
-from unpack_shell import READ_METHODS
+from unpack_shell import READ_METHODS, WINDOWS_TOOLS
 from unpack_shell import _Unknown, _Value, _branches, _call_values, _commas, _group, _launcher, _method_command
 from unpack_shell import _script_code, _script_string, _statements, _unknown_start, _unread_target, _value
 from unpack_start import MAX_MENTIONS, MAX_SHELLS, PS_HERE, PS_REGISTRY, PS_START, PS_TOKEN, RUNNERS, SHELLS
@@ -37,6 +37,14 @@ PS_FILES = {alias: verb for verb, aliases in {
     "copy": "copy-item copy cp cpi", "move": "move-item move mv mi", "rename": "rename-item ren rni",
     "delete": "remove-item del erase rd ri rm rmdir", "mkdir": "md mkdir", "new": "new-item ni",
     "write": "set-content sc", "output": "out-file", "append": "add-content ac"}.items() for alias in aliases.split()}
+# What changes Windows itself, for the report. What it starts or registers is followed elsewhere.
+PS_CHANGE = re.compile(r"(?:(?:stop|set|start|restart|suspend|remove|new|disable|enable|uninstall|clear|add|rename|unregister)-"
+                       r"(?:service|process|mppreference|mpthreat|netfirewall\w+|windowsfeature|windowsoptionalfeature|eventlog|computer|"
+                       r"computerrestore|localuser|localgroupmember|scheduledtask|itemproperty|bitlocker\w*|smbshare|executionpolicy)"
+                       r"|kill|spps|spsv|sasv|sp|rp|clp)(?<!start-process)", re.I)
+PS_REGISTRY_PATH = re.compile(r"(?:\bregistry::|\bhk(?:lm|cu|cr|u|cc|ey_\w+):?\\)", re.I)
+PS_CHANGE_METHOD = re.compile(r"\[(?:microsoft\.)?win32\.registry\]\s*::\s*setvalue|\[(?:system\.)?environment\]\s*::\s*setenvironmentvariable",
+                              re.I)
 PS_FILE_METHOD = re.compile(r"\[(?:system\.)?io\.file\]\s*::\s*(copy|move|delete|writeallbytes|writealltext|appendalltext"
                             r"|writealllines|appendalllines|setattributes)\s*(?=\()", re.I)
 PS_VARIABLE = re.compile(r"\$(?:\{([\w:]+)\}|((?:(?:env|global|script|local):)?\w+))", re.I)
@@ -971,6 +979,10 @@ class PowerShell:
         names = self.ps_names(key)
         key = re.sub(r"^\$(?:script|global|local):", "$", key)
         old = names.get(key)
+        if key.startswith("$env:") and key not in names:
+            reference = f"%{key[5:]}%"
+            old = self.expand(reference)
+            old = "" if old == reference else old  # One that is not there yet reads as empty.
         at = _value(index.lstrip()[1:-1], ".ps1", self) if index else None
         if index:
             if not isinstance(old, (list, bytearray, bytes)):
@@ -1561,8 +1573,12 @@ class PowerShell:
                 doubtful = doubtful or bool(ended)
                 continue
             dot = part.startswith(". ")
-            word = re.match(r"[\w%-]+", part[2:].lstrip() if dot else part)
+            # The name of a program file, such as sc.exe, is not the alias that it begins with.
+            word = re.match(r"[\w%-]+(?![\w%-]|\.\w|[\\/:])", part[2:].lstrip() if dot else part)
             word = word[0].casefold() if word else ""
+            if (PS_CHANGE.fullmatch(word) or PS_FILES.get(word) in ("delete", "new", "rename") and PS_REGISTRY_PATH.search(part)
+                    or PS_CHANGE_METHOD.match(part)):
+                self.world.note_tool(self.ps_literals(part), guard, tool=True)
             if word == "throw" and trap:
                 leaving, doubtful = "maybe throw", True
                 continue
@@ -2014,7 +2030,7 @@ class PowerShell:
                 continue
             if (called or re.match(r"(?i)\.{0,2}[\\/]|[a-z]:", program)
                     or program.casefold().endswith((".exe", ".com", ".bat", ".cmd"))
-                    or _stem(program) in (RUNNERS | SHELLS | {"reg", "certutil"}) - {"call", "sc"}):
+                    or _stem(program) in (RUNNERS | SHELLS | WINDOWS_TOOLS) - {"call", "sc"}):
                 if piped:
                     self.world.unknown_command(part, self.cwd, piped)
                 if PS_START.match(part):

@@ -384,6 +384,8 @@ test('a layer says how it was started', () => {
   assert.deepEqual(lines(way,{...way}),['Started by CreateProcessW: "C:\\a\\b.exe" /s']);
   assert.deepEqual(lines({method:'Scheduled task',path:'C:\\a\\b.exe',run:'scheduled',uncertain:true},{run:'released'},null),
     ['Possibly set to run later by Scheduled task: C:\\a\\b.exe']);
+  assert.deepEqual(lines(way,{...way,command:'"C:\\a\\b.exe" /x',run:null,uncertain:true}),
+    ['Started by CreateProcessW: "C:\\a\\b.exe" /s','Possibly started by CreateProcessW: "C:\\a\\b.exe" /x']);
   assert.deepEqual(lines({...way,command:'b /s'}),['Started by CreateProcessW: C:\\a\\b.exe with the command line b /s']);
   assert.equal(lines(...[1,2,3,4,5,6].map(n => ({...way,command:String(n)}))).at(-1),'And in 2 more ways, all in the report');
   assert.deepEqual(engine.layerRows({layers:[{id:0,parent:null},{id:1,parent:0,launches:'x'}]})[0].launches,[]);

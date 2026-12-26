@@ -145,22 +145,22 @@ def area_of(dll, name):
 
 def capabilities(imports):
     """The linked functions sorted by what they are for, and what they allow. The largest area comes first."""
-    known, home = {}, {}
+    known, libraries, home = {}, {}, {}
     for dll, functions in imports.items():
         for function in functions:
             name = function_name(dll, function)
             known.setdefault(name, (plain_name(name), dll.lower().partition(".")[0] + "!"))
-            home.setdefault(name, area_of(dll, known[name][0]))
+            libraries.setdefault(name, dll)
     abilities = {}
     for area, words, groups in ABILITIES:
         hits = [[name for name, forms in known.items() if any(map(group.fullmatch, forms))] for group in groups]
         if all(hits):
             names = list(dict.fromkeys(name for names in hits for name in names))
             abilities.setdefault(area, []).append({"can": words, "functions": names[:12]})
-            home.update((name, area) for name in names if home[name] == OTHER)
+            home.update((name, area) for name in names if name not in home)
     areas = {area: [] for area in abilities}
-    for name, area in home.items():
-        areas.setdefault(area, []).append(name)
+    for name, dll in libraries.items():
+        areas.setdefault(home.get(name) or area_of(dll, known[name][0]), []).append(name)
     return [{"area": area, "count": len(names), "functions": names[:MAX_NAMES], "abilities": abilities.get(area, [])}
             for area, names in sorted(areas.items(), key=lambda item: (item[0] == OTHER, -len(item[1]), item[0]))]
 
@@ -217,6 +217,7 @@ CHECKS = tuple((kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
 
 # What scripts and command lines do besides starting programs. The model reads them and runs none of it.
 SCRIPT_ACTIONS = {"download-url": ("A script downloads from", "A script may download from"),
+                  "request-url": ("A script sends a request to", "A script may send a request to"),
                   "windows-tool": ("A script or command line runs a Windows tool", "A script or command line may run a Windows tool"),
                   "add-type-source": ("A script compiles this code", "A script may compile this code")}
 
@@ -235,6 +236,7 @@ def actions(report):
         found += [("Wrote a file", f"{file['path']} ({file['size']:,} bytes)") for file in seen.get("files_written", ())]
         found += [("Changed the registry", f"{value['key']}\\{value['name']} = {value['value']}")
                   for value in seen.get("registry_written", ())]
+        found += [(change["what"], change["detail"]) for change in seen.get("changes", ())]
         found += [(SCRIPT_ACTIONS[action["kind"]][action["doubtful"]], action["value"])
                   for action in seen.get("script_actions", ())
                   if action["kind"] in SCRIPT_ACTIONS and action["value"] not in seen.get("commands", ())]

@@ -1,5 +1,6 @@
 /* A harmless window and console program. test_ui.py compares what it prints with what Windows prints
    while a person answers the windows, moves the mouse and presses Enter. */
+#define __USE_MINGW_ANSI_STDIO 0 /* The printf of the C runtime, and not one that the compiler brings along. */
 #include <windows.h>
 #include <stdio.h>
 #include <conio.h>
