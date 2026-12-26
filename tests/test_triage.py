@@ -39,6 +39,13 @@ class UrlCleanupTests(unittest.TestCase):
         iocs = extract_iocs([Region(".rdata", 0x1000, blob, "file", 0)])
         self.assertEqual(iocs["ipv4"], ["8.8.4.4"])
 
+    def test_addresses_that_tell_nothing_hide_no_other(self):
+        noise = b"".join(b"http://www.w3.org/%d\0" % (number % 7000) for number in range(30000))
+        region = Region(".rdata", 0x1000, noise + b"http://panel.example.gg/gate.php\0", "file", 0)
+        self.assertEqual(extract_iocs([region])["urls"], ["http://panel.example.gg/gate.php"])
+        budget = Budget(seconds=-1)
+        self.assertEqual((extract_iocs([region], budget=budget)["urls"], budget.exhausted), ([], True))
+
     def test_codeview_pdb_path_starts_after_the_age(self):
         blob = b"RSDS" + bytes(16) + struct.pack("<I", 1) + b"C:\\build\\program.PDB\0"
         self.assertEqual(extract_iocs([Region(".rdata", 0x1000, blob, "file", 0)])["pdbs"], [r"C:\build\program.PDB"])

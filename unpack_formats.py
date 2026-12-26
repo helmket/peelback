@@ -577,7 +577,10 @@ class Notes:
         self.lost = True
         self.locks |= {lock} - {None}
         self.append(text)
-        if time.monotonic() > self.deadline:  # Members that are damaged or too large cost time, but no output.
+        self.in_time()  # Members that are damaged or too large cost time, but no output.
+
+    def in_time(self):
+        if time.monotonic() > self.deadline:
             raise FormatError("Reading the archive took too long. Later members were not read.")
 
     def append(self, text):
@@ -603,9 +606,16 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None,
     beyond adds what other tools do not show: further ZIP archives in the file, and data behind the archive.
     """
     notes = Notes(kind, warnings, deadline)
+    members = _archive_members(data, kind, limit, password, notes, archive_library, beyond)
     try:
-        yield from _archive_members(data, kind, limit, password, notes, archive_library, beyond)
+        late = False
+        for member in members:
+            if late:
+                notes.in_time()
+            yield member
+            late = time.monotonic() > deadline  # That only matters when there is another member.
     finally:
+        members.close()
         notes.close()
         if notes.lost and lost is not None:
             lost.append(kind)
@@ -711,9 +721,10 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
             warnings.skip("No directory lists the first member of this ZIP file. The file may be cut off, and members may be missing.")
         elif beyond:
             spans = merged(spans)
-            following = [start for start, _ in spans[1:]] if damage is None else []
-            for (_, stop), before in zip(spans if damage is None else spans[-1:], (*following, None)):
-                yield from data_behind(data, stop, limit, warnings, before)
+            for (_, stop), before in zip(spans, (*(start for start, _ in spans[1:]), None)):
+                # Between two archives inside a damaged one lie its other members, and the note is about those.
+                if damage is None or before is None or not data.startswith(b"PK\x03\x04", stop):
+                    yield from data_behind(data, stop, limit, warnings, before)
     elif kind == "asar":
         outside = 0
         for name, start, size in asar_files(data, external=warnings.skip):

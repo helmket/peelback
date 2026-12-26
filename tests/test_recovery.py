@@ -590,11 +590,22 @@ class LayerTests(unittest.TestCase):
             walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}))
             walker.stage = Path(folder)
             with patch.object(walker, "analyze_pe") as analyze, patch.object(unpack, "MAX_STARTS", 1):
-                first = walker.visit(PROGRAM, "first.exe", 0, 1, start=Start.first(PROGRAM, "first.exe"))
-                second = walker.visit(PROGRAM, "second.exe", 0, 1, start=Start.first(PROGRAM, "second.exe"))
+                first, second = [walker.visit(PROGRAM, name, 0, 1, start=Start.archive_member(PROGRAM, Start.archive_path(name), {}))
+                                 for name in ("first.exe", "second.exe")]
         analyze.assert_called_once()
         self.assertEqual(second["duplicate_of"], first["id"])
         self.assertIn("launch-context limit", second["reason"])
+
+    def test_a_decoded_program_keeps_its_place_in_the_archive(self):
+        """Copies packed with UPX in two folders find different files next to them, also once they are decoded."""
+        walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}), *[(0, "decoded", {"format": "upx", "depth": 1})] * 2)
+        paths = [Start.archive_path(f"{folder}/main.exe") for folder in "ab"]
+        with patch.object(walker, "analyze_pe") as analyze, tempfile.TemporaryDirectory() as folder:
+            walker.stage = Path(folder)
+            (walker.stage / "layers").mkdir()
+            for parent, path in ((1, paths[0]), (2, paths[1]), (2, paths[1])):
+                walker.visit(PROGRAM, "main.exe", parent, 2, start=Start.archive_member(b"packed", path, {}).of(PROGRAM))
+        self.assertEqual([call.args[3].program for call in analyze.call_args_list], paths)
 
     def test_final_result_is_what_the_loader_started(self):
         loader = (None, "payload-extracted", {})
@@ -653,6 +664,13 @@ class LayerTests(unittest.TestCase):
                 del item["executable"]
             found = walker.final_result()
             self.assertEqual((found["layer"], "uncertain" in found), (layer, uncertain))
+        both = [(at, "inspected", {"run": run, "sha256": name}) for at, name, run in
+                ((3, "A", "started"), (3, "B", "released"), (4, "A", "released"), (4, "B", "started"))]
+        walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner,
+                             *[(at, "payload-extracted", {"sha256": "copy"}) for at in (1, 2)], *both)
+        for item in walker.layers[:3]:
+            del item["executable"]
+        self.assertTrue(walker.final_result()["uncertain"])
 
     def test_a_bundled_library_alone_is_not_the_main_program(self):
         walker = self.walker((None, "decoded", {"format": "dotnet-bundle"}), (0, "extracted", {"dll": True}))
@@ -798,6 +816,16 @@ class EmulatedLayerTests(unittest.TestCase):
         self.assertEqual(report["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
         self.assertIn("that was started was left out", report["final_result_note"])
         self.assertNotIn("final_result_note", self.report(self.PACKED, emulate))
+
+    def test_decoys_in_a_section_do_not_hide_an_appended_program(self):
+        def emulate(*_):
+            raise NothingUnpacked("nothing", {})
+        host = build_pe([(b".text", 0x1000, b"\xc3", CODE), (b".data", 0x2000, (b"\1" * 64 + PROGRAM) * 3, DATA)])
+        with patch.object(unpack, "MAX_SEARCH", len(PROGRAM)):
+            report = self.report(host + b"\1" * 64 + PROGRAM + b"other", emulate)
+        self.assertEqual(len(report["embedded_pe"]), 1)
+        self.assertIn("overlay-00000040.exe", [layer["name"] for layer in report["layers"]])
+        self.assertRegex(" ".join(report["warnings"]), "hidden executables reached a limit")
 
     def test_a_written_archive_offers_the_program_in_it(self):
         def emulate(data, pe, name, folder, *_):

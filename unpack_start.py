@@ -627,6 +627,7 @@ class Start:
         self.disk, self.registry, self.environment = disk or {}, registry, environment
         self.others = ()
         self.recorded_launches = ()
+        self.in_archive = False  # Whether the place in an archive decides which files lie around it.
 
     @classmethod
     def first(cls, data, filename, disk=None):
@@ -645,7 +646,9 @@ class Start:
     def archive_member(cls, data, path, disk):
         if path:
             launch = Launch(path, f'"{path}"', cwd=ntpath.dirname(path), run=None)
-            return cls(data, launch, {key: item for key, item in disk.items() if key != path.casefold()})
+            start = cls(data, launch, {key: item for key, item in disk.items() if key != path.casefold()})
+            start.in_archive = True
+            return start
         return None
 
     @staticmethod
@@ -656,7 +659,7 @@ class Start:
         """The same start for another program in this file, such as the one a packer restored."""
         start = Start(data, self.launch, self.disk, self.registry, self.environment)
         start.others = tuple(other.of(data) for other in self.others)
-        start.recorded_launches = self.recorded_launches
+        start.recorded_launches, start.in_archive = self.recorded_launches, self.in_archive
         return start
 
     def disk_for_children(self):

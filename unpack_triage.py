@@ -4,7 +4,6 @@ from collections import Counter
 import datetime
 from hashlib import md5, sha256
 import functools
-from itertools import islice
 import json
 import math
 import operator
@@ -20,7 +19,6 @@ from unpack_formats import BUNDLE_SIGNATURE, detect_format, find_archive, instal
 
 
 MAX_IOC_ITEMS = 128
-MAX_URL_MATCHES = 20000  # In one region. Most of a crafted one can be addresses that are not kept.
 MAX_SCAN_BYTES = 64 * 1024 * 1024
 
 URL_RE = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]{4,160}")
@@ -1398,7 +1396,23 @@ def inspect_driver_pe(blob, pe, digest):
     }
 
 
-def extract_iocs(regions, xor_keys=()):
+def found_urls(blob, budget=None):
+    """The addresses in a region that tell something. A crafted one can hold a million that do not."""
+    for pattern, codec in ((URL_RE, "ascii"), (URL_WIDE_RE, "utf-16le")):
+        seen = set()
+        for match in pattern.finditer(blob):
+            raw = match.group()
+            if raw in seen:
+                continue
+            seen.add(raw)
+            if budget is not None and not budget.spend():
+                return
+            for url in clean_urls(raw.decode(codec, "ignore").rstrip(".,;\"')]>")):
+                if not any(noise in url.lower() for noise in NOISY_URL_DOMAINS):
+                    yield url.rstrip(".,;\"')]>")
+
+
+def extract_iocs(regions, xor_keys=(), budget=None):
     """Extract bounded URL, IPv4, device, registry, PDB, and optional XOR-decoded string IOCs."""
     urls, ips, devices, reg_keys, pdbs = set(), set(), set(), set(), set()
     xor_hits = []
@@ -1410,18 +1424,10 @@ def extract_iocs(regions, xor_keys=()):
         blob = region.data[:min(len(region.data), MAX_SCAN_BYTES - scanned)]
         scanned += len(blob)
 
-        for m in islice(URL_RE.finditer(blob), MAX_URL_MATCHES):
+        for url in found_urls(blob, budget) if budget is None else budget.timed(found_urls(blob, budget)):
             if len(urls) >= MAX_IOC_ITEMS:
                 break
-            for u in clean_urls(m.group(0).decode("ascii", "ignore").rstrip(".,;\"')]>")):
-                if not any(noise in u.lower() for noise in NOISY_URL_DOMAINS):
-                    urls.add(u.rstrip(".,;\"')]>"))
-        for m in islice(URL_WIDE_RE.finditer(blob), MAX_URL_MATCHES):
-            if len(urls) >= MAX_IOC_ITEMS:
-                break
-            for u in clean_urls(m.group(0).decode("utf-16le", "ignore").rstrip(".,;\"')]>")):
-                if not any(noise in u.lower() for noise in NOISY_URL_DOMAINS):
-                    urls.add(u.rstrip(".,;\"')]>"))
+            urls.add(url)
 
         for m in IPV4_RE.finditer(blob):
             if len(ips) >= MAX_IOC_ITEMS:

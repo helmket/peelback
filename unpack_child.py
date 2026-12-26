@@ -149,7 +149,7 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
         gc.collect()  # The hooks of the finished emulator refer to it, so its memory is only free after this.
     if checkpoint is not None:
         return errors
-    return _finish(best, chosen, destination, data, commands, runs, errors)
+    return _finish(best, chosen, destination, data, commands, runs, errors, ways)
 
 
 def _merge_evidence(details, runs):
@@ -191,14 +191,16 @@ def _merge_network(runs, chosen, artifacts):
     artifacts[:] = [item for item in artifacts if item["name"] != record["name"]] + [record]
 
 
-def _finish(best, chosen, destination, data, commands, runs, errors):
+def _finish(best, chosen, destination, data, commands, runs, errors, ways):
     details = best.details if isinstance(best, NothingUnpacked) else best[4]
     if errors:
         details["emulator_error"] = "; ".join(dict.fromkeys(errors))
     if len(runs) > 1:
         _merge_evidence(details, runs)
         _merge_network(runs, chosen, [] if isinstance(best, NothingUnpacked) else best[3])
-        details.update(behavior=_merge([run for _, run in runs]), restarts=commands[1:])
+        # Peelback itself tries copies of a file in other folders. Nothing was seen to start them.
+        tried = {way.command for way in ways if not way.launch.run}
+        details.update(behavior=_merge([run for _, run in runs]), restarts=[item for item in commands[1:] if item not in tried])
         if not isinstance(best, NothingUnpacked):
             _gather(details, chosen, runs, data)
         log = BackendLog()
@@ -343,7 +345,7 @@ def run_unicorn(pe, start, destination, timeout, sys32_dir=None):
         if reply is None:
             raise RuntimeError(error)
         raise NothingUnpacked(reply["nothing"], reply["details"])
-    _, rebuilt, oep, artifacts, details = _finish(best, chosen, destination, start.data, commands, runs, errors)
+    _, rebuilt, oep, artifacts, details = _finish(best, chosen, destination, start.data, commands, runs, errors, start.others)
     image = destination / "unpacked.bin"
     mapped = image.read_bytes() if image.is_file() else b""
     if rebuilt:  # The caller saves this one under its own name.

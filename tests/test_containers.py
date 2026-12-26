@@ -366,6 +366,8 @@ class ContainerTests(unittest.TestCase):
                 (one + program + two.getvalue(), [("b", b"2"), ("earlier-zip-1/a", b"1"), *behind]),
                 (one + program + two.getvalue() + program, [("b", b"2"), ("earlier-zip-1/a", b"1"), *behind, *behind]),
                 (one + empty + program, listed + behind),
+                (one + program + two.getvalue() + empty[:12] + b"\1" * 8 + bytes(2),  # A last directory that is damaged.
+                 [("b", b"2"), ("earlier-zip-1/a", b"1"), *behind]),
                 (one[:-2] + struct.pack("<H", len(program)) + program, listed + behind),
                 (one[:-2] + struct.pack("<H", 28) + b"An ordinary comment in a ZIP", listed)):
             self.assertEqual(list(archive_members(data, "zip", 1 << 20, None, [])), expected)
@@ -378,10 +380,15 @@ class ContainerTests(unittest.TestCase):
             archive.writestr("good", b"1")
             archive.writestr("bad", b"some text")
             archive.writestr("later", b"2")
-        members = archive_members(packed.getvalue().replace(b"some text", b"SOME TEXT"), "zip", 100, None, [], deadline=0)
-        self.assertEqual(next(members), ("good", b"1"))
-        with self.assertRaisesRegex(FormatError, "took too long"):
-            next(members)
+        for data in (packed.getvalue().replace(b"some text", b"SOME TEXT"), packed.getvalue()):
+            members = archive_members(data, "zip", 100, None, [], deadline=0)
+            self.assertEqual(next(members), ("good", b"1"))
+            with self.assertRaisesRegex(FormatError, "took too long"):
+                next(members)
+        only = io.BytesIO()
+        with zipfile.ZipFile(only, "w") as archive:
+            archive.writestr("good", b"1")
+        self.assertEqual(list(archive_members(only.getvalue(), "zip", 100, None, [], deadline=0)), [("good", b"1")])
 
     def test_zstandard_streams(self):
         one, two = bytes.fromhex("28b52ffd045829000068656c6c6fa36d9f88"), bytes.fromhex("28b52ffd045821000020796f756df6e117")
@@ -431,6 +438,7 @@ class ContainerTests(unittest.TestCase):
                 self.assertTrue(report["limit_reached"])
                 self.assertLess(report["extracted_count"], 2)
                 self.assertEqual(len(warnings), 1)
+                self.assertNotIn("python_library_in_archive", report)  # The rest of the table was not read.
 
     def test_pyinstaller_cookie_uses_archive_layout(self):
         script = b"print('hello')\n"

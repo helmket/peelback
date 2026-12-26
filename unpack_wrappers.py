@@ -131,12 +131,12 @@ class Members:
         self.limited = True
         self.warn(text)
 
-    def finished(self):
-        """Whether the rest stays unread. Members that are damaged or passed over cost time, but no output."""
-        if time.monotonic() > self.deadline:
-            self.leave_out(f"Reading the {self.label} archive took too long. Later members were not read.")
-            return True
-        return self.budget.passed_over > MAX_PASSED_OVER
+    def late(self):
+        """Whether the time is up. Members that are damaged or passed over cost time, but no output."""
+        if time.monotonic() <= self.deadline:
+            return False
+        self.leave_out(f"Reading the {self.label} archive took too long. Later members were not read.")
+        return True
 
     def report(self, kind, outside, **details):
         for _, blob, (name, declared, ended, metadata) in self.budget.kept:
@@ -163,7 +163,7 @@ def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MA
             members.leave_out(f"Skipped ASAR member over output limit: {name}")
         else:
             members.add(name, view[start:start + size], size)
-        if members.finished():
+        if members.budget.passed_over > MAX_PASSED_OVER or members.late():
             break
     return members.report("asar", outside)
 
@@ -179,7 +179,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
     members = Members("PyInstaller", out_dir, warnings, limit, files, deadline)
     cur, outside = archive_start + toc_off, 0
     legacy_key = has_pyz = has_pylib = False
-    while cur < toc_end:
+    while cur < toc_end and not members.late():
         if cur + 18 > toc_end:
             members.skip("PyInstaller table of contents ends before the last entry header.")
             break
@@ -196,7 +196,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
         has_pyz |= tcode == ord("z")
         if pylib and tcode in (ord("b"), ord("n")):
             has_pylib |= raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == pylib.casefold()
-        if tcode == ord("o") or members.finished():
+        if tcode == ord("o") or members.budget.passed_over > MAX_PASSED_OVER:
             continue
         if tcode == ord("d"):
             members.skip(f"PyInstaller dependency {raw_name} is stored outside this CArchive.")
@@ -222,7 +222,7 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
         members.warn("PyInstaller PYZ is encrypted. Use a compatible PyInstaller PYZ extractor with the key.")
     return members.report("pyinstaller", outside, python_version=pyver, pylib=pylib, archive_offset=archive_start,
                           archive_size=toc_end + cookie_len - archive_start,
-                          **({"python_library_in_archive": has_pylib} if pylib else {}),
+                          **({"python_library_in_archive": has_pylib} if pylib and (has_pylib or cur >= toc_end) else {}),
                           **({"legacy_pyz_key": True} if legacy_key else {}),
                           **({"pyz_status": "encrypted" if legacy_key else "nested archive"} if has_pyz else {}))
 

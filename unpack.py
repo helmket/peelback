@@ -49,7 +49,7 @@ import unpack_yara
 MAX_INPUT = 512 * 1024 * 1024
 MAX_BATCH_FILES = 128
 MAX_LAYER_FILES = 256
-READING_SECONDS = 20  # For the archives and resources that one program carries.
+READING_SECONDS = 15  # For the archives that one program carries, and again for its .NET resources.
 READING_GRACE = 10  # Seconds after the time limit in which archives and streams are still read.
 MAX_OUTPUT_FILES = 900
 REPORT_FILES = "report.json", "summary.md"
@@ -1157,10 +1157,6 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                       "rebuilt_iat_entries", "rebuilt_iat_dlls", "dumped_payloads", "lost_payloads", "behavior", "restarts"):
                 if u_extra.get(k):
                     uni_record[k] = u_extra[k]
-            # Peelback itself tries copies of a file in other folders. Nothing was seen to start them.
-            tried = {way.command for way in start.others if not way.launch.run}
-            if "restarts" in uni_record:
-                uni_record["restarts"] = [command for command in uni_record["restarts"] if command not in tried]
             if "exports_run" in uni_record:
                 uni_record["exports_total"] = unpack_triage.exports_to_run(data, original)[1]
             uni_dumped_payloads, started_files = u_extra.get("dumped_payloads") or [], u_extra.get("started_files") or []
@@ -1447,9 +1443,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         auth = unpack_triage.inspect_authenticode(data, original)
         if auth:
             report["authenticode"] = auth
-    reading_ends = time.monotonic() + clock.reading(READING_SECONDS)
     wrappers = unpack_wrappers.inspect_pe_overlay(overlay_data, overlay_pe, stage, warnings, output.left(), output.members_left(),
-                                                  reading_ends)
+                                                  time.monotonic() + clock.reading(READING_SECONDS))
     if "overlay" in wrappers and overlay_data is not data:
         wrappers["overlay"]["source"] = "emulator restart"
     if wrappers:
@@ -1457,7 +1452,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     if original.cli_rva:
         with tempfile.TemporaryDirectory(prefix="unpack-dotnet-") as scratch:
             dn_info = unpack_dotnet.inspect_dotnet(data, original, stage=Path(scratch), warnings=warnings,
-                                                   limit=min(unpack_dotnet.MAX_RESOURCE_OUT, output.left()), deadline=reading_ends)
+                                                   limit=min(unpack_dotnet.MAX_RESOURCE_OUT, output.left()),
+                                                   deadline=time.monotonic() + clock.reading(READING_SECONDS))
             if dn_info:
                 saved = {}
                 for key in ("costura_extracted", "inflated", "embedded_images"):
@@ -1493,8 +1489,15 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         drivers.append({"origin": "input", **unpack_triage.inspect_driver_pe(data, original, digest)})
     embedded_payloads = []
     embedded_at = set()
-    budget = unpack_decode.Budget(min(max(4 * len(data), MIN_SEARCH), MAX_SEARCH), clock.reading(unpack_decode.SEARCH_SECONDS))
-    for embedded, blob, item in chain(budget.timed(pe_candidates(regions, keys, budget)), encoded_candidates(regions, budget)):
+    budgets = []
+
+    def search_budget(size=len(data)):
+        """Each search gets its own, so that decoys in one place hide nothing in another."""
+        budgets.append(unpack_decode.Budget(min(max(4 * size, MIN_SEARCH), MAX_SEARCH), clock.reading(unpack_decode.SEARCH_SECONDS)))
+        return budgets[-1]
+
+    searches = (lambda budget: budget.timed(pe_candidates(regions, keys, budget)), lambda budget: encoded_candidates(regions, budget))
+    for embedded, blob, item in chain.from_iterable(search(search_budget()) for search in searches):
         location = item["rva"], item["source"], item["source_offset"]
         if location in embedded_at:
             continue
@@ -1567,7 +1570,10 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         for s in original.missing_sections if s.rva not in restored | zeroed
     ]
     report["packer_section_indicators"] = indicators
-    report["iocs"] = unpack_triage.extract_iocs(regions, xor_keys=tuple(k for k in keys if k))
+    address_budget = unpack_decode.Budget(MAX_SEARCH, clock.reading(unpack_decode.SEARCH_SECONDS))
+    report["iocs"] = unpack_triage.extract_iocs(regions, xor_keys=tuple(k for k in keys if k), budget=address_budget)
+    if address_budget.exhausted:
+        warnings.append("The search for web addresses reached its time limit. Some may be missing.")
     rec_strings = unpack_triage.recover_stack_and_xorstr_strings(regions)
     if rec_strings:
         report["recovered_strings"] = rec_strings
@@ -1594,7 +1600,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         for kind in archives:
             found += member_payloads(wrappers[kind], kind, stage, opts, clock.reading(unpack_decode.SEARCH_SECONDS))
         if appended and not archives:
-            found += overlay_payloads(appended, wrappers["overlay"].get("path", ""), budget)
+            found += overlay_payloads(appended, wrappers["overlay"].get("path", ""), search_budget(len(appended)))
         found += [Payload(Path(item["path"]).name, "Costura resource", (stage / item["path"]).read_bytes(), saved=item["path"])
                   for item in (report.get("dotnet") or {}).get("costura_extracted") or () if item.get("path")]
         managed = report.get("dotnet") or {}
@@ -1615,6 +1621,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                                    for origin in item.get("copies", ()) if origin.startswith(WRITTEN_TO) and
                                    ntpath.splitdrive(origin[len(WRITTEN_TO):])[0]],
                                    start.disk_for_children())
+        memory_budget = search_budget()
         for item, blob, begin in zip(released, blobs, starts):
             if item["kind"] in ("pe", "file"):
                 run = "started" if item.get("started") else begin.launch.run or ("scheduled" if item.get("scheduled") else "released")
@@ -1624,7 +1631,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 found.append(Payload(begin.name, origin, blob, run, saved="backends/unicorn/" + item["path"], start=begin))
             else:
                 found += [Payload(f"{Path(item['path']).stem}-{offset:x}.exe", f"executed memory, {method}", plain, "released")
-                          for offset, plain, method, _ in unpack_decode.find_encoded(blob, budget=budget)]
+                          for offset, plain, method, _ in unpack_decode.find_encoded(blob, budget=memory_budget)]
         if u_rebuilt is not None and report.get("rebuilt_pe"):
             # The restored program may read data appended to its own file.
             program = bytes(u_rebuilt) + appended
@@ -1637,7 +1644,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 kept = report["rebuilt_pe"]
                 found.append(Payload(program_name("rebuilt", program), REPACKED, program, "started",
                                      kept["path"] if kept["size"] == len(program) else None, start.of(program)))
-    if budget.exhausted or budget.full:
+    if any(budget.exhausted or budget.full for budget in budgets):
         warnings.append("The search for hidden executables reached a limit of time, size or number. Some may be missing.")
 
     if done := unpack_describe.actions(report):
@@ -2089,8 +2096,7 @@ class LayerWalker:
             entry.update(status="partial", retained=False, reason=LAYER_LIMIT)
             return entry
         # A program can do something else when it gets other arguments or finds other files.
-        archive_member = parent is not None and (self.layers[parent]["format"] in ARCHIVE_FORMATS or origin in IN_WRAPPER)
-        states = [way.state() for way in (start, *start.others)] if start and (start.launch.run or archive_member) else [None]
+        states = [way.state() for way in (start, *start.others)] if start and (start.launch.run or start.in_archive) else [None]
         analyzed = self.starts.setdefault(digest, {}).setdefault(kind, {})
         reused = next((analyzed[state] for state in states if state in analyzed), None)
         program = not member_only and kind in ("pe", "upx")
@@ -2277,7 +2283,7 @@ class LayerWalker:
             reached = [contains_program(item, deep=True) for item in items]
             weights = [(max(programs.values()), len(programs)) for programs in reached]
             best = weights.index(max(weights))
-            if not uncertainty and any(weight == weights[best] and programs.keys() != reached[best].keys()
+            if not uncertainty and any(weight == weights[best] and programs != reached[best]
                                        for weight, programs in zip(weights, reached)):
                 uncertainty["uncertain"] = True
             return items[best]
@@ -2357,7 +2363,7 @@ class LayerWalker:
                     # Follow what the loader was seen to start. Anything else it carries can be a decoy.
                     following = max(inside, key=evidence)
                     rivals = [item for item in inside if evidence(item) == evidence(following)]
-                    if len(rivals) > 1 and not uncertainty:
+                    if len(rivals) > 1 and "uncertain_layer" not in uncertainty:
                         uncertainty = {"uncertain": True, "uncertain_layer": selected["id"]}
                         if following.get("run"):
                             uncertainty["uncertain_run"] = following["run"]

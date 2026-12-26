@@ -567,13 +567,13 @@ class CommandLineTests(unittest.TestCase):
 class RestartTests(unittest.TestCase):
     """The emulator is replaced by a table: what each command line of the sample does."""
 
-    def follow(self, table, ways=()):
+    def follow(self, table, ways=(), **launch):
         first = Start.first(b"MZ sample", "a.exe")
 
-        def restart(name):
-            return Start(first.data, Launch(first.program, f'"{first.program}" {name}'.strip()))
+        def restart(name, **launch):
+            return Start(first.data, Launch(first.program, f'"{first.program}" {name}'.strip(), **launch))
 
-        first.others = tuple(map(restart, ways))
+        first.others = tuple(restart(name, **launch) for name in ways)
         seen = []
 
         def run(data, pe, start, folder, timeout, sys32_dir):
@@ -607,6 +607,12 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(details["behavior"]["commands"], ["from ", "from one", "from two"])
         self.assertEqual(left, ["backend.log", "payload"])
         self.assertIn("log of two", log)
+
+    def test_only_what_was_seen_to_start_is_called_a_restart(self):
+        table = {"": (None, ["one"]), "one": (None, []), "copy": (None, [])}
+        for launch, expected in (({}, ["copy", "one"]), ({"run": None}, ["one"])):
+            details = self.follow(table, ["copy"], **launch)[1]
+            self.assertEqual([command.rpartition(" ")[2] for command in details["restarts"]], expected)
 
     def test_a_sample_that_starts_itself_forever_ends(self):
         self.assertEqual(self.follow({"": (None, [""])})[0], [""])
