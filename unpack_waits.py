@@ -10,6 +10,7 @@ and the clock page behave the same in both. A host class provides guest memory, 
     _thread_ended(thread)     whether that thread is done
 """
 
+import re
 import struct
 
 from unpack_cpu import CYCLES_PER_MS, PROCESSORS, PROCESSOR_FEATURES
@@ -37,6 +38,9 @@ CLOCK_HELPERS = frozenset((
 ))
 MAX_STATIC_TLS = 1 << 20
 MAX_NAMED_OBJECTS = 64
+MAX_MUTEXES_LISTED = 16
+# Locks that Windows and the C runtime make by themselves, so their names say nothing about a program.
+RUNTIME_MUTEXES = re.compile(r"(?:(?:local|global)\\)?(?:sm0:\d+:|gcc-shmem|gcc-tdm|cygwin1|msys-2\.0)", re.I)
 MAX_UNBLOCKED = 64
 MAX_CALL_SITES = 1 << 16
 # Offsets in the TEB.
@@ -238,6 +242,8 @@ class Waits:
         if name in getattr(self, "named_maps", ()):
             return self.win32.fail(6)
         item = self.named_objects.get(name)
+        if kind == "mutex" and name and fields and len(self.win32.mutexes) <= MAX_MUTEXES_LISTED and not RUNTIME_MUTEXES.match(name):
+            self.win32.mutexes[name[:260]] = None
         if item is None and not fields:
             return self.win32.fail(2)
         if item is not None and item["kind"] != kind:

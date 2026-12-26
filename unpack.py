@@ -2243,6 +2243,12 @@ class LayerWalker:
                             uncertainty["uncertain_run"] = following["run"]
                 if following is None and selected.get("origin") != REPACKED and not layer.get("unpacked") and len(archives) == 1:
                     following = archives[0]
+                if following is None and not inside and selected.get("origin") != REPACKED:
+                    # A loader that only writes an archive still carries the programs in it.
+                    stored = unique(item for item in children.get(layer["id"], ()) if item["format"] in ARCHIVE_FORMATS
+                                    and item.get("run") == "released" and item.get("origin", "").startswith(WRITTEN_TO)
+                                    and contains_program(item))
+                    following = stored[0] if len(stored) == 1 else None
             path.add(layer["sha256"])
             left_out = self.lost.get(layer["id"], []) + [
                 (item["sha256"], evidence(item)) for item in children.get(layer["id"], ())

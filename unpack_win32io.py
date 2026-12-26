@@ -216,6 +216,8 @@ class Win32IO:
         self.deleted_files = []
         self.removed_paths = {}
         self.script_unknown = {}
+        self.file_attributes = {}  # Set by the sample, by case-folded path.
+        self.mutexes = {}  # The names of the locks that the sample made, in order.
         # Files the sample created, by case-folded path.
         self.disk = {path: dict(item) if item.get("readonly") else {**item, "data": bytearray(item["data"])}
                      for path, item in start.disk.items()}
@@ -226,6 +228,7 @@ class Win32IO:
             while folder.casefold() not in self.directories:
                 self.directories[folder.casefold()] = folder
                 folder = ntpath.dirname(folder)
+        self.folders_at_start = frozenset(self.directories)
 
     def fail(self, code):
         self.last_error = code
@@ -251,9 +254,23 @@ class Win32IO:
             if self.is_program(file.get("name", "")):
                 file["name"] = target
         self.note_change("Moved its own file", f"{self.own_file['path']} to {target}")
+        attributes = self.file_attributes.get(self.own_file["path"].casefold())
         self.remove_path(self.own_file["path"].casefold())
         self.removed_paths.pop(target.casefold(), None)
+        self.carry_attributes(attributes, target)
         self.own_file["path"] = target
+
+    def carry_attributes(self, attributes, path):
+        """A file keeps its attributes when it is moved or copied."""
+        if attributes is not None:
+            self.file_attributes[path.casefold()] = attributes
+
+    def set_attributes(self, path, attributes, folder=False):
+        key = path.casefold()
+        if attributes & 6 and not self.file_attributes.get(key, 0) & 6:
+            self.note_change("Hid a folder" if folder else "Hid a file", path)
+        if len(self.file_attributes) < MAX_REMOVED_PATHS or key in self.file_attributes:
+            self.file_attributes[key] = attributes & 0x3127  # The bits that a program can set.
 
     def created(self, path):
         """The contents record of a file the sample created, or None."""
@@ -315,6 +332,7 @@ class Win32IO:
         """Keep recent removals from resolving through the emulator's fallback file models."""
         self.removed_paths[key] = None
         self.script_unknown.pop((key, False), None)
+        self.file_attributes.pop(key, None)
         if len(self.removed_paths) > MAX_REMOVED_PATHS:
             del self.removed_paths[next(iter(self.removed_paths))]
         return self.disk.pop(key, None)
@@ -1212,8 +1230,8 @@ class Win32IO:
         elif disposition == 1:
             self.last_error = 80
             return None
-        elif item.get("readonly") and (writes or disposition in (2, 5)):
-            self.last_error = 32
+        elif (item.get("readonly") or self.file_attributes.get(path.casefold(), 0) & 1) and (writes or disposition in (2, 5)):
+            self.last_error = 5
             return None
         else:
             self.last_error = 183 if disposition in (2, 4) else 0

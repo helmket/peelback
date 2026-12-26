@@ -211,6 +211,11 @@ class World:
         if len(self.observations) < MAX_TOOL_LINES and (
                 tool or _stem((split_command_line(command) or ("",))[0]) in WINDOWS_TOOLS):
             self.observation("windows-tool", command[:1024], doubtful)
+        program, *args = split_command_line(command) or ("",)
+        if _stem(program) == "attrib" and any(re.fullmatch(r"\+[hs]", arg, re.I) for arg in args):
+            for path in args:
+                if path[:1] not in "/+-":
+                    self.observation("hide-file", path, doubtful)
 
     @property
     def cut(self):

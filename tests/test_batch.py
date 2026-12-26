@@ -406,6 +406,12 @@ class BatchTests(unittest.TestCase):
                                     ("a.exe", "third", True, ROOT, b"tar"), ("b.exe", "unrelated", False, ROOT, b"b")])
         self.assertIn(("download-url", "https://example.invalid/file", False), world.observations)
 
+    def test_attrib_that_hides_a_file_is_noted(self):
+        _, _, world = self.run_batch("attrib +h +s a.exe\nattrib -h b.exe\n", [("a.exe", b"a"), ("b.exe", b"b")])
+        self.assertEqual([item[:2] for item in world.observations], [("hide-file", ROOT + "\\a.exe")])
+        world.note_tool("attrib.exe +s +h C:\\x.dll", False)
+        self.assertIn(("hide-file", "C:\\x.dll", False), world.observations)
+
     @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
     def test_cabinet_extraction(self):
         member = struct.pack("<IIHHHH", 2, 0, 0, 0, 0, 0) + b"a.exe\0"

@@ -1385,5 +1385,9 @@ class BatchFiles:
                 results.append(known)
             self.result(False if False in results or not results else None if None in results else True, guard)
             return
+        if verb == "attrib" and any(re.fullmatch(r"\+[hs]", token, re.I) for token in tokens):
+            for path in args:
+                if (exists := self.exists(path)) is not False and (target := shell_path(path, self.cwd)):
+                    self.world.observation("hide-file", target, doubtful or exists is None)
         results = [self.exists(path) if verb == "attrib" else self.mkdir(path, doubtful) for path in args]
         self.result(None if None in results or not args else all(results), doubtful)

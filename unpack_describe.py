@@ -221,7 +221,8 @@ SCRIPT_ACTIONS = {"download-url": ("A script downloads from", "A script may down
                   "request-url": ("A script sends a request to", "A script may send a request to"),
                   "network-drive": ("A script requests a network drive mapping", "A script may request a network drive mapping"),
                   "windows-tool": ("A script or command line runs a Windows tool", "A script or command line may run a Windows tool"),
-                  "add-type-source": ("A script compiles this code", "A script may compile this code")}
+                  "add-type-source": ("A script compiles this code", "A script may compile this code"),
+                  "hide-file": ("Hid a file", "A script or command line may hide a file")}
 
 
 def actions(report):
@@ -245,6 +246,7 @@ def actions(report):
         found += [(SCRIPT_ACTIONS[action["kind"]][action["doubtful"]], action["value"])
                   for action in seen.get("script_actions", ())
                   if action["kind"] in SCRIPT_ACTIONS and action["value"] not in seen.get("commands", ())]
+        found += [("Created a named lock (mutex)", name) for name in seen.get("mutexes", ())[:16]]
         found += [("Set Windows to move a file at the next start" if move["target"] else
                    "Set Windows to delete a file at the next start",
                    move["source"] + (f" to {move['target']}" if move["target"] else ""))

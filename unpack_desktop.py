@@ -1242,6 +1242,37 @@ class Desktop(Callbacks):
         self._new_block(a[2], rows[0], [rows[1]], True)
         return 0
 
+    # Accounts of this computer. A password that is handed over is never read.
+
+    def api_NetUserAdd(self, a):
+        level = a[1] & DWORD
+        if level not in (1, 2, 3, 4) or not a[2]:
+            return 124 if a[2] else 87
+        self.win32.note_change("Added a Windows user", self._text(self._rp(a[2]), True, 256))
+        return 0
+
+    def api_NetUserSetInfo(self, a):
+        level, name = a[2] & DWORD, self._text(a[1], True, 256) if a[1] else ""
+        if not name or not a[3]:
+            return 87
+        password = level == 1003 and self._rp(a[3]) or level in (1, 2, 3, 4) and self._rp(a[3] + self.PTR)
+        self.win32.note_change("Changed the password of a Windows user" if password else "Changed a Windows user", name)
+        return 0
+
+    def api_NetLocalGroupAddMembers(self, a):
+        level, count = a[2] & DWORD, a[4] & DWORD
+        if level not in (0, 3) or not (a[1] and a[3] and count):
+            return 124 if level not in (0, 3) else 87
+        group = self._text(a[1], True, 256)
+        for index in range(min(count, 16)):
+            member = self._rp(a[3] + index * self.PTR)
+            if level == 3:
+                name = self._text(member, True, 256)
+            else:
+                name = USER if self._sid(member) == USER_SID else "a user that is given by its SID"
+            self.win32.note_change("Added a user to a group", f"{name} to {group}")
+        return 0
+
     def api_DsRoleGetPrimaryDomainInformation(self, a):
         if a[1] & DWORD != 1:
             return 87
@@ -1906,9 +1937,22 @@ class Desktop(Callbacks):
             return None
         full = self.win32.full_path(path).rstrip("\\").casefold()
         if full == "c:" or full in self.win32.directories:
-            return 0x10, 0
+            return self._shown_attributes(full, 0x10), 0
         known = self._file_names().get(full)
-        return (0x20, known[1]) if known else None
+        return (self._shown_attributes(full, 0x20), known[1]) if known else None
+
+    def _shown_attributes(self, key, default):
+        """default is 0x10 for a folder and 0x20 for a file that the sample did not change."""
+        attributes = self.win32.file_attributes.get(key)
+        return default if attributes is None else attributes | default & 0x10 or 0x80
+
+    def api_SetFileAttributes(self, a, wide):
+        path = self._text(a[0], wide)
+        found = self._attributes(path)
+        if found is None:
+            return self.win32.fail(2)
+        self.win32.set_attributes(self.win32.full_path(path).rstrip("\\"), a[1], bool(found[0] & 0x10))
+        return 1
 
     def api_GetFileAttributes(self, a, wide):
         found = self._attributes(self._text(a[0], wide))
@@ -1939,7 +1983,7 @@ class Desktop(Callbacks):
         for path, attributes, size in [(path, 0x10, 0) for path in self.win32.directories.values()] + [
                 (path, 0x20, size) for path, size in self._file_names().values()]:
             if path.casefold().startswith(inside) and "\\" not in path[len(inside):].rstrip("\\") and path[len(inside):]:
-                found.append((path[len(inside):], attributes, size))
+                found.append((path[len(inside):], self._shown_attributes(path.casefold(), attributes), size))
         mask = "*" if mask == "*.*" else re.sub(r"\[", "[[]", mask.casefold())
         return [item for item in found if fnmatch.fnmatchcase(item[0].casefold(), mask)]
 

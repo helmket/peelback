@@ -871,6 +871,74 @@ class ModelTests(unittest.TestCase):
                     ("Moved a file", "C:\\Work\\a.txt to C:\\Work\\c.txt"), ("Deleted a file", "C:\\Work\\b.txt"),
                     ("Told Windows to restart", "ExitWindowsEx"), ("Told Windows to shut down", "InitiateSystemShutdown")])
 
+    def test_hidden_files_are_reported_and_keep_their_attributes(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                path, own = "C:\\Work\\a.bin", box.win32.program
+                self.assertTrue(box.win32.write(box.win32.open_created(path, 0x40000000, 2), b"x"))
+                self.assertEqual((box.api_SetFileAttributes((self.text(box, path), 7), True),
+                                  box.api_SetFileAttributes((self.text(box, own), 4), True),
+                                  box.api_GetFileAttributes((self.text(box, path),), True)), (1, 1, 7))
+                self.assertEqual((box.api_DeleteFile((self.text(box, path),), True), box.win32.last_error), (0, 5))
+                self.assertTrue(box.api_MoveFile((self.text(box, path), self.text(box, path + "2")), True))
+                self.assertEqual([item[1] for item in box._listing("C:\\Work\\a.*")], [7])
+                self.assertEqual((box.api_CopyFile((self.text(box, own), self.text(box, path + "2"), 0), True),
+                                  box.win32.last_error), (0, 5))
+                hosts = self.text(box, "C:\\Windows\\System32\\drivers\\etc\\hosts")
+                self.assertEqual((box.api_CopyFile((self.text(box, own), hosts, 1), True), box.win32.last_error), (0, 80))
+                self.assertEqual(box.api_CopyFile2((self.text(box, own), hosts, 0)), 0)
+                self.assertEqual([tuple(item.values()) for item in box.behavior()["changes"]],
+                                 [("Hid a file", path), ("Hid a file", own)])
+
+    def test_new_accounts_are_reported_without_their_password(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                user, group, password = (self.text(box, value) for value in ("support", "Administrators", "S3cret!pw"))
+                info, members = box._heap(64), box._heap(16)
+                box._wp(info, user)
+                box._wp(info + box.PTR, password)
+                box._wp(members, user)
+                self.assertEqual((box.api_NetUserAdd((0, 1, info, 0)), box.api_NetLocalGroupAddMembers((0, group, 3, members, 1)),
+                                  box.api_NetUserSetInfo((0, user, 1, info, 0))), (0, 0, 0))
+                found = box.behavior()
+                self.assertNotIn("S3cret", repr(found) + repr(box.log))
+                self.assertEqual([tuple(item.values()) for item in found["changes"]], [
+                    ("Added a Windows user", "support"), ("Added a user to a group", "support to Administrators"),
+                    ("Changed the password of a Windows user", "support")])
+
+    def test_folders_and_listed_names_are_moved_copied_and_removed(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                def put(path):
+                    box._make_folders(path.rpartition("\\")[0])
+                    box.win32.disk[path.casefold()] = {"path": path, "data": bytearray(b"t"), "known": b"t"}
+
+                def shell(operation, source, target):
+                    block = box._heap(64)
+                    box._w32(block + box.PTR, operation)
+                    box._wp(block + 2 * box.PTR, self.text(box, source + "\0"))
+                    box._wp(block + 3 * box.PTR, self.text(box, target + "\0"))
+                    return box.api_SHFileOperation((block,), True)
+
+                put("C:\\Work\\a\\one.doc")
+                put("C:\\Work\\a\\sub\\two.txt")
+                self.assertEqual((box.api_RemoveDirectory((self.text(box, "C:\\Work\\a"),), True), box.win32.last_error), (0, 145))
+                self.assertTrue(box.api_MoveFile((self.text(box, "C:\\Work\\a"), self.text(box, "C:\\Work\\b")), True))
+                self.assertEqual(box.behavior()["changes"], [{"what": "Moved a folder", "detail": "C:\\Work\\a to C:\\Work\\b"}])
+                self.assertEqual(shell(2, "C:\\Work\\b\\*.doc", "C:\\Out"), 0)
+                self.assertEqual(shell(2, "C:\\Work\\b", "C:\\Copy"), 0)
+                self.assertEqual(shell(1, "C:\\Work\\b\\*", "C:\\Out"), 0)
+                self.assertEqual(sorted(box.win32.disk), [name.casefold() for name in (
+                    "C:\\Copy\\one.doc", "C:\\Copy\\sub\\two.txt", "C:\\Out\\one.doc", "C:\\Out\\sub\\two.txt")])
+                self.assertTrue(box.api_RemoveDirectory((self.text(box, "C:\\Work\\b"),), True))
+
+    def test_the_named_locks_of_a_program_are_listed(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                for name in ("Global\\Fam1ly", "Local\\SM0:4:120:wil:_03", "Global\\Fam1ly"):
+                    self.assertTrue(box.api_CreateMutex((0, 0, self.text(box, name)), True))
+                self.assertEqual(box.behavior()["mutexes"], ["Global\\Fam1ly"])
+
     def test_the_tools_of_windows_can_be_started(self):
         for wide, box in _boxes():
             with self.subTest(wide=wide):

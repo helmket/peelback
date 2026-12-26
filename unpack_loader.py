@@ -27,6 +27,7 @@ from unpack_start import RUN_RANK, split_command_line, with_program, WRITTEN_TO
 from unpack_system import character_type
 from unpack_triage import parse_tls_callbacks
 from unpack_unicorn_ext import _read_text, check_deadline, guest_chunks
+from unpack_waits import MAX_MUTEXES_LISTED
 import unpack_win32io
 from unpack_wincrypt import Aes, Rc4, crypt_guest, hash_guest
 
@@ -1753,7 +1754,10 @@ class DroppedFiles(Pipes):
 
     def api_CreateFile(self, a, wide):
         path = self._text(a[0], wide)
+        existed = path and self.win32.created(path)
         handle = self._open_path(path, a[1] & DWORD, a[4] & DWORD, a[2] & 7, bool(a[5] & 0x04000000)) if path else 0
+        if handle and a[5] & 6 and not existed and self.win32.created(path):  # A new file that is hidden from the start.
+            self.win32.set_attributes(self.win32.full_path(path), a[5] & 0x27)
         return handle or self.INVALID_HANDLE
 
     api_CreateFileTransacted = api_CreateFile
@@ -2002,11 +2006,12 @@ class DroppedFiles(Pipes):
         self._unlink_file(key)
         return 1
 
-    def _can_remove_file(self, key):
+    def _can_remove_file(self, key, forced=False):
+        """forced is for a move or a shell operation, which a read-only attribute does not stop."""
         item = self.win32.disk.get(key)
         if item is None:
             return self.win32.fail(5 if self.win32.is_program(key) else 2)
-        if item.get("readonly"):
+        if item.get("readonly") or not forced and self.win32.file_attributes.get(key, 0) & 1:
             return self.win32.fail(5)
         if any(not handle.get("share", 7) & 4 for handle in self._file_handles(item["data"])):
             return self.win32.fail(32)
@@ -2039,12 +2044,19 @@ class DroppedFiles(Pipes):
         if self.win32._disk_bytes() + len(data) - (len(replaced) if isinstance(replaced, bytearray) else 0) > unpack_win32io.MAX_DISK:
             return self.win32.fail(112)
         copy = self.win32.open_created(target, 0x40000000, 2)
-        return 1 if copy and self.win32.write(copy, bytes(data)) else 0
+        if not copy or not self.win32.write(copy, bytes(data)):
+            return 0
+        self.win32.carry_attributes(self.win32.file_attributes.get(self.win32.full_path(source).casefold()),
+                                    self.win32.full_path(target))
+        return 1
 
     def api_CopyFile(self, a, wide):
         source, target = (self._text(pointer, wide) for pointer in a[:2])
-        if a[2] and (self.win32.created(target) or self.win32.is_program(target)):
+        key = self.win32.full_path(target).casefold()
+        if a[2] and key in self._file_names():
             return self.win32.fail(80)
+        if key in self.win32.directories:
+            return self.win32.fail(5)
         return self._copy(source, target)
 
     def api_CopyFileEx(self, a, wide):
@@ -2076,7 +2088,7 @@ class DroppedFiles(Pipes):
         if not a[0] or not a[1]:
             return self.win32.fail(87)
         source, target = (self.win32.full_path(self._text(pointer, wide)) for pointer in a[:2])
-        if not self._can_remove_file(source.casefold()):
+        if not self._can_remove_file(source.casefold(), True):
             return 0
         if ntpath.splitdrive(source)[0].casefold() != ntpath.splitdrive(target)[0].casefold():
             return self.win32.fail(17)
@@ -2087,8 +2099,10 @@ class DroppedFiles(Pipes):
         key = self.win32.full_path(source).casefold()
         target = self.win32.full_path(target)
         destination = target.casefold()
+        if key in self.win32.directories and key not in self.win32.disk:
+            return self._move_folder(key, target, replace)
         own = self.win32.is_program(key) and destination != key  # Windows lets a running program rename its file.
-        if not own and not self._can_remove_file(key):
+        if not own and not self._can_remove_file(key, True):
             return 0
         old = None
         if destination != key and destination in self.win32.disk:
@@ -2103,7 +2117,9 @@ class DroppedFiles(Pipes):
         if own:
             self.win32.move_program(target)
             return 1
+        attributes = self.win32.file_attributes.get(key)
         item = self.win32.remove_path(key)
+        self.win32.carry_attributes(attributes, target)
         if "known" in item and key != destination:
             self.win32.note_change("Moved a file", f"{item['path']} to {target}")
         item["path"] = target
@@ -2118,8 +2134,42 @@ class DroppedFiles(Pipes):
             self.delete_on_close[id(item["data"])] = target
         return 1
 
+    def _move_folder(self, key, target, replace):
+        destination, inside = target.casefold(), key + "\\"
+        if destination != key and (destination in self.win32.directories or destination in self._file_names()):
+            return self.win32.fail(5 if replace else 183)
+        if destination.startswith(inside):
+            return self.win32.fail(32)
+        if ntpath.splitdrive(key)[0] != ntpath.splitdrive(destination)[0]:
+            return self.win32.fail(17)
+        files = [name for name in self.win32.disk if name.startswith(inside)]
+        # Windows does not rename a folder while something in it is open or running.
+        if self.win32.own_file["path"].casefold().startswith(inside) or any(
+                next(self._file_handles(self.win32.disk[name]["data"]), None) is not None for name in files):
+            return self.win32.fail(5)
+        listed = [name for name in self._file_names() if name.startswith(inside) and name not in self.win32.disk]
+        if destination != key and (key in self.win32.folders_at_start or listed
+                                   or any("known" in self.win32.disk[name] for name in files)):
+            self.win32.note_change("Moved a folder", f"{self.win32.directories[key]} to {target}")
+        for name in [name for name in self.win32.directories if name == key or name.startswith(inside)]:
+            path = target + self.win32.directories.pop(name)[len(key):]
+            attributes = self.win32.file_attributes.pop(name, None)
+            self.win32.directories[path.casefold()] = path
+            self.win32.carry_attributes(attributes, path)
+        for name in files:
+            path = target + self.win32.disk[name]["path"][len(key):]
+            attributes = self.win32.file_attributes.get(name)
+            item = self.win32.remove_path(name)
+            item["path"] = path
+            self.win32.disk[path.casefold()] = item
+            self.win32.carry_attributes(attributes, path)
+        for name in listed:
+            self.win32.remove_path(name)
+        return 1
+
     def api_CopyFile2(self, a):
-        return 0 if self._copy(self._text(a[0], True), self._text(a[1], True)) else 0x80070002
+        flags = self._u32(a[2] + 4) if a[2] else 0  # COPYFILE2_EXTENDED_PARAMETERS
+        return 0 if self.api_CopyFile((a[0], a[1], flags & 1), True) else 0x80070000 | self.win32.last_error
 
     def api_CreateHardLink(self, a, wide):
         target, source = (self.win32.full_path(self._text(pointer, wide)) for pointer in a[:2])
@@ -2146,22 +2196,79 @@ class DroppedFiles(Pipes):
 
     def api_SHFileOperation(self, a, wide):
         """Copy, move or rename files. The names are in lists."""
-        sources = self._bytes(self._rp(a[0] + 2 * self.PTR), 4096)
-        sources = sources.decode("utf-16le" if wide else "cp1252", "replace").split("\0\0")[0].split("\0")
+        def names(pointer):
+            text = self._bytes(pointer, 4096).decode("utf-16le" if wide else "cp1252", "replace")
+            return [name for name in text.split("\0\0")[0].split("\0") if name]
+
+        sources = names(self._rp(a[0] + 2 * self.PTR))
         target = self._rp(a[0] + 3 * self.PTR)
         operation = self._u32(a[0] + self.PTR)
         if operation == 3:  # FO_DELETE
             for source in sources:
-                if source and not self._delete_listed(self.win32.full_path(source).casefold().rstrip("\\")):
+                if not self._delete_listed(self.win32.full_path(source).casefold().rstrip("\\")):
                     return self.win32.last_error
         elif operation in (1, 2, 4) and target:
-            folder = self.win32.full_path(self._text(target, wide)).rstrip("\\")
-            inside = folder.casefold() in self.win32.directories
-            transfer = self._copy if operation == 2 else self._move_file
-            for source in sources:
-                if not transfer(source, ntpath.join(folder, ntpath.basename(source)) if inside else folder):
-                    return self.win32.last_error
+            flags = self._u32(a[0] + 4 * self.PTR) & 0xFFFF
+            if not self._transfer_listed(sources, names(target), operation == 2, flags):
+                return self.win32.last_error
         return 0
+
+    def _folder_entries(self, path):
+        """The files and folders that are right inside a folder."""
+        key = path.casefold()
+        found = [item for name, item in self.win32.directories.items() if ntpath.dirname(name) == key and name != key]
+        return found + [item for name, (item, _) in self._file_names().items() if ntpath.dirname(name) == key]
+
+    def _transfer_listed(self, sources, targets, copy, flags):
+        """Copy or move for SHFileOperation: files, folders and patterns."""
+        if not sources or not targets:
+            return self.win32.fail(87)
+        targets = [self.win32.full_path(target) for target in targets]
+        found, pattern_used = [], False
+        for source in sources:
+            path = self.win32.full_path(source).rstrip("\\")
+            folder, mask = ntpath.split(path)
+            if "*" not in mask and "?" not in mask:
+                found.append((path, False))
+                continue
+            mask = "*" if mask == "*.*" else mask.casefold().replace("[", "[[]")
+            matches = [(entry, True) for entry in self._folder_entries(folder)
+                       if fnmatchcase(ntpath.basename(entry).casefold(), mask)
+                       and not (flags & 0x80 and entry.casefold() in self.win32.directories)]  # FOF_FILESONLY
+            if not matches:
+                return self.win32.fail(2)
+            found, pattern_used = found + matches, True
+        pairs = bool(flags & 1) and len(targets) == len(found) > 1  # FOF_MULTIDESTFILES
+        target = targets[0]
+        folder_named = target.endswith(("\\", "\\*.*", "\\*"))
+        target = target.removesuffix("*.*").removesuffix("*").rstrip("\\")
+        into = not pairs and (folder_named or pattern_used or len(found) > 1 or target.casefold() in self.win32.directories)
+        if into:
+            self._make_folders(target)
+        for index, (path, matched) in enumerate(found):
+            end = targets[index] if pairs else ntpath.join(target, ntpath.basename(path)) if into else target
+            if not self._transfer(path, end, copy, matched):
+                return 0
+        return 1
+
+    def _transfer(self, source, target, copy, matched, depth=0):
+        key = source.casefold()
+        if key not in self.win32.directories or key in self.win32.disk:
+            # A file that only has a name cannot be copied here. Among many, it does not stop the others.
+            if (matched or depth) and self.win32.created(source) is None and not self.win32.is_program(source):
+                return 1
+            return self._copy(source, target) if copy else self._move_file(source, target, True)
+        if target.casefold() == key or target.casefold().startswith(key + "\\") or depth > 16:
+            return self.win32.fail(32)
+        if not copy and target.casefold() not in self.win32.directories:
+            return self._move_file(source, target)
+        self._make_folders(target)
+        for entry in self._folder_entries(source):
+            if not self._transfer(entry, ntpath.join(target, ntpath.basename(entry)), copy, matched, depth + 1):
+                return 0
+        if not copy and not self._folder_entries(source):
+            self.win32.directories.pop(key, None)
+        return 1
 
     def _delete_listed(self, key):
         """Delete what a name in a list of SHFileOperation stands for: a file, a folder with all in it, or a pattern."""
@@ -2177,7 +2284,7 @@ class DroppedFiles(Pipes):
         else:
             found = [key]
         for name in found:
-            if not self._can_remove_file(name):
+            if not self._can_remove_file(name, True):
                 return False
             self._unlink_file(name)
         return True
@@ -2203,17 +2310,26 @@ class DroppedFiles(Pipes):
         path = self.win32.full_path(self._text(a[1], wide)).rstrip("\\")
         if path.casefold() in self.win32.directories:
             return 183
+        self._make_folders(path)
+        return 0
+
+    def _make_folders(self, path):
         while path.casefold() not in self.win32.directories and len(path) > 3:
             self.win32.directories[path.casefold()] = path
             path = ntpath.dirname(path)
-        return 0
 
     def api_SHCreateDirectory(self, a):
         return self.api_SHCreateDirectoryEx(a, True)
 
     def api_RemoveDirectory(self, a, wide):
         path = self.win32.full_path(self._text(a[0], wide)).rstrip("\\").casefold()
-        return 1 if self.win32.directories.pop(path, None) else self.win32.fail(2)
+        if path not in self.win32.directories:
+            return self.win32.fail(267 if path in self._file_names() else 2)
+        if self._folder_entries(path):
+            return self.win32.fail(145)
+        del self.win32.directories[path]
+        self.win32.file_attributes.pop(path, None)
+        return 1
 
     def _note_command(self, command):
         if len(self.commands) < MAX_COMMANDS and command[:1024] not in self.commands:
@@ -3168,6 +3284,7 @@ class ChildProcesses:
             ("programs started", MAX_COMMANDS, len(self.commands) >= MAX_COMMANDS),
             ("files written", MAX_FILES_LISTED, len(written) > MAX_FILES_LISTED),
             ("registry values written", MAX_VALUES, len(self.registry_written) >= MAX_VALUES),
+            ("named locks (mutexes)", MAX_MUTEXES_LISTED, len(self.win32.mutexes) > MAX_MUTEXES_LISTED),
             ("things ended, stopped or deleted", unpack_win32io.MAX_NOTES, len(self.win32.changes) >= unpack_win32io.MAX_NOTES))
             if reached]
         found = {
@@ -3183,6 +3300,7 @@ class ChildProcesses:
             "script_actions": [{"kind": kind, "value": value, "doubtful": doubtful}
                                for (kind, value), doubtful in self.win32.script_actions.items()],
             "changes": [{"what": what, "detail": detail} for what, detail in self.win32.changes],
+            "mutexes": list(self.win32.mutexes)[:MAX_MUTEXES_LISTED],
             "reboot_file_moves": [{"source": source, "target": target or None} for source, target in self.win32.reboot_moves],
             "printed": self.win32.printed.splitlines()[:40],
         }

@@ -739,6 +739,13 @@ class EmulatedLayerTests(unittest.TestCase):
         self.assertIn("that was started was left out", report["final_result_note"])
         self.assertNotIn("final_result_note", self.report(self.PACKED, emulate))
 
+    def test_a_written_archive_offers_the_program_in_it(self):
+        def emulate(data, pe, name, folder, *_):
+            if data != self.PACKED:
+                raise FormatError("nothing was unpacked")
+            return self.released(data, folder, make_zip(("x.exe", PROGRAM)), "file", r"written to C:\a.zip")
+        self.assertEqual(self.report(self.PACKED, emulate)["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
+
     def test_separate_launches_keep_both_files_and_the_first_wins(self):
         def emulate(data, pe, name, folder, *_):
             if data != self.PACKED:
