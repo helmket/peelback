@@ -802,7 +802,8 @@ function layersPanel(layers, folder) {
         settings.report = report.path; render(); window.scrollTo(0,0);
       },'link'));
       if (actions.childElementCount) name.append(actions);
-      return [name,el('div','',layer.inside,el('small','found',layer.origin)),layer.state,
+      return [name,el('div','',layer.inside,el('small','found',layer.origin),
+        ...layer.launches.map(way => el('small','found',way))),layer.state,
         Number.isFinite(layer.size) ? size(layer.size) : 'Unknown'];
     },'layers'));
 }

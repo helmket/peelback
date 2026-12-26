@@ -19,6 +19,7 @@ from unpack_carve import has_pe
 
 COMMIT, RESERVE, DECOMMIT, RELEASE, RESET = 0x1000, 0x2000, 0x4000, 0x8000, 0x1080000
 FREE, PRIVATE = 0x10000, 0x20000
+WRITE_WATCH = 0x200000
 NO_ACCESS, GUARD = 0x01, 0x100
 READ_ONLY = frozenset((0x02, 0x10, 0x20))
 PAGE, GRANULARITY = 0x1000, 0x10000
@@ -28,7 +29,8 @@ MAX_GUEST_MEMORY = 512 << 20
 MAX_KEPT_BLOCK, MAX_KEPT = 8 << 20, 64 << 20
 # Where the models keep what the program gave them or made them create, on the object itself, the window model and crypto.
 STORES = ("objects", "registry", "reg_handles", "key_names", "named_objects", "pipes", "pipe_reads", "more_tls", "services",
-          "threads", "main_thread", "windows", "classes", "once_contexts", "timer_calls", "tls_cleanup")
+          "threads", "main_thread", "windows", "classes", "once_contexts", "timer_calls", "tls_cleanup", "handle_flags",
+          "write_watch")
 WINDOW_STORES = ("classes", "atoms", "atom_names", "windows", "queue", "timers")
 ENTRY_SIZE = 64  # What one entry costs the host besides its text or bytes.
 MEASURE_AFTER = 16 << 20
@@ -90,6 +92,7 @@ class VirtualMemory:
     def _init_memory(self):
         self.allocations, self.reserved, self.watched_blocks = [], [], {}
         self.aligned_heap, self.free_heap = {}, {}
+        self.write_watch = {}
         self.section_pages = WeakValueDictionary()
         self.mu._peelback_views = self.views = {}  # Keep host pages alive as long as Unicorn can address them.
         self._map_unchecked, self.mu.mem_map = self.mu.mem_map, self._guest_map
@@ -336,7 +339,7 @@ class VirtualMemory:
 
     def api_VirtualAlloc(self, a):
         address, size, kind, protect = a[0], a[1], a[2] & DWORD, a[3] & DWORD
-        if not size or not protect or not kind & (COMMIT | RESERVE | RESET):
+        if not size or not protect or not kind & (COMMIT | RESERVE | RESET) or kind & WRITE_WATCH and not kind & RESERVE:
             return self.win32.fail(87)
         start, end = address & -PAGE, _up(address + size)
         if self.image_released and self.base <= address < self.end:
@@ -350,7 +353,10 @@ class VirtualMemory:
             return start
         block = self._block(address)
         if block is None and (kind & RESERVE or not address):
-            return self._allocate(size, address, protect, kind)
+            result = self._allocate(size, address, protect, kind)
+            if result and kind & WRITE_WATCH:
+                self._watch_writes(self._block(result))
+            return result
         if block is None or kind & RESERVE or end > block.base + block.size or block.base in self.views:
             return self.win32.fail(487)
         return self._commit(start, end, protect)
@@ -372,12 +378,84 @@ class VirtualMemory:
             self.mu.mem_unmap(first, last - first)
             self._forget_block(first, last - first)
         if kind == RELEASE:
+            watched = self.write_watch.pop(block.base, None)
+            if watched is not None:
+                self.mu.hook_del(watched[2])
+                if not self.write_watch:
+                    self.mu.mem_write = self._write_unchecked
             self._unwatch_block(start)
             self._clear_reserved(start, end)
             self.allocations.remove(block)
         else:
+            watched = self.write_watch.get(block.base)
+            if watched is not None:
+                watched[1].difference_update(range(start, end, PAGE))
             self._reserve(start, end)
         return 1
+
+    def _watch_writes(self, block):
+        end, dirty = block.base + block.size, set()
+
+        def written(mu, access, address, size, value, user):
+            for page in range(max(block.base, address & -PAGE), min(end, _up(address + size)), PAGE):
+                if page not in dirty and self._usable(page, 1, write=True):
+                    dirty.add(page)
+
+        if not self.write_watch:
+            self._write_unchecked = self.mu.mem_write
+            self.mu.mem_write = self._write_with_watch
+        hook = self.mu.hook_add(self.uc.UC_HOOK_MEM_WRITE, written, begin=block.base - 63, end=end - 1)
+        self.write_watch[block.base] = end, dirty, hook
+
+    def _write_with_watch(self, address, data):
+        self._write_unchecked(address, data)
+        if not data:
+            return
+        for base, (end, dirty, _) in self.write_watch.items():
+            dirty.update(range(max(base, address & -PAGE), min(end, _up(address + len(data))), PAGE))
+
+    def _watch_range(self, address, size):
+        block = self._block(address)
+        if block is None or not size:
+            return None
+        watch = self.write_watch.get(block.base)
+        return watch[1] if watch is not None and address + size <= watch[0] else None
+
+    def api_GetWriteWatch(self, a):
+        flags, address, size, pages, count, granularity = a[:6]
+        dirty = self._watch_range(address, size)
+        if flags & DWORD & ~1 or dirty is None or not (pages and count and granularity):
+            return 87
+        available = self._rp(count)
+        if not available:
+            return 87
+        start, end = address & -PAGE, _up(address + size)
+        hits = sorted(page for page in dirty if start <= page < end)
+        reported = hits[:available]
+        if reported:
+            self._wp(pages, *reported)
+        self._wp(count, len(reported))
+        self._w32(granularity, PAGE)
+        if flags & 1:
+            dirty.difference_update(hits)
+        return 0
+
+    def api_ResetWriteWatch(self, a):
+        dirty = self._watch_range(a[0], a[1])
+        if dirty is None:
+            return 87
+        dirty.difference_update(range(a[0] & -PAGE, _up(a[0] + a[1]), PAGE))
+        return 0
+
+    def nt_GetWriteWatch(self, a):
+        if a[0] != self.CURRENT_PROCESS:
+            return 0xC0000008
+        return 0xC000000D if self.api_GetWriteWatch(a[1:]) else 0
+
+    def nt_ResetWriteWatch(self, a):
+        if a[0] != self.CURRENT_PROCESS:
+            return 0xC0000008
+        return 0xC000000D if self.api_ResetWriteWatch(a[1:]) else 0
 
     def _unwatch_block(self, base):
         """The first visit is enough. Watching every instruction slows long unpacking loops down."""
@@ -485,6 +563,28 @@ class VirtualMemory:
 
     def api_VirtualQueryEx(self, a):
         return self.api_VirtualQuery(a[1:], self._child(a[0]))
+
+    def _working_set(self, handle, buffer, size):
+        if handle != self.CURRENT_PROCESS and self._child(handle) is None:
+            return 6
+        entry = 2 * self.PTR
+        count, remainder = divmod(size, entry)
+        if not count or remainder or count > MAX_BLOCKS or not self._usable(buffer, size, write=True):
+            return 87
+        child = self._child(handle)
+        for offset in range(buffer, buffer + size, entry):
+            address = self._rp(offset)
+            _, _, _, state, protect, kind = self._region(address) if child is None else self._child_region(child, address)
+            # The model keeps committed pages resident.
+            shared = ((1 << 15) | 2) if kind in (0x1000000, 0x40000) else 0
+            self._wp(offset + self.PTR, (1 | (protect & 0x7FF) << 4 | shared) if state == COMMIT else 0)
+        return 0
+
+    def api_QueryWorkingSetEx(self, a):
+        error = self._working_set(a[0], a[1], a[2] & DWORD)
+        return self.win32.fail(error) if error else 1
+
+    api_K32QueryWorkingSetEx = api_QueryWorkingSetEx
 
     def _usable(self, address, size, write=False, patch_code=False):
         """Whether every page of a range has the needed access."""

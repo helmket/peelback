@@ -55,6 +55,23 @@ class Callbacks(Waits):
     def api_QueueUserWorkItem(self, a):
         return 1 if self._new_thread(a[0], [a[1]]) else 0
 
+    def api_CreateTimerQueue(self, a):
+        return self._object("timerqueue")
+
+    def api_timeSetEvent(self, a):
+        """A multimedia timer, which signals in a thread of its own. A periodic one is run once."""
+        timer = self._object("multimedia")
+        routine, arguments = a[2], [timer, 0, a[3], 0, 0]
+        if a[4] & 0x30:  # TIME_CALLBACK_EVENT_SET or PULSE: the callback is an event.
+            routine = self._module_address("kernel32.dll", "PulseEvent" if a[4] & 0x20 else "SetEvent")
+            arguments = [a[2]]
+        self.objects[timer]["thread"] = self._start_later(0, routine, arguments, a[0])
+        return timer if self.objects[timer]["thread"] else 0
+
+    def api_timeKillEvent(self, a):
+        self._cancel_later(self.objects.get(a[0], {}).get("thread", 0))
+        return 0
+
     def api_CreateTimerQueueTimer(self, a):
         thread = self._start_later(0, a[2], [a[3], 1], a[4])
         if thread:
@@ -266,7 +283,7 @@ class Callbacks(Waits):
         if self.win32.registrations.get(("service", service["name"]), (0, (), True))[2] is False:
             return self.win32.fail(SERVICE_DISABLED)
         service["state"] = SERVICE_RUNNING
-        self._launch(service["command"], service=True)
+        self._launch(self.win32.hosted_service(service["name"], service["command"]), service=True)
         return 1
 
     def _give_status(self, handle, buffer, more=()):

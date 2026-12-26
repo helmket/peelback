@@ -378,6 +378,17 @@ test('a run that an emulator error ended is not reported as clean or complete', 
   assert.match(engine.describeResult(outer,item).messages.join(' '),/stopped early/);
 });
 
+test('a layer says how it was started', () => {
+  const way = {method:'CreateProcessW',path:'C:\\a\\b.exe',command:'"C:\\a\\b.exe" /s',cwd:'C:\\a',run:'started'};
+  const lines = (...launches) => engine.layerRows({layers:[{id:0,parent:null},{id:1,parent:0,launches}]})[0].launches;
+  assert.deepEqual(lines(way,{...way}),['Started by CreateProcessW: "C:\\a\\b.exe" /s']);
+  assert.deepEqual(lines({method:'Scheduled task',path:'C:\\a\\b.exe',run:'scheduled',uncertain:true},{run:'released'},null),
+    ['Possibly set to run later by Scheduled task: C:\\a\\b.exe']);
+  assert.deepEqual(lines({...way,command:'b /s'}),['Started by CreateProcessW: C:\\a\\b.exe with the command line b /s']);
+  assert.equal(lines(...[1,2,3,4,5,6].map(n => ({...way,command:String(n)}))).at(-1),'And in 2 more ways, all in the report');
+  assert.deepEqual(engine.layerRows({layers:[{id:0,parent:null},{id:1,parent:0,launches:'x'}]})[0].launches,[]);
+});
+
 test('a program that is only set to run later is not called started', () => {
   const doc = {format:'pe',status:'payload-extracted',final_result:{layer:1,path:'layers/b.exe',status:'inspected'},
     layers:[{id:0,parent:null},{id:1,parent:0,depth:1,executable:true,run:'scheduled'}]};

@@ -40,7 +40,7 @@ The internal unpacker (`unpack.py`) refuses to run outside the worker. Container
 | Known packers | Emulated with Unicorn, without a network, up to the original entry point. The [test results](tests/REAL_SAMPLES.md) list 24 packer families that were measured against the original files. |
 | Unknown and custom packers | Handled the same way. Peelback runs every native program in the emulator, because a small loader can look like any other program. The section layout, entropy and import count only decide how long. |
 | Loaders | Peelback saves the program that a loader decodes, whether it runs in the same process, in a new thread, over a system DLL, in another process or from a dropped file. This also works when the loader wipes the headers. For a DLL, Peelback runs its entry point and then up to six of the functions it exports. |
-| Loaders in several steps | Some loaders start their own file again with an argument, or a copy of it, and unpack only then. Peelback follows up to three such starts, including those from a service, a scheduled task or a batch, PowerShell, VBScript or JScript file that the loader wrote. A dropped program runs with the command line, environment and registry values it was given and finds the files that were dropped with it. A DLL runs through the export that `rundll32` or `regsvr32` names, or inside the program that loads it. A program that is only set to run later is marked as such, as long as its task, service or Run value still exists when the loader ends. In scripts, Peelback follows conditions, jumps and functions as far as it knows the files and variables. It also works out program names that a script puts together from pieces, and encoded PowerShell commands. When it cannot tell whether a line runs or what it starts, the results say so. |
+| Loaders in several steps | Some loaders start their own file again with an argument, or a copy of it, and unpack only then. Peelback follows up to three such starts. A dropped program runs with the command line, environment and registry values it was given and finds the files that were dropped with it. [Scripts and launches](#scripts-and-launches) lists what else can start the next step. |
 | Hidden executables | Found in sections, resources and appended data behind repeating or counting XOR and ADD keys, LZNT1, zlib, gzip, XZ, LZMA, Base64 and hex. Peelback saves them even when it did not see the file start them. |
 | .NET programs | Read without running them: metadata, Costura libraries, and compressed or hidden executables in resources. A resource that looks encrypted is reported, since only the program's own code can decrypt it. |
 | gzexe | Decompressed without running the shell wrapper |
@@ -50,13 +50,35 @@ The internal unpacker (`unpack.py`) refuses to run outside the worker. Container
 
 Every PE also gets static triage: section entropy, packer fingerprints, imports and exports, TLS callbacks, Imphash, Rich header, crypto constants, resources, Authenticode signer, IOCs, stack strings, embedded drivers with BYOVD flags, .NET metadata and Costura resources, and the built-in YARA rules in `rules/`.
 
-The emulator models a Windows 10 22H2 (build 19045) process for x64 and x86 binaries: TEB, PEB, loader lists, heap, API sets, `KUSER_SHARED_DATA`, CPUID, registry and file system views, memory protection with guard pages, vectored and `.pdata` exception handling, threads, and basic windows and messages. Around it is an ordinary PC with common processes, files and registry values, 16 GB of memory, a large disk, a mouse that moves and clocks that agree with each other, since many loaders stop when they find a sandbox. It records network API calls (WinHTTP, WinINet, URLMon, Winsock) without making real connections. Recovered images get a rebuilt import table where possible.
+## Scripts and launches
+
+A loader often hands the next step to a script, a scheduled task or a Run key. Peelback follows these without running any of them on your computer.
+
+| Started through | What Peelback follows |
+| --- | --- |
+| Windows functions | `CreateProcess`, `ShellExecute`, `WinExec` and their native versions, services (also those inside `svchost`), Run keys, the Startup folder, and exports named by `rundll32` or `regsvr32` |
+| COM and WMI | `Win32_Process.Create`, the Task Scheduler, `WScript.Shell`, `Shell.Application`, shortcuts, and .NET programs that native code loads through the CLR hosting interfaces |
+| Batch files | Conditions, jumps, functions, loops, delayed variables and substrings, and tools such as `schtasks`, `reg`, `sc`, `certutil` and `robocopy` |
+| PowerShell | Encoded commands, strings built from pieces, functions, pipelines, decode loops, WMI, tasks, and programs loaded from bytes |
+| VBScript, JScript, WSF, HTA | A small interpreter runs the script against the emulated PC, with `Execute` and `eval`, `FileSystemObject`, `ADODB.Stream`, `WScript.Shell`, WMI and XML decoding |
+
+A program that is only set to run later is marked as such, and only if its task, service or Run value still exists when the loader ends. When Peelback cannot tell whether a line runs or what it starts, the results say so. Scripts get a fixed amount of work, so a long decode loop with several statements per byte can stop early. The results mention that too.
+
+## The emulated PC
+
+Many loaders look around first and stop when they find a sandbox. The emulator therefore shows them an ordinary Windows 10 22H2 PC (build 19045), for x64 and x86 programs. Its parts agree with each other: processor, firmware tables, disks, 16 GB of memory, processes, files, registry and WMI give the same answers whichever way a program asks.
+
+Somebody also uses this PC. The mouse moves, windows come to the front, keys are pressed now and then, and a dialog gets its default button clicked after a moment. A window that has nothing new to show gets closed. Clocks, tick counts and the processor's time stamp counter move together, and a long sleep costs no real time. Debugger checks and the timing of exceptions and system calls look as they do on Windows.
+
+Nothing leaves the emulator. It records network calls (WinHTTP, WinINet, URLMon, Winsock) without making a connection. No model is complete, so a program that asks something unusual can still notice. The report lists the checks it saw and the functions that are missing.
+
+## Layers and results
 
 Peelback analyzes everything it finds inside a file again, up to six levels deep. The results list each layer, where it was found and what came out of it. The innermost program is offered first. A loader can release several programs. Peelback then follows the one the loader started, and says so when it saw none of them start or when a size limit left the more likely one out.
 
 The results start with the program itself: what it says it is, what it did in the emulator, what its Windows functions let it do, and how much of the file is code, data or compressed content. `summary.md` holds the same description as text. A linked function shows what a program can do. It does not prove that the program does it.
 
-Results that reach an original entry point include a rebuilt executable or DLL, with any data that was appended to the packed file. Incomplete runs can still offer a partial executable, a memory image or a section map. The report explains which one you got and why. It also says so when the sections are back but the original entry point was not found.
+Results that reach an original entry point include a rebuilt executable or DLL with a new import table where possible, and with any data that was appended to the packed file. Incomplete runs can still offer a partial executable, a memory image or a section map. The report explains which one you got and why. It also says so when the sections are back but the original entry point was not found.
 
 ## Verification
 
@@ -114,6 +136,6 @@ docker compose up -d --build && python3 -B -m unittest discover -s tests -p test
 
 `tests/test_packers.py` compiles small custom packers and loaders with MinGW, unpacks them and compares the result with the original program. It skips when `i686-w64-mingw32-g++` or `x86_64-w64-mingw32-g++` is missing (`brew install mingw-w64` or `apt install g++-mingw-w64`).
 
-`tests/test_system.py` checks the emulated Windows functions the same way. It compiles `tests/packers/system.c`, a program that asks 325 questions about memory, exceptions, threads, files, pipes, text, bitmaps and other parts of Windows, and expects every answer to be right in both emulators. To check the questions themselves, run the same program on Windows or with Wine.
+`tests/test_system.py` checks the emulated Windows functions the same way. It compiles `tests/packers/system.c`, a program that asks 325 questions about memory, exceptions, threads, files, pipes, text, bitmaps and other parts of Windows, and expects every answer to be right in both emulators. To check the questions themselves, run the same program on Windows or with Wine. `tests/test_native.py` does this with `tests/questions_*.c`, which ask what sandbox checks ask, and `tests/test_ui.py` with `tests/ui.c`, whose windows wait for a person.
 
 Browser tests live in `review/` (`npm ci --ignore-scripts && npm test && npm run test:browser`). To check the real sample gate through a running deployment, run `python3 tests/validate_real_samples.py SAMPLES_DIR OUTPUT_DIR --endpoint http://localhost:8275`. GitHub Actions runs the Python tests on Windows and macOS, the packer and container tests on Linux and the browser tests on both desktop platforms.

@@ -1119,7 +1119,7 @@ class EmulatorTests(unittest.TestCase):
             with self.subTest(wide=wide), tempfile.TemporaryDirectory() as folder, \
                     patch.object(Uc, "emu_start", lambda mu, pc, end, **_: start(mu, pc, end, timeout=2_000)):
                 with self.assertRaisesRegex(NothingUnpacked, "reached its time limit") as caught:
-                    unpack_unicorn.run_unicorn_unpack(data, PE.parse(data), Start.first(data, "a.exe"), Path(folder))
+                    unpack_unicorn.run_unicorn_unpack(data, PE.parse(data), Start.first(data, "a.exe"), Path(folder), timeout=5)
                 self.assertEqual(caught.exception.details["ended"], "time")
                 self.assertNotIn("emulator_error", caught.exception.details)
 
@@ -1210,11 +1210,19 @@ class EmulatorTests(unittest.TestCase):
     def test_emulator_faults_preserve_earlier_results(self):
         launch = Launch(r"C:\child.exe", "child.exe")
         file = {"path": launch.path, "data": PROGRAM, "launches": [launch]}
+        from unicorn import Uc
+        start = Uc.emu_start
+
+        def broken(guest, begin, until, timeout=0, count=0):
+            if count != 2:  # Setting up the processor takes two instructions.
+                raise StopIteration("guest loop")
+            return start(guest, begin, until, timeout, count)
+
         for wide in (False, True):
             data = build_pe([(b".text", 0x1000, b"\xc3", CODE)], wide)
             for files in ([], [file]):
                 with self.subTest(wide=wide, dropped=bool(files)), tempfile.TemporaryDirectory() as folder, \
-                        patch("unicorn.Uc.emu_start", side_effect=StopIteration("guest loop")), \
+                        patch("unicorn.Uc.emu_start", broken), \
                         patch("unpack_loader.ChildProcesses._changed_files", return_value=files), \
                         patch("unpack_loader.ChildProcesses.collect_children", side_effect=KeyError("view")):
                     path = Path(folder)

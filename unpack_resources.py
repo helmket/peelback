@@ -25,6 +25,21 @@ def _mix(blue, green, red, rest=None):
     return bytes(row)
 
 
+def picture_size(data):
+    """Width and height of a JPEG, GIF or icon, whose pixels no model decodes."""
+    if data[:4] == b"GIF8" and len(data) >= 10:
+        return struct.unpack_from("<HH", data, 6)
+    if data[:4] in (b"\0\0\1\0", b"\0\0\2\0") and len(data) >= 22:
+        return data[6] or 256, data[7] or 256
+    at = 2
+    while data[:2] == b"\xff\xd8" and at + 9 <= len(data) and data[at] == 0xFF:
+        kind, size = data[at + 1], struct.unpack_from(">H", data, at + 2)[0]
+        if 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
+            return struct.unpack_from(">HH", data, at + 5)[::-1]
+        at += 1 if kind == 0xFF else size + 2
+    return 0, 0
+
+
 class Bitmap:
     """A bitmap as rows of pixels from the top. A DIB section keeps its pixels in guest memory instead."""
 
@@ -154,6 +169,20 @@ class Resources:
         pixels = self._bytes(palette + colors, stride * height)
         rows = [pixels[start:start + stride] for start in range(0, stride * height, stride)]
         return Bitmap(width, height, depth, rows[::-1] if bottom_up else rows, self._bytes(palette, colors) if depth <= 8 else b"")
+
+    def _stored_picture(self, data):
+        """The PICTYPE and the bitmap of a picture file, with empty pixels when it is compressed."""
+        if data[:2] == b"BM" and len(data) > 54:
+            block = self._heap(len(data))
+            if not block:
+                return None
+            self.mu.mem_write(block, data)
+            bitmap = self._read_bitmap(block + 14)
+            return bitmap and (1, bitmap)
+        width, height = picture_size(data)
+        if not 0 < width * height <= MAX_PIXELS:
+            return None
+        return 3 if data[:2] == b"\0\0" else 1, Bitmap(width, height, 32, [bytes(4 * width)] * height)
 
     def _section(self, bitmap):
         """Turn a bitmap into a DIB section, whose pixels the program can reach in memory."""

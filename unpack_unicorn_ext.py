@@ -8,15 +8,32 @@ import json
 import os
 import re
 import struct
+import threading
 import time
+import weakref
 
 from unpack_carve import changes_since_loading, find_pes, image_identity, is_dll, is_stand_in, pe_at
+from unpack_cpu import XCR0
 from unpack_start import RUN_RANK, WRITTEN_TO
 
 
 HOST_DEADLINE = ContextVar("host_deadline", default=None)
 HOST_CHUNK = 64 * 1024
 MAX_UNCHECKED_READ = 1024 * 1024
+STOP_AGAIN = 0.25  # Seconds after a time limit, and between two looks at it.
+
+
+def breakpoint_pc(mu, vector, pc, accumulator):
+    if vector == 0x2D:
+        return pc + int((mu.reg_read(accumulator) & 0xFFFFFFFF) in (1, 3, 4, 5))
+    from unicorn import UcError
+
+    try:
+        if mu.mem_read(pc - 2, 2) == b"\xcd\x03":
+            return pc - 2
+    except UcError:
+        pass
+    return pc - 1
 
 
 class HostDeadline(TimeoutError):
@@ -30,14 +47,31 @@ def check_deadline(deadline=None):
 
 
 def new_guest(mode):
-    """An empty emulator. Its mem_read checks a large range first, because Unicorn sets memory aside before it looks.
+    """An empty emulator with two repairs.
 
-    A program can pass any length to a function. On Linux, a made-up one would take gigabytes and end the worker.
+    mem_read checks a large range first, because Unicorn sets memory aside before it looks. A program can pass any
+    length to a function, and on Linux a made-up one would take gigabytes and end the worker.
+    emu_start is stopped again after its time limit, because Unicorn now and then loses its own stop and never returns.
     """
     from unicorn import Uc, UcError, unicorn_const
+    from unicorn import x86_const as x86
 
     mu = Uc(unicorn_const.UC_ARCH_X86, mode)
-    read = mu.mem_read
+    mu.reg_write(x86.UC_X86_REG_IDTR, (0, 0xFFFFF80432000000, 0xFFF, 0))
+    mu.reg_write(x86.UC_X86_REG_TR, (0x40, 0, 0x67, 0x8B00))  # Windows keeps its task state segment at 0x40.
+    mu.reg_write(x86.UC_X86_REG_FPCW, 0x027F)
+    mu.reg_write(x86.UC_X86_REG_FPTAG, 0xFFFF)
+    mu.reg_write(x86.UC_X86_REG_MXCSR, 0x1F80)
+    # Set XCR0 with xsetbv, which Unicorn doesn't expose through reg_write.
+    scratch = 0x1000
+    setup = b"\xb8" + struct.pack("<I", XCR0) + b"\x0f\x01\xd1"
+    mu.mem_map(scratch, 0x1000)
+    mu.mem_write(scratch, setup)
+    mu.emu_start(scratch, scratch + len(setup), timeout=0, count=2)
+    mu.reg_write(x86.UC_X86_REG_EAX, 0)
+    mu.reg_write(x86.UC_X86_REG_EIP, 0)
+    mu.mem_unmap(scratch, 0x1000)
+    read, start, limit = mu.mem_read, mu.emu_start, [None]
 
     def mem_read(address, size):
         if size > MAX_UNCHECKED_READ:
@@ -49,8 +83,24 @@ def new_guest(mode):
                 raise UcError(unicorn_const.UC_ERR_READ_UNMAPPED)
         return read(address, size)
 
-    mu.mem_read = mem_read
+    def emu_start(begin, until, timeout=0, count=0):
+        outer, limit[0] = limit[0], time.monotonic() + timeout / 1_000_000 + STOP_AGAIN if timeout else None
+        try:
+            start(begin, until, timeout=timeout, count=count)
+        finally:
+            limit[0] = outer
+
+    mu.mem_read, mu.emu_start = mem_read, emu_start
+    threading.Thread(target=_stop_again, args=(weakref.ref(mu), limit), daemon=True).start()
     return mu
+
+
+def _stop_again(guest, limit):
+    while (mu := guest()) is not None:
+        if limit[0] is not None and time.monotonic() > limit[0]:
+            mu.emu_stop()
+        del mu
+        time.sleep(STOP_AGAIN)
 
 
 def guest_chunks(mu, address, size):

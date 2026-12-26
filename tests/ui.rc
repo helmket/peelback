@@ -1,0 +1,12 @@
+#include <windows.h>
+
+1 DIALOGEX 0, 0, 200, 100
+STYLE WS_POPUP | WS_CAPTION | DS_SETFONT
+CAPTION "Setup"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    DEFPUSHBUTTON "OK", IDOK, 10, 70, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 70, 70, 50, 14
+    LTEXT "label", 200, 10, 10, 100, 10
+    AUTOCHECKBOX "I &accept the agreement", 201, 10, 30, 100, 10
+END

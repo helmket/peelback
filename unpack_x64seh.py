@@ -47,6 +47,8 @@ def _uc_regs():
             "eflags": c.UC_X86_REG_EFLAGS,
             "xmm": tuple(getattr(c, f"UC_X86_REG_XMM{i}") for i in range(16)),
             "mxcsr": getattr(c, "UC_X86_REG_MXCSR", None),
+            "x87_control": (c.UC_X86_REG_FPCW, c.UC_X86_REG_FPSW, c.UC_X86_REG_FPTAG),
+            "x87": tuple(getattr(c, f"UC_X86_REG_FP{i}") for i in range(8)),
         }
     return _UC_GP
 
@@ -64,6 +66,8 @@ def read_context(mu):
     ctx["eflags"] = mu.reg_read(regs["eflags"]) & 0xFFFFFFFF
     ctx["xmm"] = [mu.reg_read(reg) for reg in regs["xmm"]]
     ctx["mxcsr"] = mu.reg_read(regs["mxcsr"]) if regs["mxcsr"] is not None else 0x1F80
+    ctx["x87_control"] = tuple(mu.reg_read(reg) for reg in regs["x87_control"])
+    ctx["x87"] = tuple(mu.reg_read(reg) for reg in regs["x87"])
     return ctx
 
 
@@ -74,6 +78,12 @@ def write_context(mu, ctx):
         mu.reg_write(reg, ctx[name] & 0xFFFFFFFFFFFFFFFF)
     mu.reg_write(regs["eflags"], ctx.get("eflags", 0x202))
     for reg, value in zip(regs["xmm"], ctx.get("xmm", ())):
+        mu.reg_write(reg, value)
+    if regs["mxcsr"] is not None and "mxcsr" in ctx:
+        mu.reg_write(regs["mxcsr"], ctx["mxcsr"] & 0xFFFF)
+    for reg, value in zip(regs["x87"], ctx.get("x87", ())):
+        mu.reg_write(reg, value)
+    for reg, value in zip(regs["x87_control"], ctx.get("x87_control", ())):
         mu.reg_write(reg, value)
     mu.reg_write(regs["rip"], ctx["rip"])
 
@@ -90,11 +100,17 @@ def context_to_bytes(ctx):
     struct.pack_into("<II", out, 0x30, CONTEXT_ALL, ctx.get("mxcsr", 0x1F80) & 0xFFFFFFFF)
     struct.pack_into("<HHHHHHI", out, 0x38, 0x33, 0x2B, 0x2B, 0x53, 0x2B, 0x2B,
                      ctx.get("eflags", 0x202) & 0xFFFFFFFF)
+    out[0x48:0x78] = ctx.get("debug", bytes(0x30))
     for index, name in enumerate(GP_NAMES):
         struct.pack_into("<Q", out, 0x78 + index * 8, ctx[name] & 0xFFFFFFFFFFFFFFFF)
     struct.pack_into("<Q", out, 0xF8, ctx["rip"] & 0xFFFFFFFFFFFFFFFF)
     # FltSave (XMM_SAVE_AREA32) starts at 0x100; MxCsr at +0x18, Xmm0 at +0xA0.
-    struct.pack_into("<HHI", out, 0x100, 0x027F, 0, 0)
+    control, status, tag = ctx.get("x87_control", (0x027F, 0, 0xFFFF))
+    used = sum(1 << i for i in range(8) if tag >> (2 * i) & 3 != 3)
+    struct.pack_into("<HHB", out, 0x100, control, status, used)
+    top = status >> 11 & 7
+    for index, _ in enumerate(ctx.get("x87", ())):
+        struct.pack_into("<QH", out, 0x120 + index * 16, *ctx["x87"][(top + index) & 7])
     struct.pack_into("<I", out, 0x118, ctx.get("mxcsr", 0x1F80) & 0xFFFFFFFF)
     struct.pack_into("<I", out, 0x11C, 0xFFFF)
     for index, value in enumerate(ctx.get("xmm", ())):
@@ -126,7 +142,18 @@ def context_from_bytes(raw):
     ctx = {name: struct.unpack_from("<Q", raw, 0x78 + index * 8)[0] for index, name in enumerate(GP_NAMES)}
     ctx["rip"] = struct.unpack_from("<Q", raw, 0xF8)[0]
     ctx["eflags"] = struct.unpack_from("<I", raw, 0x44)[0]
-    ctx["mxcsr"] = struct.unpack_from("<I", raw, 0x34)[0] or 0x1F80
+    ctx["mxcsr"] = struct.unpack_from("<I", raw, 0x34)[0]
+    ctx["debug"] = bytes(raw[0x48:0x78])
+    control, status, used = struct.unpack_from("<HHB", raw, 0x100)
+    slots = [struct.unpack_from("<QH", raw, 0x120 + index * 16) for index in range(8)]
+    top = status >> 11 & 7
+    ctx["x87"] = tuple(slots[-top:] + slots[:-top] if top else slots)
+    tag = 0
+    for index, (mantissa, exponent) in enumerate(ctx["x87"]):
+        exponent &= 0x7FFF
+        kind = 1 if not mantissa and not exponent else 0 if 0 < exponent < 0x7FFF and mantissa >> 63 else 2
+        tag |= (kind if used & (1 << index) else 3) << (2 * index)
+    ctx["x87_control"] = control, status, tag
     xmm = []
     for index in range(16):
         low, high = struct.unpack_from("<QQ", raw, 0x1A0 + index * 16)

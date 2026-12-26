@@ -1969,6 +1969,20 @@ class LayerWalker:
             entry["origin"] = origin
         if run:
             entry["run"] = run
+        if start:
+            observed = start.recorded_launches or (way.launch for way in (start, *start.others))
+            launches = []
+            for way in observed:
+                if way.how or way.run or way.uncertain:
+                    event = {"method": way.how, "path": way.path, "command": way.command, "cwd": way.cwd, "run": way.run}
+                    if way.uncertain:
+                        event["uncertain"] = True
+                    if way.dll_calls:
+                        event["dll_calls"] = way.dll_calls
+                    if event not in launches:
+                        launches.append(event)
+            if launches:
+                entry["launches"] = launches
         if start and start.launch.uncertain and run not in ("started", "scheduled"):
             entry["launch_uncertain"] = True
         if data.startswith(b"MZ"):

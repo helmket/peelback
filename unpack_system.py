@@ -18,7 +18,8 @@ import struct
 import unicodedata
 import uuid
 
-from unpack_desktop import FILE_TIME, HOST, VM_NAMES, VOLUME
+from unpack_cpu import ALL_PROCESSORS
+from unpack_desktop import ADAPTER, HOST, VM_NAMES, VOLUME
 from unpack_network import parse_inet_addr
 import unpack_win32io
 from unpack_win32io import (CODECS, LCID_EN_US, LOCALE_EN_US, OS_VERSION, PROCESS_ID, SPECIAL_FOLDERS, SYSTEM_DIR,
@@ -27,6 +28,7 @@ from unpack_win32io import (CODECS, LCID_EN_US, LOCALE_EN_US, OS_VERSION, PROCES
 DWORD = 0xFFFFFFFF
 NOTHING_MADE = re.compile(r"(?:Nt|Zw)(?:Create|Open|Query|Read|Enumerate|Get)")  # Their caller would use what is not there.
 MAX_STRING = 0xFFFE
+MAX_SAME_ANSWER = 1000
 MAX_LIST = 0xFFFF
 FIRST_DATE = datetime.datetime(1601, 1, 1)
 SERVICES = {"ftp": 21, "smtp": 25, "http": 80, "https": 443}
@@ -61,15 +63,22 @@ class WindowsBasics:
         self.blocks = {}  # Heap blocks by address: the size the program asked for and the room there is.
         self.once_contexts = {}
         self.random_reads = 0
+        self.unknown_calls = {}
         self.host_results = {}  # The buffers that some name functions of Winsock use again with each call.
 
     def _unknown_answer(self, dll, name):
-        """The result of a function without a model: failure where nothing was created, else success."""
+        """The result of a function without a model: failure where nothing was created, else success.
+
+        A program that keeps asking hears the opposite now and then, so that a loop which waits for it can end.
+        """
+        self.unknown_calls[name] = count = self.unknown_calls.get(name, 0) + 1
+        weary = count > MAX_SAME_ANSWER and count & 1
         if dll.lower() in ("ole32.dll", "oleaut32.dll", "combase.dll"):
             return 0x80004005  # E_FAIL
-        if NOTHING_MADE.match(name):
+        native = name.startswith(("Nt", "Zw", "Rtl", "Ldr"))
+        if NOTHING_MADE.match(name) or native and weary:
             return 0xC0000002  # STATUS_NOT_IMPLEMENTED
-        return 0 if name.startswith(("Nt", "Zw", "Rtl", "Ldr")) else 1
+        return int(not native and not weary)
 
     # Heaps. Freed blocks stay, so that a payload can still be found in them.
 
@@ -163,11 +172,11 @@ class WindowsBasics:
 
     def api_SysAllocStringLen(self, a):
         size = 2 * (a[1] & DWORD)
-        return self._ole_string(self._bytes(a[0], size) if a[0] else bytes(min(size, 1 << 24)))
+        return self._ole_string(self._bytes(a[0], size) if a[0] else bytes(size)) if size <= 1 << 24 else 0
 
     def api_SysAllocStringByteLen(self, a):
         size = a[1] & DWORD
-        return self._ole_string(self._bytes(a[0], size) if a[0] else bytes(min(size, 1 << 24)))
+        return self._ole_string(self._bytes(a[0], size) if a[0] else bytes(size)) if size <= 1 << 24 else 0
 
     def api_SysAllocString(self, a):
         return self._ole_string(self._text(a[0], True, 1 << 20).encode("utf-16le", "surrogatepass")) if a[0] else 0
@@ -192,8 +201,6 @@ class WindowsBasics:
     def api_VariantInit(self, a):
         self.mu.mem_write(a[0], bytes(8 + 2 * self.PTR))
         return 0
-
-    api_VariantClear = api_VariantInit
 
     # Pointers, one-time initialization and lists that threads share
 
@@ -435,7 +442,9 @@ class WindowsBasics:
         return len(path)
 
     def api_GetModuleFileNameEx(self, a, wide):
-        return self._give_path(self._module_path(a[1]) if self._is_own(a[0]) else None, a[2], a[3], wide)
+        own = self._is_own(a[0])
+        path = self._module_path(a[1]) if own else None if a[1] else self._process_path(a[0])
+        return self._give_path(path, a[2], a[3], wide)
 
     def api_GetModuleBaseName(self, a, wide):
         path = self._module_path(a[1]) if self._is_own(a[0]) else None
@@ -625,8 +634,8 @@ class WindowsBasics:
         return child.pid if child else PROCESS_ID
 
     def api_GetProcessAffinityMask(self, a):
-        self._wp(a[1], 0xFF)
-        self._wp(a[2], 0xFF)
+        self._wp(a[1], ALL_PROCESSORS)
+        self._wp(a[2], ALL_PROCESSORS)
         return 1
 
     def api_GetProcessTimes(self, a):
@@ -961,6 +970,12 @@ class WindowsBasics:
         self._w32(a[4], len(blob))
         return 0
 
+    def _lookup(self, function, name, **fields):
+        """The address for a host name. This computer answers to its own name with the address of its adapter."""
+        if name.casefold().rstrip(".") in ("", HOST.casefold()):
+            return ipaddress.IPv4Address(ADAPTER["address"])
+        return self.network.lookup("ws2_32.dll!" + function, name, HOST, **fields)
+
     def api_gethostname(self, a):
         if len(HOST) >= a[1] & DWORD:
             return self._socket_error(10014)
@@ -969,7 +984,7 @@ class WindowsBasics:
 
     def api_gethostbyname(self, a):
         name = self._text(a[0], False) if a[0] else ""
-        address = self.network.lookup("ws2_32.dll!gethostbyname", name, HOST)
+        address = self._lookup("gethostbyname", name)
         block = self._host_result("hostent", 0x200)
         if not block or address is None or address.version != 4:
             self.win32.last_error = 11001
@@ -989,7 +1004,7 @@ class WindowsBasics:
         flags, family, kind, protocol = struct.unpack("<4i", self.mu.mem_read(hints, 16)) if hints else (0, 0, 0, 0)
         self._wp(result, 0)
         if node:
-            address = self.network.lookup("ws2_32.dll!" + function, node, HOST, **({"service": service} if service else {}))
+            address = self._lookup(function, node, **({"service": service} if service else {}))
         else:
             address = ipaddress.IPv4Address("0.0.0.0" if flags & 1 else "127.0.0.1")
         if address is not None and family == 23 and address.version == 4:
@@ -1091,7 +1106,8 @@ class WindowsBasics:
         file = self._file_record(a[0])
         if file is None:
             return 0
-        self.mu.mem_write(a[1], struct.pack("<I3Q6I", 0x20, *[FILE_TIME] * 3, VOLUME, 0, len(file["data"]), 1, 0x20000,
+        when = self._file_time(file.get("name") or self.win32.program)
+        self.mu.mem_write(a[1], struct.pack("<I3Q6I", 0x20, *[when] * 3, VOLUME, 0, len(file["data"]), 1, 0x20000,
                                             a[0] & DWORD))
         return 1
 
@@ -1099,8 +1115,8 @@ class WindowsBasics:
         file = self._file_record(a[0])
         if file is None:
             return 0
-        size = len(file["data"])
-        reply = {0: struct.pack("<4QQ", *[FILE_TIME] * 4, 0x20), 1: struct.pack("<QQIHxx", size + 4095 & ~4095, size, 1, 0),
+        size, when = len(file["data"]), self._file_time(file.get("name") or self.win32.program)
+        reply = {0: struct.pack("<4QQ", *[when] * 4, 0x20), 1: struct.pack("<QQIHxx", size + 4095 & ~4095, size, 1, 0),
                  9: struct.pack("<II", 0x20, 0)}.get(a[1] & DWORD)
         if reply is None or a[3] & DWORD < len(reply):
             return self.win32.fail(87)
@@ -1108,9 +1124,13 @@ class WindowsBasics:
         return 1
 
     def api_GetFileTime(self, a):
+        file = self._file_record(a[0])
+        if file is None:
+            return 0
+        when = self._file_time(file.get("name") or self.win32.program)
         for pointer in a[1:4]:
             if pointer:
-                self.mu.mem_write(pointer, struct.pack("<Q", FILE_TIME))
+                self.mu.mem_write(pointer, struct.pack("<Q", when))
         return 1
 
     def api_GetFinalPathNameByHandle(self, a, wide):

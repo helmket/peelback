@@ -630,7 +630,7 @@ class CliTest(unittest.TestCase):
             self.skipTest("unicorn package not installed")
         # Self-unpacking x64 stub that verifies PEB.BeingDebugged==0, PEB.NtGlobalFlag==0,
         # Heap.ForceFlags==0, KUSER_SHARED_DATA.KdDebuggerEnabled==0, CPUID(1) bit31==0,
-        # and CPUID(0x40000000) EBX|ECX|EDX==0 BEFORE unpacking .text and jumping to OEP.
+        # and CPUID(0x40000000) naming no hypervisor leaf BEFORE unpacking .text and jumping to OEP.
         pe = bytearray(0x600)
         pe[:2] = b"MZ"
         struct.pack_into("<I", pe, 0x3C, 0x80)
@@ -660,7 +660,7 @@ class CliTest(unittest.TestCase):
         code += bytes.fromhex("b8010000000fa2")                  # mov eax, 1; cpuid
         code += bytes.fromhex("c1e91f4909cc")                    # shr ecx, 31; or r12, rcx
         code += bytes.fromhex("b8000000400fa2")                  # mov eax, 0x40000000; cpuid
-        code += bytes.fromhex("09d909d14909cc")                  # or ecx, ebx; or ecx, edx; or r12, rcx
+        code += bytes.fromhex("c1e81e4909c4")                    # shr eax, 30; or r12, rax
         # test r12, r12; jz ok (+1); ret
         code += bytes.fromhex("4d85e47401c3")
         # ok: write payload to 0x140001000 and jmp
@@ -826,9 +826,9 @@ class CliTest(unittest.TestCase):
         # Check CPUID 0x80000001 EDX has LM (1<<29) & RDTSCP (1<<27) = 0x28000000
         code += bytes.fromhex("b8010000800fa2")                           # mov eax, 0x80000001; cpuid
         code += bytes.fromhex("81e20000002881fa0000002874054883c448c3")   # and edx,0x28000000; cmp; je +5; ret
-        # Check CPUID 0x16 EAX == 3600 (0x0E10)
+        # Check CPUID 0x16 EAX == 3700 (0x0E74)
         code += bytes.fromhex("b8160000000fa2")                           # mov eax, 0x16; cpuid
-        code += bytes.fromhex("3d100e000074054883c448c3")                 # cmp eax, 3600; je +5; ret
+        code += bytes.fromhex("3d740e000074054883c448c3")                 # cmp eax, 3700; je +5; ret
         # AddVectoredExceptionHandler(1, 0x140002200)
         code += bytes.fromhex("b90100000048ba0022004001000000")
         code += bytes.fromhex("48b86024004001000000ff10")                 # call [0x140002460]

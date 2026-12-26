@@ -10,6 +10,8 @@ from itertools import islice
 import json
 import ntpath
 import re
+import struct
+from urllib.parse import unquote, urlsplit
 
 USER_HOME = "C:\\Users\\Alex"
 WRITTEN_TO = "written to "  # How the origin of a payload begins that was a file. Its path follows.
@@ -18,13 +20,181 @@ MAX_PATH = 260
 MAX_MENTIONS = 16  # Of a file or a variable in one command line.
 RUN_RANK = {"started": 3, "scheduled": 2, "released": 1, None: 0}
 MAX_WAYS = 4  # In which one file gets started.
+MAX_REPORTED_WAYS = 32
 MAX_SHELLS = 4  # One inside the other.
+SHORTCUTS = (".lnk", ".url")
+ASSOCIATED = SHORTCUTS + (".cpl", ".msi", ".msp", ".msix", ".inf", ".reg", ".job", ".chm", ".iso", ".img",
+                          ".vhd", ".vhdx", ".cab", ".zip", ".7z", ".library-ms", ".settingcontent-ms", ".jar")
+CURRENT_VERSION = "software\\microsoft\\windows\\currentversion\\"
+REGISTRY_STARTS = {
+    r"software\microsoft\windows nt\currentversion\winlogon": {"shell", "userinit"},
+    r"environment": {"userinitmprlogonscript"},
+    r"control panel\desktop": {"scrnsave.exe"},
+}
+POTENTIAL_REGISTRY_STARTS = (
+    (r"software\\microsoft\\windows nt\\currentversion\\image file execution options\\[^\\]+", "debugger"),
+    (r"software\\microsoft\\windows nt\\currentversion\\silentprocessexit\\[^\\]+", "monitorprocess"),
+    (r"software\\microsoft\\windows nt\\currentversion\\windows", "appinit_dlls"),
+    (r"software\\classes\\.+\\shell\\open\\command", ""),
+    (r"software\\classes\\clsid\\[^\\]+\\inprocserver32", ""),
+    (r"system\\currentcontrolset\\services\\[^\\]+\\parameters", "servicedll"),
+    (r"system\\currentcontrolset\\control\\print\\monitors\\[^\\]+", "driver"),
+    (r"software\\microsoft\\netsh", None),
+)
+
+
+def registry_start(key, name):
+    """Identify the type of deferred launch that a value describes."""
+    root, _, path = key.partition("\\")
+    path = path.replace("software\\wow6432node\\", "software\\", 1) if path.startswith("software\\wow6432node\\") else path
+    if path.startswith(CURRENT_VERSION) and re.fullmatch(r"(?:policies\\explorer\\run|run(?:once|services(?:once)?)?)",
+                                                       path[len(CURRENT_VERSION):]):
+        return "command", False
+    if name in REGISTRY_STARTS.get(path, ()) and (root == "hkcu" or path.startswith("software\\")):
+        return "command", path.endswith("\\winlogon")
+    if name == "stubpath" and re.fullmatch(r"software\\microsoft\\active setup\\installed components\\[^\\]+", path):
+        return "command", False
+    if any((value_name is None or value_name == name) and re.fullmatch(pattern, path)
+           for pattern, value_name in POTENTIAL_REGISTRY_STARTS):
+        return "potential", False
+    return "", False
+
+
+def registry_file(text):
+    """Read value and key edits from a bounded Regedit export."""
+    lines = iter(text.splitlines())
+    if next(lines, "").strip().casefold() not in ("windows registry editor version 5.00", "regedit4"):
+        return
+    key = ""
+    for line in lines:
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            key = line[1:-1]
+            if key.startswith("-"):
+                yield key[1:], "delete", "", "", True
+                key = ""
+            continue
+        if not key or not (match := re.fullmatch(r'(@|"(?:[^"\\]|\\.)*")\s*=\s*(.*)', line)):
+            continue
+        name = re.sub(r'\\(["\\])', r"\1", match[1][1:-1]) if match[1] != "@" else ""
+        value = match[2]
+        if value == "-":
+            yield key, "delete", name, "", False
+        elif re.fullmatch(r'"(?:[^"\\]|\\.)*"', value):
+            yield key, "create", name, re.sub(r'\\(["\\])', r"\1", value[1:-1]), False
+        elif re.fullmatch(r"dword:[0-9a-fA-F]{8}", value):
+            yield key, "create", name, str(int(value[6:], 16)), False
+        elif value.startswith(("hex(2):", "hex(7):")):
+            multi, payload = value.startswith("hex(7):"), value[7:]
+            while payload.endswith("\\") and len(payload) <= 8191:
+                payload = payload[:-1] + next(lines, "").strip()
+            if len(payload) > 8191 or not re.fullmatch(r"[0-9a-fA-F]{2}(?:,\s*[0-9a-fA-F]{2})*", payload):
+                continue
+            try:
+                decoded = bytes.fromhex(payload.replace(",", " ")).decode("utf-16le")
+            except (ValueError, UnicodeError):
+                continue
+            yield key, "create", name, decoded.rstrip("\0").replace("\0", " | ") if multi else decoded.rstrip("\0"), False
+
+
+def shortcut_data(target, arguments="", folder=""):
+    """A shortcut file with these three, in the form that shortcut_target reads."""
+    head = struct.pack("<I16sI", 0x4C, bytes.fromhex("0114020000000000c000000000000046"), 0xB8) + bytes(52)
+    texts = (target[:MAX_COMMAND_LINE], folder[:MAX_PATH], arguments[:MAX_COMMAND_LINE])
+    return head + b"".join(struct.pack("<H", len(data) // 2) + data
+                           for data in (text.encode("utf-16le", "replace") for text in texts)) + bytes(4)
+
+
+def shortcut_target(path, data):
+    """Return a locally described shortcut target, arguments and working directory."""
+    if len(data) > 64 << 10:
+        return None
+    if path.casefold().endswith(".url"):
+        if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text = data.decode("utf-16", "replace")
+        else:
+            text = data.decode("utf-8-sig", "replace")
+        section = ""
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("["):
+                section = line.casefold()
+            key, _, value = line.partition("=")
+            if section == "[internetshortcut]" and key.casefold() == "url":
+                try:
+                    url = urlsplit(value.strip())
+                except ValueError:
+                    return None
+                target = unquote(url.path).lstrip("/").replace("/", "\\")
+                if url.scheme == "file" and url.netloc.casefold() in ("", "localhost") and not (url.query or url.fragment):
+                    if re.match(r"^[a-z]:\\", target, re.I) and not re.search(r'[\x00-\x1f"<>|?*]', target):
+                        return target, "", ""
+                return None
+        return None
+    if data[:20] != bytes.fromhex("4c0000000114020000000000c000000000000046") or len(data) < 76:
+        return None
+
+    def ztext(blob, offset, wide):
+        width = 2 if wide else 1
+        if not 0 < offset < len(blob):
+            return ""
+        for end in range(offset, len(blob) - width + 1, width):
+            if blob[end:end + width] == bytes(width):
+                return blob[offset:end].decode("utf-16le" if wide else "cp1252", "replace")
+        return ""
+
+    flags, = struct.unpack_from("<I", data, 20)
+    pos, local, env = 76, "", ""
+    try:
+        if flags & 1:  # LinkTargetIDList
+            pos += 2 + struct.unpack_from("<H", data, pos)[0]
+        if flags & 2:  # LinkInfo
+            length, header, locations = struct.unpack_from("<3I", data, pos)
+            if not 28 <= header <= length <= len(data) - pos:
+                return None
+            if locations & 1 and not flags & 0x100:
+                info = data[pos:pos + length]
+                base, _, suffix = struct.unpack_from("<3I", info, 16)
+                wide_base, wide_suffix = struct.unpack_from("<2I", info, 28) if header >= 36 else (0, 0)
+                root = ztext(info, wide_base, True) or ztext(info, base, False)
+                tail = ztext(info, wide_suffix, True) or ztext(info, suffix, False)
+                if root:
+                    local = ntpath.join(root, tail) if tail else root
+            pos += length
+        strings, width = {}, 2 if flags & 0x80 else 1
+        for bit in (4, 8, 16, 32, 64):
+            if flags & bit:
+                length = struct.unpack_from("<H", data, pos)[0] * width
+                pos += 2
+                if pos + length > len(data):
+                    return None
+                strings[bit] = data[pos:pos + length].decode("utf-16le" if width == 2 else "cp1252", "replace")
+                pos += length
+        while pos + 4 <= len(data):
+            length, = struct.unpack_from("<I", data, pos)
+            if length == 0:
+                break
+            if not 8 <= length <= len(data) - pos:
+                return None
+            block = data[pos:pos + length]
+            if flags & 0x200 and length == 0x314 and block[4:8] == b"\x01\x00\x00\xa0":
+                env = ztext(block, 268, True) or ztext(block[:268], 8, False)
+            pos += length
+    except struct.error:
+        return None
+    target = (env if flags & 0x02000000 else "") or local or env or strings.get(8, "")
+    if not target or re.search(r'[\x00-\x1f"<>|?*]', target) or any("\0" in value for value in strings.values()):
+        return None
+    return target, strings.get(32, ""), strings.get(16, "")
 
 # Windows programs that run the file named in their arguments.
 RUNNERS = {"autoit3", "cmstp", "conhost", "cscript", "explorer", "forfiles", "hh", "installutil", "java", "javaw", "msbuild",
-           "mshta", "msiexec", "odbcconf", "powershell", "pwsh", "python", "pythonw", "regasm", "regsvcs", "regsvr32",
+           "mshta", "msiexec", "odbcconf", "pcalua", "powershell", "pwsh", "python", "pythonw", "regasm", "regsvcs", "regsvr32",
            "rundll32", "runas", "sc", "schtasks", "wmic", "wscript"}
 SHELLS = {"call", "cmd"}
+MSI_ACTIONS = {"/i", "/package", "/a", "/x", "/uninstall", "/update", "/patch", "/p", "/j", "/ju", "/jm", "/f"}
+MANAGED_TARGET = {**{name: (".dll", ".exe") for name in ("installutil", "regasm", "regsvcs")},
+                  "msbuild": (".proj", ".csproj", ".vbproj", ".fsproj", ".vcxproj", ".targets", ".sln", ".xml")}
 POWERSHELL = {"powershell", "pwsh"}
 # What runs a file in PowerShell, right in front of it or earlier in the same statement.
 POWERSHELL_STARTS = re.compile(r"^(?:invoke-item|ii|import-module|ipmo)\b", re.I)
@@ -241,6 +411,7 @@ class Launch:
     disk_captured: bool = False
     uncertain: bool = False
     registration: tuple = field(default=(), repr=False)
+    how: str = ""
 
     def __post_init__(self):
         if not isinstance(self.empty_files, tuple):
@@ -265,6 +436,8 @@ def start_target(part):
     if verb != "start" or not tail:
         return part, ""
     cwd, title = "", False
+    switches = {"/b", "/i", "/min", "/max", "/separate", "/shared", "/low", "/normal", "/high", "/realtime",
+                "/abovenormal", "/belownormal", "/wait"}
     while tail:
         token = re.match(r'"([^"]*)"|\S+', tail)
         if not token:
@@ -279,7 +452,9 @@ def start_target(part):
             if token[0].casefold() == "/d":
                 cwd = value[1] if value[1] is not None else value[0]
             rest = rest[value.end():].lstrip()
-        elif not re.fullmatch(r"/[a-z][\w:]*", token[0], re.I):
+        elif token[0].casefold() not in switches:
+            if token[0].startswith("/"):
+                return "", cwd
             break
         tail = rest
     return tail, cwd
@@ -321,6 +496,14 @@ def started_as(part, path, cwd=None, allow_relative=False):
     part, start_dir = start_target(part)
     if start_dir and cwd is not None:
         cwd = shell_path(start_dir, cwd)
+    legacy = re.match(r'(?i)(?:"(?:[^"]*\\)?at(?:\.exe)?"|(?:[^\s"]*\\)?at(?:\.exe)?)\s+'
+                      r'(?:[01]?\d|2[0-3]):[0-5]\d\s+(?:(?:/interactive|/(?:every|next):\S+)\s+)*(.*)', part)
+    if legacy:
+        args = legacy[1].strip()
+        if args.startswith('"') and args.endswith('"') and args.count('"') == 2 and not args.lower().endswith(
+                ('.exe"', '.com"', '.cmd"', '.bat"')):
+            args = args[1:-1]
+        part = args
     folder, name = ntpath.split(path)
     implicit = name.lower().endswith(".exe")
     if implicit:
@@ -355,8 +538,19 @@ def started_as(part, path, cwd=None, allow_relative=False):
         if quoted and part[end:end + 1] != whole[start - 1] and program not in ("schtasks", "sc"):
             continue  # The rest of a quoted path is not a command-line argument.
         if program is None:
-            return f'"{path}"' + _arguments(part[end:], quoted), "started"
+            return f'"{path}"' + _arguments(part[end:], quoted), "scheduled" if legacy else "started"
         if program in RUNNERS and (program not in POWERSHELL or _powershell_runs(whole)):
+            if program == "msiexec":
+                options = split_command_line(before.strip())[1:]
+                if (not options or options[-1].casefold() not in MSI_ACTIONS
+                        or ntpath.splitext(path)[1].casefold() not in (".msi", ".msp")):
+                    continue
+            if program in MANAGED_TARGET:
+                options = split_command_line(before.strip())[1:]
+                if (not all(option.startswith(("/", "-")) for option in options)
+                        or ntpath.splitext(path)[1].casefold() not in MANAGED_TARGET[program]
+                        or program == "regasm" and re.search(r"(?i)(?:^|\s)[/-]regfile(?:[:\s]|$)", part)):
+                    continue
             if program in ("wscript", "cscript"):
                 if any(not word.startswith("//") for word in split_command_line(before.strip())[1:]):
                     continue
@@ -369,7 +563,7 @@ def started_as(part, path, cwd=None, allow_relative=False):
             if program in POWERSHELL:
                 inside = inside.lstrip("'").split(")")[0]
             line = " ".join(filter(None, (f'"{path}"', given[1].strip("'\"") if given else inside.strip())))
-            scheduled = program in ("schtasks", "sc")
+            scheduled = legacy or program in ("schtasks", "sc")
             return line, "scheduled" if scheduled else "started"
     return None
 
@@ -420,6 +614,7 @@ class Start:
         self.program, self.command, self.service = launch.path, launch.command, launch.service
         self.disk, self.registry, self.environment = disk or {}, registry, environment
         self.others = ()
+        self.recorded_launches = ()
 
     @classmethod
     def first(cls, data, filename, disk=None):
@@ -449,6 +644,7 @@ class Start:
         """The same start for another program in this file, such as the one a packer restored."""
         start = Start(data, self.launch, self.disk, self.registry, self.environment)
         start.others = tuple(other.of(data) for other in self.others)
+        start.recorded_launches = self.recorded_launches
         return start
 
     def disk_for_children(self):
@@ -519,12 +715,14 @@ class Start:
                 starts.append(Start.first(data, name, disk))
                 continue
             digest = sha256(data).hexdigest()
-            ways = [launch for launch in ordered if (launch.program_digest == digest if launch.disk_captured or launch.program_digest
-                                                     else disk.get(launch.path.casefold(), {}).get("data") == data)][:MAX_WAYS]
+            ways = list(islice((launch for launch in ordered if (
+                launch.program_digest == digest if launch.disk_captured or launch.program_digest
+                else disk.get(launch.path.casefold(), {}).get("data") == data)), MAX_REPORTED_WAYS))
             if not ways:
                 ways = [Launch(path, f'"{path}"', run=None)]
-            first, *others = [Start(data, launch, Start.child_disk(disk, launch, versions)) for launch in ways]
+            first, *others = [Start(data, launch, Start.child_disk(disk, launch, versions)) for launch in ways[:MAX_WAYS]]
             first.others = tuple(others)
+            first.recorded_launches = tuple(ways)
             starts.append(first)
         return starts
 

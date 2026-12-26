@@ -473,6 +473,18 @@ function reviewEngine() {
       outputKind:output?.[0], saveLabel:output?.[2]};
   }
 
+  // How another program started a file, and with which command line.
+  function launchLines(launches) {
+    const verbs = {started:['Started','Possibly started'],scheduled:['Set to run later','Possibly set to run later']};
+    const lines = list(launches).filter(way => way && Object.hasOwn(verbs,way.run)).map(way => {
+      const path = String(way.path ?? ''), line = String(way.command ?? '');
+      const command = !line || !path || line.toLowerCase().includes(path.toLowerCase()) ? line || path : path + ' with the command line ' + line;
+      return verbs[way.run][way.uncertain ? 1 : 0] + (way.method ? ' by ' + way.method : '') + (command ? ': ' + (command.length > 300 ? command.slice(0,300) + '...' : command) : '');
+    });
+    const ways = [...new Set(lines)];
+    return ways.length > 4 ? [...ways.slice(0,4),`And in ${ways.length - 4} more ways, all in the report`] : ways;
+  }
+
   // One line per layer below the input, in the order Peelback opened them.
   function layerRows(doc, checks, stopped) {
     const layers = list(doc.layers);
@@ -487,12 +499,15 @@ function reviewEngine() {
       const analyzed = layers[layer.duplicate_of] ?? layer;
       const result = analyzed.result;
       const endedEarly = list(stopped).includes(analyzed.id);
+      const launches = launchLines(layer.launches);
       return {
         name:String(layer.name ?? 'Unnamed'), depth:Math.min(validSize(layer.depth) ? layer.depth : 1,8),
         inside:String(layers[layer.parent]?.name ?? ''),
-        origin:[layer.origin,layer.run === 'started' && layer.origin !== 'unpacked executable, opened again' && 'started by the loader',
-          layer.run === 'scheduled' && 'set to run later',layer.launch_uncertain && 'may be started by the loader']
+        origin:[layer.origin,...(launches.length ? [] : [
+          layer.run === 'started' && layer.origin !== 'unpacked executable, opened again' && 'started by the loader',
+          layer.run === 'scheduled' && 'set to run later',layer.launch_uncertain && 'may be started by the loader'])]
           .filter(Boolean).map(String).join(', '),
+        launches,
         state:changed.has(layer.path) || changed.has(result?.path) ? 'Could not verify the file' :
           layer.reason === 'The file did not fit in the output limit' ? 'File exceeded the output limit' :
           analyzed.reason === rebuildLimit ? 'Rebuild exceeded the output limit' :

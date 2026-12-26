@@ -11,7 +11,6 @@ from unpack_waits import APC_RAN
 import unpack_win32io
 
 DWORD = 0xFFFFFFFF
-GWL_WNDPROC = DWORD - 3
 MAX_THREADS = 24
 MAX_SELECTORS = 48
 MAX_APCS = 64  # Run by one wait.
@@ -22,10 +21,6 @@ THREAD_MEMORY = 0x44000
 FINISH_ONCE = bytes.fromhex("595a83210085c0740e83090285d274078b0c248b09890a59c3")
 # Counted stops preserve the instruction pointer when a thread gives up the processor.
 TURN_INSTRUCTIONS, TURN_CALLS = 2_000_000, 128
-# (message, wParam, lParam): left button down and up, Enter down and up, close.
-USER_INPUT = ((0x0201, 1, 0x00100010), (0x0202, 0, 0x00100010), (0x0100, 13, 0x001C0001), (0x0101, 13, 0xC01C0001),
-              (0x0010, 0, 0))
-
 # API: (index of the callback argument, arguments the callback receives). "text" stands for a string pointer.
 CALLBACKS = {
     "EnumWindows": (0, lambda a: (0x10010, a[1])),
@@ -54,7 +49,6 @@ CALLBACKS = {
     "EnumFontFamiliesEx": (2, lambda a: ("text", "text", 1, a[3])),
     "EnumObjects": (2, lambda a: ("text", a[3])),
     "EnumPageFiles": (0, lambda a: (a[1], "text", "text")),
-    "CallWindowProc": (0, lambda a: tuple(a[1:5])),
     "LineDDA": (4, lambda a: (a[0], a[1], a[5])),
     "GrayString": (2, lambda a: (a[0], a[3], a[4])),
     "CertEnumSystemStore": (3, lambda a: ("text", a[0], "text", 0, a[2])),
@@ -90,18 +84,15 @@ class ProcessModel(ChildProcesses):
     def _init_processes(self):
         self.objects = {}
         self._init_children()
-        self.classes, self.windows = {}, {}
         self.gdt = bytearray(0x200)
         self.exited = self.started_program = False
         self.yielded = self.counted = False
         self.next_id = unpack_win32io.THREAD_ID + 4
         self.current = {"id": unpack_win32io.THREAD_ID, "teb": self.TEB, "stack": (self.stack_base, self.stack_top),
-                        "dispatches": self.dispatches, "state": "ready", "apcs": [], "main": True,
-                        "messages": [], "timers": {}, "prods": 0}
+                        "dispatches": self.dispatches, "state": "ready", "apcs": [], "main": True}
         self.threads = [self.current]
         self._init_waits()
         self._static_tls(self.TEB)
-        self._show_time()
 
     # Threads
 
@@ -124,12 +115,13 @@ class ProcessModel(ChildProcesses):
         self._w32(teb + 0x18, teb)
         self._w32(teb + 0x20, unpack_win32io.PROCESS_ID, identity)
         self._w32(teb + 0x30, self.PEB)
+        self._w32(teb + 0xC0, self.wow64_gate)
         self._static_tls(teb)
         esp = top - 0x90
         self._w32(esp, self.exit_stub, *arguments)
-        thread = {"id": identity, "teb": teb, "stack": (low, top), "dispatches": [], "apcs": [], "eip": start,
-                  "start": start, "esp": esp, "state": "suspended" if suspended else "ready", "context": None, "main": False,
-                  "messages": [], "timers": {}, "prods": 0}
+        thread = {"id": identity, "teb": teb, "stack": (low, top), "dispatches": [], "eip": start,
+                  "apcs": [(callback, [self.base, 2, 0]) for callback in self._thread_attach_calls()],
+                  "start": start, "esp": esp, "state": "suspended" if suspended else "ready", "context": None, "main": False}
         self.threads.append(thread)
         handle = self._handle()
         self.objects[handle] = {"kind": "thread", "thread": thread}
@@ -182,6 +174,7 @@ class ProcessModel(ChildProcesses):
         if chosen is not current:
             if current["state"] != "done":
                 current["eip"], current["context"] = address, mu.context_save()
+                current["debug"], current["debug_resume"] = self.debug_registers, self.stepped_over
             current["dispatches"] = self.dispatches
             self.current = chosen
             self.TEB = chosen["teb"]
@@ -198,6 +191,7 @@ class ProcessModel(ChildProcesses):
                     chosen["eip"] = routine
                 chosen["apcs"].clear()
                 self._start(chosen["start"], chosen["esp"])
+            self._arm_breakpoints(chosen.get("debug", (0,) * 6), chosen.pop("debug_resume", None))
             address = chosen["eip"]
         if chosen.get("result") is not None:
             mu.reg_write(x86.UC_X86_REG_EAX, chosen["result"])
@@ -353,7 +347,8 @@ class ProcessModel(ChildProcesses):
         context = bytearray(self.mu.mem_read(address, 0xCC))
         registers = self.mu if thread is self.current else thread["context"]
         if struct.unpack_from("<I", context, 0)[0] & 0x10:
-            struct.pack_into("<6I", context, 4, *self.debug_registers)
+            debug = self.debug_registers if thread is self.current else thread.get("debug", (0,) * 6)
+            struct.pack_into("<6I", context, 4, *debug)
         struct.pack_into("<4I", context, 0x8C, 0x2B, 0x53, 0x2B, 0x2B)
         struct.pack_into("<I", context, 0xC8, 0x2B)
         for offset, register in self._context_registers():
@@ -373,7 +368,11 @@ class ProcessModel(ChildProcesses):
         if thread is None:
             return False
         if flags & 0x10:
-            self._arm_breakpoints(struct.unpack("<6I", self.mu.mem_read(address + 4, 24)))
+            debug = struct.unpack("<6I", self.mu.mem_read(address + 4, 24))
+            if thread is self.current:
+                self._arm_breakpoints(debug)
+            else:
+                thread["debug"] = debug
         if thread is self.current or not flags & 3:
             return True
         eip, esp = self._u32(address + 0xB8), self._u32(address + 0xC4)
@@ -397,163 +396,3 @@ class ProcessModel(ChildProcesses):
         if thread and thread is not self.current and thread["state"] == "ready":
             thread["state"] = "suspended"
         return 0
-
-    # Windows and messages, for protectors that show a notice from a helper thread and wait for it
-
-    def api_RegisterClass(self, a, wide):
-        return self._register_class(a[0] + 4, a[0] + 36, wide)
-
-    def api_RegisterClassEx(self, a, wide):
-        return self._register_class(a[0] + 8, a[0] + 40, wide)
-
-    def _register_class(self, procedure, name, wide):
-        atom = 0xC100 + len(self.classes)
-        pointer = self._u32(name)
-        self.classes[atom] = self._u32(procedure)
-        if pointer >> 16:
-            self.classes[self._text(pointer, wide, 256).casefold()] = self.classes[atom]
-        return atom
-
-    def api_CreateWindowEx(self, a, wide):
-        key = self._text(a[1], wide, 256).casefold() if a[1] >> 16 else a[1]
-        handle = 0x20000 + 2 * (len(self.windows) + 1)
-        self.windows[handle] = {"procedure": self.classes.get(key, 0), "thread": self.current}
-        if self.windows[handle]["procedure"]:
-            self.current["messages"].append((handle, 0x0001, 0, 0))  # WM_CREATE
-        return handle
-
-    def api_SetTimer(self, a):
-        identity = a[1] or 1 + len(self.current["timers"])
-        period = min(max(a[2], 10), 0x7FFFFFFF)
-        self.current["timers"][a[0], identity] = [self.tick + period, period, a[3]]
-        return identity
-
-    def api_KillTimer(self, a):
-        return 1 if self.current["timers"].pop((a[0], a[1]), None) else 0
-
-    def _message(self, remove=True):
-        """The next message for this thread, or None."""
-        thread = self.current
-        if thread["messages"]:
-            return thread["messages"].pop(0) if remove else thread["messages"][0]
-        for (window, identity), timer in thread["timers"].items():
-            if self.tick >= timer[0]:
-                if remove:
-                    timer[0] = self.tick + timer[1]
-                return window, 0x0113, identity, timer[2]
-        return None
-
-    def _next_timer(self):
-        """The milliseconds until a timer of this thread is due, or DWORD without one."""
-        return min((max(timer[0] - self.tick, 0) for timer in self.current["timers"].values()), default=DWORD)
-
-    def _use_window(self):
-        """Nobody sits at this desktop, so dismiss a notice the way a user would: click, Enter, close."""
-        window = next((w for w, item in self.windows.items() if item["thread"] is self.current), None)
-        if not window or self.current["prods"] >= len(USER_INPUT):
-            return False
-        self.current["messages"].append((window, *USER_INPUT[self.current["prods"]]))
-        self.current["prods"] += 1
-        return True
-
-    def api_GetMessage(self, a, wide):
-        message = self._message()
-        if message is None:
-            # Returning without a result repeats the call once the thread runs again.
-            timer = self._next_timer()
-            if timer < DWORD:
-                self._pause(self._new_wait(milliseconds=timer))
-            else:
-                self._pause(self._new_wait(milliseconds=500 if self._use_window() else DWORD))
-            return None
-        self._w32(a[0], *message, self.tick, 100, 100)
-        return 0 if message[1] == 0x0012 else 1
-
-    def api_MsgWaitForMultipleObjects(self, a):
-        return self._wait_for_input(a[0], a[1], a[3])
-
-    def api_MsgWaitForMultipleObjectsEx(self, a):
-        return self._wait_for_input(a[0], a[1], a[2])
-
-    def _wait_for_input(self, count, pointer, milliseconds):
-        handles = struct.unpack(f"<{min(count, 63)}I", self.mu.mem_read(pointer, 4 * min(count, 63)))
-        timer = self._next_timer()
-        if timer == milliseconds == DWORD and not self.current["messages"] and self._use_window():
-            timer = 0
-        wait = self._new_wait(handles, False, min(timer, milliseconds),
-                              lambda result: result if result < len(handles) else len(handles) if timer <= milliseconds else 258)
-        wait["inbox"] = self.current["messages"]
-        result = self._wait_result(wait)
-        if result is None:
-            self._pause(wait)
-            return 0
-        return result
-
-    def api_PeekMessage(self, a, wide):
-        message = self._message(bool(a[4] & 1))
-        if message is None:
-            return 0
-        self._w32(a[0], *message, self.tick, 100, 100)
-        return 1
-
-    def api_DispatchMessage(self, a, wide):
-        window, message, first, second = struct.unpack("<4I", self.mu.mem_read(a[0], 16))
-        if message == 0x0113 and second:
-            self._invoke(second, [window, message, first, self.tick])
-            return None
-        return self.api_SendMessage([window, message, first, second], wide)
-
-    def api_SendMessage(self, a, wide):
-        procedure = self.windows.get(a[0], {}).get("procedure")
-        if not procedure:
-            return 0
-        self._invoke(procedure, a[:4])
-        return None
-
-    api_SendMessageTimeout = api_SendMessage
-
-    def api_GetWindowLong(self, a, wide):
-        window = self.windows.get(a[0], {})
-        return window.get("procedure" if a[1] == GWL_WNDPROC else a[1], 0)
-
-    def api_SetWindowLong(self, a, wide):
-        old = self.api_GetWindowLong(a, wide)
-        if a[0] in self.windows:
-            self.windows[a[0]]["procedure" if a[1] == GWL_WNDPROC else a[1]] = a[2]
-        return old
-
-    def api_PostMessage(self, a, wide):
-        window = self.windows.get(a[0])
-        (window["thread"] if window else self.current)["messages"].append(tuple(a[:4]))
-        return 1
-
-    def api_PostThreadMessage(self, a, wide):
-        thread = next((t for t in self.threads if t["id"] == a[0]), None)
-        if thread is None:
-            return self.win32.fail(1444)
-        thread["messages"].append((0, *a[1:4]))
-        return 1
-
-    def api_PostQuitMessage(self, a):
-        self.current["messages"].append((0, 0x0012, a[0], 0))
-        return 0
-
-    def api_DestroyWindow(self, a):
-        window = self.windows.pop(a[0], None)
-        if window is None:
-            return 0
-        thread = window["thread"]
-        thread["timers"] = {key: timer for key, timer in thread["timers"].items() if key[0] != a[0]}
-        if window["procedure"]:
-            self._invoke(window["procedure"], [a[0], 0x0002, 0, 0])
-            return None
-        return 1
-
-    def _own_window(self, handle):
-        return handle in self.windows
-
-    def api_IsWindow(self, a):
-        return 1 if a[0] in self.windows or a[0] in (0x10000, 0x10010) else 0
-
-    def api_DefWindowProc(self, a, wide):
-        return self.api_DestroyWindow(a) if a[1] == 0x0010 else 0

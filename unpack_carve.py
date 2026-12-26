@@ -13,10 +13,13 @@ MAX_DRIFT = 0.05  # Share of a section that a program may change in its own data
 LOADED_ORIGINS = ("loaded image", "process image", "memory of", "program started", "program without", "damaged")
 MACHINES = {0x14C: 0x10B, 0x8664: 0x20B, 0x1C0: 0x10B, 0x1C4: 0x10B, 0xAA64: 0x20B}
 STAND_IN_STAMP = 0x65123456  # The time stamp of the system DLLs that the emulators build.
-# Their 16-byte slots: the start of a 32-bit function (or a jump or a breakpoint over it), a 64-bit system call, a
-# return or a breakpoint, data such as the command line of msvcrt, and the NOPs where 32-bit programs return to system code.
+# Their code in units of 16 bytes: the start of a 32-bit function (or a jump or a breakpoint over it), a system call of
+# either width (the 64-bit one takes two units), a return or a breakpoint, data such as the command line of msvcrt, and
+# the NOPs where 32-bit programs return to system code.
 STUB_SLOT = re.compile(rb"(?s)(?:\x8b\xff\x55\x8b\xec|\xe9....|\xcc\xc3\x55\x8b\xec)\x5d\xff\x25\0{4}\xcc{4}"
-                       rb"|\x4c\x8b\xd1\xb8....\x0f\x05\xc3\x90{5}|\xc3\x90{15}|\xcc\xc3\x90{14}|.{4}\0{12}|\x90{16}")
+                       rb"|\x4c\x8b\xd1\xb8....\xf6\x04\x25\x08\x03\xfe\x7f\x01"
+                       rb"|\x75\x03\x0f\x05\xc3\xcd\x2e\xc3\x0f\x1f\x84\0{5}|\xb8....\xba....\xff\xd2(?:\xc2.\0|\xc3\x90\x90)\x90"
+                       rb"|\xc3\x90{15}|\xcc\xc3\x90{14}|.{4}\0{12}|\x90{16}")
 TEXT_BYTES = bytes((0, *range(32, 127)))
 
 

@@ -14,18 +14,25 @@ from xml.etree import ElementTree
 from unpack_carve import _headers, image_identity
 from unpack_script import SCRIPT_STARTS, command_contexts, script_contexts
 from unpack_shell import MAX_FILE, MAX_SCRIPT, MAX_SCRIPT_STARTS, MAX_WORK, UTF16_BOM, World, _script_string
-from unpack_start import Launch, MAX_WAYS, RUNNERS, RUN_RANK, _stem, USER_HOME, dll_invocation, process_candidates, shell_path, split_command_line
+from unpack_start import (ASSOCIATED, SHORTCUTS, Launch, MAX_WAYS, RUNNERS, RUN_RANK, _stem, USER_HOME, dll_invocation,
+                          process_candidates, registry_file, registry_start, shell_path, shortcut_target, split_command_line)
 from unpack_start import PS_REGISTRY, _ps_parameters, ps_task_invocation, start_target, started_as, with_program
+from unpack_wsh import SCRIPT_KINDS
 
-PROGRAMS = (".exe", ".com", ".scr", ".pif", ".dll", ".bat", ".cmd", ".vbs", ".js", ".ps1")
-SCRIPTS = (".bat", ".cmd", ".vbs", ".js", ".ps1")
+SCRIPTS = (".bat", ".cmd", ".ps1", *SCRIPT_KINDS)
+PROGRAMS = (".exe", ".com", ".scr", ".pif", ".dll", *SCRIPTS)
+STARTUP = USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+COMMON_STARTUP = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
+STARTUP_DIRS = {STARTUP.casefold(), COMMON_STARTUP.casefold()}
+TASK_DIR = "c:\\windows\\system32\\tasks\\"
+PENDING_MOVES = r"hklm\system\currentcontrolset\control\session manager"
 UNREAD_TASK = "$task-xml "
 SPECIAL_FOLDERS = {
     0x00: USER_HOME + "\\Desktop", 0x02: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs",
-    0x05: USER_HOME + "\\Documents", 0x07: USER_HOME + "\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
+    0x05: USER_HOME + "\\Documents", 0x07: STARTUP,
     0x0D: USER_HOME + "\\Music", 0x0E: USER_HOME + "\\Videos", 0x10: USER_HOME + "\\Desktop",
     0x14: "C:\\Windows\\Fonts", 0x16: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu",
-    0x17: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs", 0x19: "C:\\Users\\Public\\Desktop",
+    0x17: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs", 0x18: COMMON_STARTUP, 0x19: "C:\\Users\\Public\\Desktop",
     0x1A: USER_HOME + "\\AppData\\Roaming", 0x1C: USER_HOME + "\\AppData\\Local",
     0x20: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\INetCache",
     0x21: USER_HOME + "\\AppData\\Local\\Microsoft\\Windows\\INetCookies",
@@ -50,6 +57,7 @@ MAX_DISK = 64 * 1024 * 1024
 MAX_RESTARTS = 8
 MAX_LAUNCH_STATE = 4 << 20
 MAX_SCRIPT_STEPS = 500  # Lines of all scripts that one run follows.
+MAX_NOTES = 64
 MAX_EMPTY_FILES = 128
 MAX_SNAPSHOT_FILES, MAX_SNAPSHOT_BYTES = 128, 64 << 20
 MAX_REMOVED_PATHS = 4096
@@ -179,11 +187,19 @@ class Win32IO:
         self.conditional_registrations = {}
         self.scheduled_actions_at_end = {}
         self.scheduled_sources = {}
+        self.reboot_moves = []
+        self.potential_starts = {}
+        self.service_mains = {}  # The function that starts a service inside svchost, by the key that names it.
+        self.registry_imports = []
+        self.script_actions = {}  # What scripts ask for besides starts, as (kind, text), with whether that is doubtful.
+        self.script_bytes = {}  # Programs and code that scripts only hold in memory, by where they go.
         self.launch_count = 0
         self.sleeps = 0
         self.last_error = 0
         self.clock = lambda: 0  # Emulator tick count in milliseconds.
-        self.expand = lambda text: {"%appdata%": SPECIAL_FOLDERS[0x1A], "%temp%": TEMP_DIR, "%tmp%": TEMP_DIR}.get(text.casefold(), text)
+        self.expand = lambda text: {"%appdata%": SPECIAL_FOLDERS[0x1A], "%temp%": TEMP_DIR, "%tmp%": TEMP_DIR,
+                                    "%path%": SYSTEM_DIR + ";" + WINDOWS_DIR + ";" + WINDOWS_DIR + "\\System32\\Wbem"}.get(
+                                        text.casefold(), text)
         self.launch_state = lambda environment, registry_only=False: ("", "", "")
         self.launch_state_bytes = 0
         self.file_versions, self.version_paths, self.snapshot_bytes = {}, {}, 0
@@ -199,8 +215,9 @@ class Win32IO:
         self.disk = {path: dict(item) if item.get("readonly") else {**item, "data": bytearray(item["data"])}
                      for path, item in start.disk.items()}
         self.directories = {}
+        from unpack_desktop import PC_FOLDERS  # It imports the folder names above.
         for folder in set(SPECIAL_FOLDERS.values()) | {TEMP_DIR, SYSTEM_DIR, WINDOWS_DIR, WINDOWS_DIR + "\\Temp", self.cwd} | {
-                ntpath.dirname(item["path"]) for item in self.disk.values()}:
+                ntpath.dirname(item["path"]) for item in self.disk.values()} | set(PC_FOLDERS):
             while folder.casefold() not in self.directories:
                 self.directories[folder.casefold()] = folder
                 folder = ntpath.dirname(folder)
@@ -245,15 +262,31 @@ class Win32IO:
 
     def resolve_process(self, command, application="", cwd=None, fallback=None):
         """Find the file named by the application or the first existing command prefix."""
+        folder = cwd or self.cwd
+
         def lookup(path, default_extension=False):
-            return self.process_file(path, cwd, default_extension) or (fallback and fallback(path, cwd, default_extension))
+            name = path if not default_extension or ntpath.splitext(path)[1] else path + ".exe"
+            full = self.full_path(name.rstrip(" ."), folder)
+            if self.path_removed(full):
+                return None
+            return self.process_file(full) or (fallback and fallback(full, folder, False))
 
         if application:
             return lookup(application), command
         for path, rest in process_candidates(command):
-            if any(char in ntpath.splitdrive(path)[1] for char in ':<>|?*'):
+            if any(char in ntpath.splitdrive(path)[1] for char in '<>|?*'):
                 break
-            item = lookup(path, default_extension=True)
+            if ntpath.dirname(path):
+                item = lookup(path, default_extension=True)
+            else:
+                env_path = self.expand("%PATH%")[:8191]
+                search = (folder,) if cwd is not None else (ntpath.dirname(self.program), folder)
+                search += (SYSTEM_DIR, WINDOWS_DIR + "\\System", WINDOWS_DIR)
+                search += tuple(entry.strip(' "') for entry in env_path.split(";", 32) if entry and entry != "%PATH%")
+                item = next((record for root in dict.fromkeys(search)
+                             if (record := lookup(ntpath.join(self.full_path(root, folder), path), True)) is not None), None)
+                if item is None and fallback and not self.removed_program(path, folder):
+                    item = fallback(path, folder, True)
             if item is not None:
                 return item, f'"{item["path"]}"{rest}'
         return None, command
@@ -264,6 +297,12 @@ class Win32IO:
             return False
         path = item["path"].casefold()
         return (path.endswith((".exe", ".scr")) and (path, False) not in self.script_unknown
+                and item["data"][:2] not in (b"MZ", b"ZM"))
+
+    @staticmethod
+    def needs_association(item):
+        """Whether only another program can open this file. CreateProcess and cmd.exe run an image under any name."""
+        return (item["path"].casefold().endswith(ASSOCIATED) and item["data"] is not None
                 and item["data"][:2] not in (b"MZ", b"ZM"))
 
     def remove_path(self, key):
@@ -333,6 +372,9 @@ class Win32IO:
     def registration_live(self, registration):
         if not registration:
             return True
+        if registration[0] in ("startup", "task-file"):
+            item = self.disk.get(registration[1])
+            return item is not None and item.get("version", (None,))[0] == registration[-1] and item["version"][1] == item["data"]
         saved = self.registrations.get(registration[:-1])
         return (self.conditional_registrations.get(registration[:-1]) == registration[-1]
                 or bool(saved and saved[0] == registration[-1] and saved[2] is True))
@@ -355,6 +397,24 @@ class Win32IO:
 
     def resolve_scheduled_launches(self):
         """Recheck live registrations after the sample has finished changing files."""
+        if not getattr(self, "scanned_startup", False):
+            self.scanned_startup = True
+            for key, item in self.disk.items():
+                path = item["path"]
+                if item.get("readonly") or not item["data"]:
+                    continue
+                if (ntpath.dirname(key) in STARTUP_DIRS and key.endswith(PROGRAMS + ASSOCIATED)
+                        and (version := self._remember_file(item))):
+                    registration = "startup", key, version
+                    self._remember_action(registration, f'"{path}"', ntpath.dirname(path), False, None, False)
+                elif key.startswith(TASK_DIR):
+                    commands, enabled = _task_xml(item["data"])
+                    if enabled and commands and (version := self._remember_file(item)):
+                        registration = "task-file", key, version
+                        for command, folder in commands:
+                            self._remember_action(registration, command, folder or SYSTEM_DIR, False, None, True)
+                    elif enabled is None:
+                        self.note_unfollowed(f'Task file "{path}"', SYSTEM_DIR)
         if not self.scheduled_actions_at_end:
             return
         pending, self.scheduled_actions_at_end = self.scheduled_actions_at_end, {}
@@ -375,6 +435,8 @@ class Win32IO:
             for registration, actions in pending.items():
                 if self.registration_live(registration):
                     for (command, folder), (service, environment, doubtful) in actions.items():
+                        if registration[0] == "service":
+                            command = self.hosted_service(registration[1], command)
                         self.note_started(command, service=service, cwd=folder, run="scheduled", registration=registration,
                                           environment=environment, conditional=doubtful, final=True)
         finally:
@@ -388,6 +450,26 @@ class Win32IO:
     def starts_not_followed(self):
         return dict.fromkeys(entry[0] for entry in self.unresolved_launches
                              if any(self.registration_live(key) for key in self.unresolved_registrations.get(entry, ((),))))
+
+    def note_unfollowed(self, line, folder, source=()):
+        entry = line[:1024], folder or ""
+        if len(self.unresolved_launches) < MAX_SCRIPT_STEPS and entry not in self.unresolved_launches:
+            self.unresolved_launches.append(entry)
+        if entry in self.unresolved_launches:
+            origins = self.unresolved_registrations.setdefault(entry, set())
+            if len(origins) < MAX_SCRIPT_STEPS:
+                origins.add(source)
+
+    def note_script(self, kind, value, doubtful):
+        """Keep what a script does that starts and writes no file."""
+        kept = self.script_bytes if isinstance(value, bytes) else self.script_actions
+        key = kind, value if isinstance(value, bytes) else value[:1024]
+        if key in kept or len(kept) < MAX_NOTES:
+            kept[key] = kept.get(key, True) and doubtful
+
+    def note_reboot_move(self, source, target):
+        if len(self.reboot_moves) < MAX_SCRIPT_STARTS and (source, target) not in self.reboot_moves:
+            self.reboot_moves.append((source, target))
 
     def scheduled_version(self, launch):
         """A registration projects the current version forward only while that path still holds it."""
@@ -406,7 +488,8 @@ class Win32IO:
         service = key[0] == "service"
         if verb == "start":
             run = "uncertain" if key in self.uncertain_registrations else "started"
-            return tuple((line, run, service, (), folder) for line, folder in saved[1]) if saved and saved[2] else ()
+            return tuple((self.hosted_service(key[1], line) if service else line, run, service, (), folder)
+                         for line, folder in saved[1]) if saved and saved[2] else ()
         if verb == "delete":
             if certain:
                 self._clear_registration(key)
@@ -439,6 +522,14 @@ class Win32IO:
                 self.uncertain_registrations.add(key)
         return tuple((line, "scheduled", service, registration, folder) for line, folder in commands) if enabled is True else ()
 
+    def hosted_service(self, name, command):
+        """A service that runs inside svchost is a DLL, so give the command that calls the same function of it."""
+        if _stem((split_command_line(command) or ("",))[0]) != "svchost":
+            return command
+        parameters = rf"hklm\system\currentcontrolset\services\{name}\parameters"
+        path = self.potential_starts.get((parameters, "servicedll"))
+        return f'rundll32.exe "{path}",{self.service_mains.get(parameters, "ServiceMain")}' if path else command
+
     @staticmethod
     def service_startup(value):
         return {"manual": "manual", "demand": "manual", "3": "manual", "disabled": False, "4": False}.get(value.casefold(), True)
@@ -455,7 +546,15 @@ class Win32IO:
     def registry_actions(self, key, verb, name, value, certain, all_values=False, recursive=True):
         if not (key := self.registry_path(key)):
             return ()
+        name = name.casefold()
         if verb == "delete" and all_values:
+            if certain:
+                for identity in tuple(self.potential_starts):
+                    path = identity[0]
+                    if path == key or recursive and path.startswith(key + "\\"):
+                        del self.potential_starts[identity]
+                if PENDING_MOVES == key or recursive and PENDING_MOVES.startswith(key + "\\"):
+                    self.reboot_moves.clear()
             for identity in self.registrations.keys() | self.conditional_registrations.keys():
                 path = identity[1] if identity[0] == "run" else (
                     rf"hklm\system\currentcontrolset\services\{identity[1]}" if identity[0] == "service" else "")
@@ -472,11 +571,35 @@ class Win32IO:
                 return self.registration_actions(identity, "update" if known else "create", None if known else (), certain,
                                                  enabled=self.service_startup(value))
             return ()
-        if not re.fullmatch(r"hk(?:cu|lm)\\software\\(?:wow6432node\\)?microsoft\\windows\\currentversion\\"
-                            r"(?:policies\\explorer\\)?run(?:once)?", key):
+        if key == PENDING_MOVES and name == "pendingfilerenameoperations":
+            if certain:
+                self.reboot_moves.clear()
+                if verb != "delete":
+                    paths = value[:8191].split(" | ", 2 * MAX_SCRIPT_STARTS)
+                    for source, target in zip(paths[::2], (*paths[1::2], "")):
+                        if source:
+                            self.note_reboot_move(source.removeprefix("\\??\\"), target.removeprefix("!").removeprefix("\\??\\"))
             return ()
-        commands = ((value, ""),) if value else ()
-        return self.registration_actions(("run", key, name.casefold()), verb, commands, certain, force=True)
+        if name == "servicemain" and certain and verb != "delete" and len(self.service_mains) < MAX_SCRIPT_STARTS:
+            self.service_mains[key] = value[:256]
+        kind, listed = registry_start(key, name)
+        if kind == "potential":
+            if certain:
+                identity = key, name
+                if verb == "delete" or not value:
+                    self.potential_starts.pop(identity, None)
+                elif identity in self.potential_starts or len(self.potential_starts) < MAX_SCRIPT_STARTS:
+                    self.potential_starts[identity] = value[:1024]
+            return ()
+        if kind != "command":
+            return ()
+        lines = re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', value[:1024]) if listed else (value,)
+        commands = tuple((line.strip(), "") for line in lines[:16] if line.strip())
+        identity = "run", key, name
+        actions = self.registration_actions(identity, verb, commands, certain, force=True)
+        if actions and any(part in key for part in ("\\runservices", "\\active setup\\", "\\control panel\\desktop")):
+            self.uncertain_registrations.add(identity)
+        return actions
 
     def scheduled_actions(self, part, certain=True, read=None):
         """Resolve local task, service and Run-key operations."""
@@ -484,7 +607,7 @@ class Win32IO:
         program = _stem(program)
         if program in ("powershell", "pwsh"):
             return self._powershell_registration(part.split(None, 1)[1], certain) if args else None
-        if program not in ("schtasks", "sc", "reg", "net", "net1"):
+        if program not in ("schtasks", "sc", "reg", "regedit", "net", "net1"):
             return None
         if not args:
             return ()
@@ -492,6 +615,24 @@ class Win32IO:
         if program.startswith("net"):
             return self.registration_actions(("service", args[1].casefold()), verb, None, certain) if verb == "start" and args[1:] else ()
         options = {flag.casefold(): value for flag, value in zip(args[1:], [*args[2:], ""]) if flag.startswith("/")}
+        if program == "regedit" or program == "reg" and verb == "import":
+            path = args[1] if len(args) == 2 and (program == "reg" or verb == "/s") else ""
+            if path:
+                data = read(path) if read else (self.created(path) or {}).get("data")
+                if data is not None and len(data) <= MAX_SCRIPT:
+                    actions = []
+                    for key, op, name, value, all_values in islice(registry_file(_script_string(data)), MAX_SCRIPT_STEPS):
+                        if certain and len(self.registry_imports) < MAX_SCRIPT_STARTS:
+                            record = {"key": key, "source": path, "operation": "delete key" if all_values else op}
+                            if not all_values:
+                                record["name"] = name
+                                if op == "create":
+                                    record["value"] = value[:1024]
+                            self.registry_imports.append(record)
+                        actions.extend(self.registry_actions(key, op, name, value, certain, all_values=all_values))
+                    return tuple(actions)
+                self.note_unfollowed(part, "")
+            return ()
         if program == "reg":
             if len(args) < 2 or verb not in ("add", "delete"):
                 return ()
@@ -594,7 +735,7 @@ class Win32IO:
         return None
 
     def note_started(self, command, service=False, application="", cwd="", run="started", mapped_dll=False, environment=None,
-                     context=None, child_pid=0, registration=(), conditional=False, final=False):
+                     context=None, child_pid=0, registration=(), conditional=False, final=False, how="", shell=False, image=None):
         """Resolve each command from the parent folder and record the folder its child will inherit."""
         initial_registration = registration
         def matches(part, folder):
@@ -603,9 +744,16 @@ class Win32IO:
             calls = ()
             if invocation:
                 target, calls = invocation
-                resolved = shell_path(expand(target), folder)
+                target = re.sub(r"%[\w()]+%", lambda match: expand(match[0]), target)
+                if ntpath.basename(target) and not ntpath.splitext(target)[1]:
+                    target += ".dll"
+                resolved = shell_path(target, folder)
                 if resolved:
-                    item = None if self.path_removed(resolved) else self.process_file(resolved)
+                    roots = (folder,)
+                    if not ntpath.dirname(target):
+                        roots = (SYSTEM_DIR, WINDOWS_DIR, folder, *expand("%PATH%")[:8191].split(";", 32))
+                    item = next((item for root in roots if root and not self.path_removed(target, root)
+                                 and (item := self.process_file(target, root))), None)
                     found = (item,) if item else ()
                 else:  # A file on another computer is none of these.
                     found = () if target.startswith("\\\\") else [
@@ -701,14 +849,7 @@ class Win32IO:
                         and (item["path"].casefold().endswith(PROGRAMS) or item["data"][:2] == b"MZ"))
             return [item for name, item in programs if name in folded and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", folded)]
 
-        def not_followed(line, folder, source=()):
-            entry = line[:1024], folder or ""
-            if len(self.unresolved_launches) < MAX_SCRIPT_STEPS and entry not in self.unresolved_launches:
-                self.unresolved_launches.append(entry)
-            if entry in self.unresolved_launches:
-                origins = self.unresolved_registrations.setdefault(entry, set())
-                if len(origins) < MAX_SCRIPT_STEPS:
-                    origins.add(source)
+        not_followed = self.note_unfollowed
 
         def unfollowed(part, text, folder, registration=()):
             """The files that a script's start may run although it names none that the model has."""
@@ -724,7 +865,7 @@ class Win32IO:
                 if registration and not world.active:
                     not_followed(part, folder, registration)
                 return ()
-            if (invocation or target.casefold().endswith(PROGRAMS) or ntpath.dirname(target)
+            if (invocation or target.casefold().endswith(PROGRAMS + ASSOCIATED) or ntpath.dirname(target)
                     or any(not directory and state in (None, "changed") and started_as(part, path, folder)
                            for (path, directory), state in world.files.items())):
                 not_followed(part, folder, registration)
@@ -792,6 +933,8 @@ class Win32IO:
                     if not world.within(self.script_steps > 0):
                         break
                     self.script_steps -= 1
+                    if powershell and not command.startswith("powershell sc "):  # There, sc writes a file.
+                        world.note_tool(command.removeprefix("powershell "), doubtful)
                     actions = (((command, doubtful, current),) if powershell
                                else command_contexts(command, world, current, doubtful=doubtful))
                     for part, conditional, child_dir in actions:
@@ -799,7 +942,11 @@ class Win32IO:
                 if world.cuts != cuts:
                     not_followed(f"{ntpath.basename(item['path'])} was not read to its end", folder, registration)
 
-        world = World(expand, exists, glob, directory, read, write, tree, may_write)
+        def shortcut_runs(command, folder, doubtful, registration):
+            for part, uncertain, current in command_contexts(command, world, folder, doubtful=doubtful):
+                yield from actions_for(part, current, uncertain, current, parent_registration=registration)
+
+        world = World(expand, exists, glob, directory, read, write, tree, may_write, self.note_script)
         world.files.update(self.script_unknown)
         world.active = run != "scheduled"
         if final:
@@ -808,9 +955,13 @@ class Win32IO:
         cwd = self.full_path(cwd) if cwd else None if scheduled_registration and cwd is None else self.cwd
         if scheduled_registration and not final:
             self._remember_action(registration, command, cwd, service, environment, conditional)
-        lookup_cwd = cwd if scheduled_registration else self.cwd
-        exact, line = self.resolve_process(command, application, lookup_cwd) if lookup_cwd is not None else (None, command)
-        if exact and not self.path_removed(exact["path"]):  # The application name takes precedence over argv[0].
+        lookup_cwd = cwd if scheduled_registration or shell else self.cwd
+        search_cwd = lookup_cwd if scheduled_registration or shell else None
+        if image is not None:
+            exact, line = image, command
+        else:
+            exact, line = self.resolve_process(command, application, search_cwd) if lookup_cwd is not None else (None, command)
+        if exact and (image is not None or not self.path_removed(exact["path"])):
             found = [(exact, line or f'"{exact["path"]}"', run, False, (), conditional, cwd, ())]
         else:
             shown = with_program(application, command)
@@ -848,8 +999,30 @@ class Win32IO:
             scheduled = kind == "scheduled"
             if kind == "scheduled" and item["path"].lower().endswith(".sys"):
                 continue  # Ordinary programs install drivers too, and those are no programs of their own.
+            extension = ntpath.splitext(item["path"])[1].casefold()
+            if extension in ASSOCIATED and not (calls or mapped_dll) and (shell or self.needs_association(item)):
+                link = shortcut_target(item["path"], item["data"]) if extension in SHORTCUTS else None
+                if (not link or len(steps) >= MAX_WAYS or not world.within(self.script_steps > 0)
+                        or world.state(item["path"]) is not True):
+                    not_followed(line, target_dir, registration)
+                    continue
+                self.script_steps -= 1
+                target, arguments, working = (re.sub(r"%[\w()]+%", lambda m: expand(m[0]), value) for value in link)
+                folder = shell_path(working, target_dir) if working else target_dir
+                path = shell_path(target, ntpath.dirname(item["path"]))
+                if path is None or folder is None or world.state(folder, directory(folder), directory=True) is not True:
+                    not_followed(line, target_dir, registration)
+                    continue
+                command = (f'"{path}" ' + arguments).rstrip()
+                version = self._remember_file(item)
+                if not version:
+                    not_followed(line, target_dir, registration)
+                    continue
+                steps.append((shortcut_runs(command, folder, doubtful, registration), kind, service or as_service,
+                              (*sources, (item["path"], version)), registration))
+                continue
             runnable = self._runnable(item, bool(calls or mapped_dll))
-            state = world.state(item["path"])
+            state = True if item is image else world.state(item["path"])
             if not runnable or state == "changed":
                 not_followed(line, target_dir, registration)
             if state == "changed":
@@ -863,21 +1036,31 @@ class Win32IO:
             if self.launch_state_bytes + len(snapshot) > MAX_LAUNCH_STATE:
                 snapshot, changes, named_changes = "", "", ""
             program_digest = ""
-            if item is not self.own_file:
+            owner = item.get("launch_owner", item)
+            if owner is not self.own_file:
                 program_digest = self._remember_file(item) or sha256(item["data"]).hexdigest()
             files = self._files_at_launch(item, world)
             empty = tuple(islice((file["path"] for file in reversed(self.disk.values())
                                   if not file["data"] and world.state(file["path"]) is True), MAX_EMPTY_FILES))
+            mechanism = {"task": "Scheduled task", "service": "Service", "startup": "Startup folder",
+                         "task-file": "Task file"}
+            source = ((f"Registry {registration[1]} ({registration[2] or 'Default'})" if registration[0] == "run"
+                       else mechanism.get(registration[0], registration[0])) if registration else how or ("Service" if service else ""))
+            if sources:
+                source = " via ".join(filter(None, (source, *(path for path, _ in sources))))
+            if calls:
+                runner = "rundll32" if calls[0][0] == "rundll32" else "regsvr32"
+                source = " via ".join(filter(None, (source, runner)))
             launch = Launch(item["path"], line, target_dir or "", kind, service or as_service,
                             order=self.launch_count, empty_files=empty, dll_calls=calls, mapped_dll=mapped_dll, context=snapshot, changes=changes,
                             program_digest=program_digest, files=files, named_changes=named_changes,
                             tick=self.clock(), sleeps=self.sleeps, child_pid=child_pid, disk_captured=True, uncertain=doubtful,
-                            registration=registration)
+                            registration=registration, how=source)
             if not doubtful and kind == "started" and len(self.restarts) < MAX_RESTARTS and self.is_sample(item["data"]):
                 self.restarts[launch] = bytes(item["data"])
-            if item is self.own_file:
+            if owner is self.own_file:
                 continue
-            launches = item.setdefault("launches", [])
+            launches = owner.setdefault("launches", [])
             for prior in launches[:]:
                 if not self.registration_live(prior.registration):
                     launches.remove(prior)
@@ -901,8 +1084,7 @@ class Win32IO:
             if runnable and not (calls or mapped_dll) and item["path"].casefold().endswith(SCRIPTS):
                 if self.script_steps:
                     following = "scheduled" if scheduled else launch.run
-                    if scheduled:
-                        sources = (*sources, (launch.path, program_digest))
+                    sources = (*sources, (launch.path, program_digest))
                     steps.append((script_runs(item, line, doubtful, target_dir, following, registration), following, False, sources, registration))
                 else:
                     world.within(False)

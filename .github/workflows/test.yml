@@ -32,6 +32,8 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - run: python -B -m unittest discover -s tests -p "test_packers.py" -v
       - run: python -B -m unittest discover -s tests -p "test_system.py" -v
+      # Their Windows programs need the compiler, too.
+      - run: python -B -m unittest tests.test_com tests.test_desktop tests.test_executables tests.test_native tests.test_start tests.test_ui -v
   sandbox:
     runs-on: ubuntu-latest
     timeout-minutes: 10

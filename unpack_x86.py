@@ -12,10 +12,12 @@ from pathlib import Path
 import re
 import struct
 import time
+from types import GeneratorType
 
 import unpack_network
 import unpack_win32io
 from unpack_carve import STAND_IN_STAMP
+from unpack_cpu import ALL_PROCESSORS, PROCESSORS, REVISION, hook_cpu
 from unpack_desktop import Desktop, ENVIRONMENT, MAX_CLOCK_SCAN, REGISTRY
 from unpack_formats import FormatError
 from unpack_guest import ProcessModel, TURN_CALLS, TURN_INSTRUCTIONS
@@ -25,10 +27,13 @@ from unpack_native import NativeCalls
 from unpack_oep import EntryWatch, LARGE_DLLS, LARGE_IMAGE, PROLOGUE_X86, STARTUP_APIS, dll_export_calls, recover_run
 from unpack_resources import Resources
 from unpack_system import WindowsBasics
+from unpack_com import METHODS, TRAMPOLINES, TRAMPOLINE_SIZE, WindowsCOM
 from unpack_triage import start_calls
-from unpack_unicorn_ext import BackendLog, _align_up, _parse_import_dlls_32, _read_cstr, _read_wstr, clear_pending_exception, new_guest
+from unpack_unicorn_ext import BackendLog, _align_up, _parse_import_dlls_32, _read_cstr, _read_wstr
+from unpack_unicorn_ext import breakpoint_pc, clear_pending_exception, new_guest
 from unpack_waits import BREAKPOINT_CODE, BREAKPOINT_EXPORTS
 from unpack_wincrypt import CryptoApi
+from unpack_win32ui import Again, Windows
 
 PAGE = 0x1000
 DWORD = 0xFFFFFFFF
@@ -86,6 +91,8 @@ X64_EXPORTS = re.compile(
 def is_exported(dll, name, x64):
     """Whether a program finds this function in a DLL. Anything goes in a DLL that the table does not cover."""
     table = api_table()
+    if x64 and name.startswith("ZwReservedSyscall"):  # The stand-in ntdll exports these to keep its numbering.
+        return True
     if name.startswith("__ord_") or not (dll.lower() in table or dll in table or dll.lower().startswith(API_SETS)):
         return bool(name)
     # Which of the DLLs has it is not checked, because many pass functions on to another one.
@@ -111,27 +118,24 @@ def argument_count(dll, name):
 
 # APIs whose fixed answer is what an idle Windows desktop would return.
 FIXED_RESULTS = {
-    "GetForegroundWindow": 0x10010, "GetDesktopWindow": 0x10000, "GetActiveWindow": 0, "GetLastActivePopup": 0,
-    "GetWindow": 0,
     "SetErrorMode": 0,
     "GetErrorMode": 0,
     "OutputDebugStringA": 0, "OutputDebugStringW": 0, "GetCurrentProcess": DWORD, "GetCurrentThread": 0xFFFFFFFE,
     "SetThreadPriority": 1, "GetThreadPriority": 0, "SetPriorityClass": 1, "GetPriorityClass": 0x20,
     "HeapFree": 1, "HeapDestroy": 1, "HeapValidate": 1, "HeapSetInformation": 1, "VirtualLock": 1,
     "VirtualUnlock": 1, "FreeLibrary": 1, "FreeResource": 0, "DebugActiveProcess": 0, "WaitForDebugEvent": 0,
-    "SetHandleCount": 32, "SetConsoleCtrlHandler": 1, "BlockInput": 1, "GetKeyState": 0,
-    "ReleaseMutex": 1, "TranslateMessage": 0, "TranslateAcceleratorA": 0, "TranslateAcceleratorW": 0, "IsDialogMessageA": 0,
-    "IsDialogMessageW": 0, "WerGetFlags": 0, "WerSetFlags": 0, "IsDBCSLeadByte": 0, "IsDBCSLeadByteEx": 0,
-    "IsProcessorFeaturePresent": 1, "FreeEnvironmentStringsA": 1, "FreeEnvironmentStringsW": 1,
-    "MessageBeep": 1, "InitCommonControls": 0, "InitCommonControlsEx": 1, "CoInitialize": 0, "CoInitializeEx": 1,
-    "OleInitialize": 0, "OpenMutexA": 0, "OpenMutexW": 0, "OpenEventA": 0, "OpenFileMappingA": 0, "OpenFileMappingW": 0,
+    "SetHandleCount": 32, "SetConsoleCtrlHandler": 1, "BlockInput": 1,
+    "ReleaseMutex": 1, "WerGetFlags": 0, "WerSetFlags": 0, "IsDBCSLeadByte": 0, "IsDBCSLeadByteEx": 0,
+    "FreeEnvironmentStringsA": 1, "FreeEnvironmentStringsW": 1,
+    "MessageBeep": 1, "InitCommonControls": 0, "InitCommonControlsEx": 1,
+    "OpenMutexA": 0, "OpenMutexW": 0, "OpenEventA": 0, "OpenFileMappingA": 0, "OpenFileMappingW": 0,
     "RtlFreeHeap": 1, "WaitForInputIdle": 0, "RtlAdjustPrivilege": 0,
     "TlsFree": 1, "SetStdHandle": 1, "FlushFileBuffers": 1, "AreFileApisANSI": 1, "UnhandledExceptionFilter": 1,
-    "SetFileAttributesA": 1, "SetFileAttributesW": 1, "SetFileTime": 1, "SetHandleInformation": 1,
-    "AdjustTokenPrivileges": 1, "GetCurrentProcessorNumber": 0, "CoUninitialize": 0, "OleUninitialize": 0,
+    "SetFileAttributesA": 1, "SetFileAttributesW": 1, "SetFileTime": 1,
+    "AdjustTokenPrivileges": 1, "GetCurrentProcessorNumber": 0,
     "IsValidSid": 1, "CloseServiceHandle": 1,
     "IsValidLocale": 1, "Wow64DisableWow64FsRedirection": 1, "Wow64RevertWow64FsRedirection": 1,
-    "CoInitializeSecurity": 0, "SetProcessAffinityMask": 1, "SetThreadAffinityMask": 0xFF, "IsThreadAFiber": 0,
+    "SetProcessAffinityMask": 1, "SetThreadAffinityMask": ALL_PROCESSORS, "IsThreadAFiber": 0,
     "InitializeSRWLock": 0, "AcquireSRWLockExclusive": 0, "AcquireSRWLockShared": 0, "ReleaseSRWLockExclusive": 0,
     "ReleaseSRWLockShared": 0, "TryAcquireSRWLockExclusive": 1, "TryAcquireSRWLockShared": 1,
     "InitializeConditionVariable": 0, "WakeConditionVariable": 0, "WakeAllConditionVariable": 0,
@@ -151,7 +155,14 @@ SCOPES = bytes.fromhex(
     "430c837e040075df55538b4e088d6b10ffd15b5debd15e5bc9c3e80000000058ffa007000000")
 SCOPE_EXPORTS = {"_except_handler3": 0, "_except_handler4_common": 0x19, "_local_unwind2": 0x3B, "_local_unwind4": 0x53,
                  "_global_unwind2": 0x75}
+MAX_NESTED_CALLS = 64  # Guest code that a model called, which called a model that calls guest code.
 CORE_DLLS = ("ntdll.dll", "kernel32.dll", "KERNELBASE.dll", "user32.dll", "advapi32.dll")
+WOW64_GROUPS = {  # High word of the service number in ntdll 10.0.19041.3636 (SysWOW64).
+    0x04: 13, 0x06: 26, 0x07: 27, 0x08: 26, 0x0A: 12, 0x0E: 7, 0x0F: 3, 0x20: 7,
+    0x2C: 7, 0x31: 5, 0x34: 6, 0x39: 27, 0x46: 1, 0x4F: 8, 0x52: 7, 0x53: 7, 0x5A: 24, 0x5B: 29,
+    0x61: 7, 0x6F: 3, 0x71: 4, 0xCE: 8, 0xE9: 12, 0xF4: 25, 0x13E: 7, 0x142: 5, 0x151: 4, 0x173: 8,
+    0x17A: 7, 0x17B: 12, 0x17D: 3, 0x18E: 10, 0x1B6: 4, 0x1B8: 19, 0x1BD: 3, 0x1BE: 7, 0x1C2: 2,
+}
 
 
 class _Mapped:
@@ -229,11 +240,14 @@ class Module:
     def _bind(self, export, slot):
         address = self.base + PAGE + slot * self.SLOT
         self.exports[export] = address
-        self.box.export_code(address, export)
+        self.box.export_code(address, self.name, export)
         self.box.api_at[address] = (self.name, export)
 
     def __getitem__(self, key):
         return getattr(self, key)  # unpack_win32io reads modules of both emulators.
+
+    def __contains__(self, key):
+        return hasattr(self, key)
 
     def resolve(self, export):
         if export not in self.exports:
@@ -244,9 +258,11 @@ class Module:
         return self.exports[export]
 
 
-class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, SystemText, Decoders, Resources, DroppedFiles, VirtualMemory, ProcessModel):
+class Sandbox32(NativeCalls, Windows, Desktop, WindowsCOM, WindowsBasics, EntryWatch, CRuntime, SystemText, Decoders, Resources,
+                DroppedFiles, VirtualMemory, ProcessModel):
     USER_END = HIGHEST
     PTR, PROLOGUE = 4, PROLOGUE_X86
+    ldr_count = 0
     CURRENT_THREAD = 0xFFFFFFFE
     NO_WINDOW = 0
     ENVIRONMENT = {**ENVIRONMENT, "PROCESSOR_ARCHITECTURE": "x86", "PROCESSOR_ARCHITEW6432": "AMD64",
@@ -278,7 +294,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.anti_checks = []
         self.unmodeled = {}
         self.api_calls = 0
-        self.tick = 1482000
+        self.tick = 13247519  # Milliseconds since the start of Windows, a working morning.
         self.next_handle = 0x100
         self.stopped = False
         self.model_errors = {}
@@ -288,12 +304,14 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.dispatches = []
         self.exceptions = 0
         self.debug_registers, self.breakpoints, self.stepped_over = (0,) * 6, [], None
-        self.vectored = []
+        self.vectored, self.continuing = [], []
         self.top_filter = 0
         self._init_desktop()
         self._init_basics()
+        self._init_com()
         self._init_runtime()
         self._init_resources()
+        self._init_ui()
         self.tracing = None
         self._layout()
         self._load_image()
@@ -375,9 +393,15 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
     def table_for(self, name):
         return api_table().get(name) or api_table().get(name.lower()) or {}
 
-    def export_code(self, address, export):
+    def export_code(self, address, dll, export):
         """Give the few exports that are data, or that call back into the program, real contents."""
-        if export in ("_initterm", "_initterm_e"):
+        ssn = self.service_numbers.get(export[2:]) if dll.lower() == "ntdll.dll" and export[:2] in ("Nt", "Zw") else None
+        if ssn is not None:
+            count = argument_count(dll, export)
+            tail = b"\xc2" + struct.pack("<H", count * 4) if count else b"\xc3"
+            stub = b"\xb8" + struct.pack("<I", ssn) + b"\xba" + struct.pack("<I", self.wow64_gate) + b"\xff\xd2" + tail
+            self.mu.mem_write(address, stub.ljust(Module.SLOT, b"\x90"))
+        elif export in ("_initterm", "_initterm_e"):
             self.mu.mem_write(address, b"\xe9" + struct.pack("<i", self.INITTERM_VA - address - 5))
         elif export in SCOPE_EXPORTS:
             self.mu.mem_write(address, b"\xe9" + struct.pack("<i", self.SCOPES_VA + SCOPE_EXPORTS[export] - address - 5))
@@ -393,6 +417,12 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             self._w32(address, self.crt_pctype_func(None))
 
     def _system(self, export_names):
+        from unpack_unicorn import WIN10_19045_SSNS
+
+        self.service_numbers = {name: number | WOW64_GROUPS.get(number, 0) << 16 for name, number in WIN10_19045_SSNS.items()}
+        self.service_names = {number: "Nt" + name for name, number in self.service_numbers.items()}
+        self.wow64_gate = self.PARAMS + 0x7300
+        self.mu.mem_write(self.wow64_gate, b"\xc3")
         mu = self.mu
         self.command_line = self.start.command
         self.INITTERM_VA = self.PARAMS + 0x6000
@@ -418,12 +448,10 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         kernel.next_slot += 4
         self.seh_return = self.exit_stub + 0x10
         self.filter_return = self.exit_stub + 0x20
-        mu.mem_write(self.exit_stub, b"\x90" * 0x30)
+        self.call_return = self.exit_stub + 0x30  # Where guest code that a model has called comes back.
+        mu.mem_write(self.exit_stub, b"\x90" * 0x40)
 
         mu.mem_write(self.heap_base + 0x40, struct.pack("<II", 2, 0))
-        self._w32(self.KUSER + 4, 0x0FA00000)
-        mu.mem_write(self.KUSER + 0x260, struct.pack("<I", unpack_win32io.OS_VERSION[2]))
-        mu.mem_write(self.KUSER + 0x26C, struct.pack("<II", *unpack_win32io.OS_VERSION[:2]))
         final_handler = self.final_handler = self.modules["ntdll.dll"].resolve("_except_handler4_common")
         registration = self.stack_top - 0x20
         self._w32(registration, DWORD, final_handler)
@@ -431,8 +459,9 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self._w32(self.TEB + 0x18, self.TEB)
         self._w32(self.TEB + 0x20, unpack_win32io.PROCESS_ID, unpack_win32io.THREAD_ID)
         self._w32(self.TEB + 0x30, self.PEB)
+        self._w32(self.TEB + 0xC0, self.wow64_gate)
         self._w32(self.PEB + 0x08, self.base, self.LDR, self.PARAMS, 0, self.heap_base)
-        self._w32(self.PEB + 0x64, 8, 0)  # NumberOfProcessors, NtGlobalFlag
+        self._w32(self.PEB + 0x64, PROCESSORS, 0)  # NumberOfProcessors, NtGlobalFlag
         self._w32(self.PEB + 0x90, self.heap_base)
         mu.mem_write(self.PEB + 0xA4, struct.pack("<IIHHI", *unpack_win32io.OS_VERSION, 0, 2))
         mu.mem_write(self.TEB64 + 0x30, struct.pack("<Q", self.TEB64))
@@ -447,38 +476,48 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
 
     def _module_list(self):
         """PEB_LDR_DATA with the three module lists, so stubs can locate DLLs without GetModuleHandle."""
-        entries = [(self.base, self.pe.entry_rva + self.base, self.size, self.filename)]
-        entries += [(m.base, 0, m.size, m.name) for m in self.modules.values()]
-        heads = [self.LDR + 0x0C, self.LDR + 0x14, self.LDR + 0x1C]
-        nodes = []
-        cursor = self.LDR + 0x40
-        for base, entry, size, name in entries[:48]:
-            text = cursor + 0x60
-            if base == self.base:
-                full = self.start.program
-            else:
-                full = unpack_win32io.SYSTEM_DIR + "\\" + name
-            full = full[:90]
-            self._w32(cursor + 0x18, base, entry, size)
-            full_name = self._unicode(text, full)
-            tail = full.rsplit("\\", 1)[-1]
-            offset = (len(full) - len(tail)) * 2
-            base_name = struct.pack("<HHI", len(tail) * 2, len(tail) * 2 + 2, text + offset)
-            self.mu.mem_write(cursor + 0x24, full_name + base_name)
-            nodes.append(cursor)
-            cursor += 0x120
         self._w32(self.LDR, 0x30, 1)
-        for index, head in enumerate(heads):
-            chain = nodes if index < 2 else nodes[1:]  # The program itself is not in the initialization list.
-            links = [head] + [node + index * 8 for node in chain]
-            for position, link in enumerate(links):
-                self._w32(link, links[(position + 1) % len(links)], links[position - 1])
+        for head in (self.LDR + 0x0C, self.LDR + 0x14, self.LDR + 0x1C):
+            self._w32(head, head, head)
+        self.ldr_count = 0
+        self._ldr_add(self.base, self.pe.entry_rva + self.base, self.size, self.filename)
+        for module in list(self.modules.values()):
+            self._ldr_add(module.base, 0, module.size, module.name)
+
+    def _ldr_add(self, base, entry, size, name):
+        """Link one module at the end of the lists, so what the program changed in them stays."""
+        if self.ldr_count >= 48:
+            return
+        cursor = self.LDR + 0x40 + 0x120 * self.ldr_count
+        self.ldr_count += 1
+        text = cursor + 0x60
+        full = (self.start.program if base == self.base else unpack_win32io.SYSTEM_DIR + "\\" + name)[:90]
+        self._w32(cursor + 0x18, base, entry, size)
+        full_name = self._unicode(text, full)
+        tail = full.rsplit("\\", 1)[-1]
+        offset = (len(full) - len(tail)) * 2
+        base_name = struct.pack("<HHI", len(tail) * 2, len(tail) * 2 + 2, text + offset)
+        self.mu.mem_write(cursor + 0x24, full_name + base_name)
+        for index, head in enumerate((self.LDR + 0x0C, self.LDR + 0x14, self.LDR + 0x1C)):
+            if index == 2 and base == self.base:
+                continue  # The program itself is not in the initialization list.
+            link, last = cursor + index * 8, self._u32(head + 4)
+            try:
+                self._w32(last, link)
+            except self.uc.UcError:
+                continue  # The program broke this list.
+            self._w32(link, head, last)
+            self._w32(head + 4, link)
 
     def _load_module(self, name, names=()):
         key = name.lower()
         if key not in self.modules:
-            exports = set(self.table_for(name)) | {n for n in names if not n.startswith("__ord_")}
+            exports = {n for n in set(self.table_for(name)) | set(names)
+                       if not n.startswith("__ord_") and is_exported(name, n, False)}
             self.modules[key] = Module(self, name, exports, self.ordinals)
+            if self.ldr_count:
+                module = self.modules[key]
+                self._ldr_add(module.base, 0, module.size, module.name)
         return self.modules[key]
 
     def _bind_imports(self):
@@ -495,9 +534,10 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.entry = self.base + self.pe.entry_rva
         low, high = 0x74000000, 0x7EFD0000
         mu.hook_add(uc.UC_HOOK_CODE, self._on_system_code, begin=low, end=high)
+        mu.hook_add(uc.UC_HOOK_CODE, self._on_system_code, begin=self.wow64_gate, end=self.wow64_gate)
         mu.hook_add(uc.UC_HOOK_INTR, self._on_interrupt)
         mu.hook_add(uc.UC_HOOK_MEM_INVALID, self._on_invalid)
-        mu.hook_add(uc.UC_HOOK_INSN, self._on_cpuid, None, 1, 0, self.x86.UC_X86_INS_CPUID)
+        hook_cpu(self)
         self.KEPT_REGISTERS = (self.x86.UC_X86_REG_EBP, self.x86.UC_X86_REG_EBX, self.x86.UC_X86_REG_EDI, self.x86.UC_X86_REG_ESI)
         self.CLOCK_REGISTERS = self.x86.UC_X86_REG_EAX, self.x86.UC_X86_REG_EDX, self.x86.UC_X86_REG_EIP
         self._watch_clock(self.base, self.initial)
@@ -519,21 +559,6 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         return ((module.base, module.size) for module in self.modules.values())
 
     # CPU events
-
-    def _on_cpuid(self, mu, user):
-        x86 = self.x86
-        leaf = mu.reg_read(x86.UC_X86_REG_EAX) & DWORD
-        if leaf == 0:
-            values = (0x16, 0x756E6547, 0x6C65746E, 0x49656E69)
-        elif leaf == 1:
-            values = (0x000906EC, 0x00100800, 0x7FFAFBBF & ~(1 << 31), 0xBFEBFBFF)
-        else:
-            if 0x40000000 <= leaf <= 0x400000FF:
-                self._check(f"CPUID:{leaf:#x}")
-            values = (0, 0, 0, 0)
-        for register, value in zip((x86.UC_X86_REG_EAX, x86.UC_X86_REG_EBX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX), values):
-            mu.reg_write(register, value)
-        return 1
 
     def _on_interrupt(self, mu, number, user):
         self.interrupt = number
@@ -661,7 +686,11 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         resume = result == 0 if state["kind"] == "frame" else result == DWORD
         if state["kind"] == "frame":
             self._w32(self.TEB, state["head"])
-        if resume:
+        if state["kind"] == "continue" or resume:
+            # Continue handlers see the context that the program goes on with, until one of them ends the search.
+            left = state.setdefault("continuing", list(self.continuing))
+            if left and not (state["kind"] == "continue" and resume):
+                return self._call_filter(state, "continue", left.pop(0))
             self.dispatches.pop()
             return self._load_context(state["context"], state)
         if state["kind"] == "top":
@@ -684,6 +713,15 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
 
     # Windows APIs
 
+    def _com_trampoline(self, name):
+        base = 0x73F00000
+        if not self.com_traps:
+            self.mu.mem_map(base, TRAMPOLINE_SIZE)
+            self.mu.mem_write(base, Module.STUB * len(TRAMPOLINES))
+            self.mu.hook_add(self.uc.UC_HOOK_CODE, self._on_system_code, begin=base, end=base + TRAMPOLINE_SIZE - 1)
+            self.com_traps.update((base + offset, ("COM", method)) for method, offset in TRAMPOLINES.items())
+        return base + TRAMPOLINES[name]
+
     def _on_system_code(self, mu, address, size, user):
         if address in (self.exit_stub, self.seh_return, self.filter_return):
             self.finished = address
@@ -693,25 +731,42 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             self.tracing.append(address)  # Exported variables such as _acmdln have no trap.
             mu.emu_stop()
             return
-        hit = self.api_at.get(address - Module.TRAP)
-        if hit is None or self._overwritten(address, 6):
-            return
-        if self.tracing is not None:
-            self.tracing.append(address - Module.TRAP)
-            mu.emu_stop()
+        if address == self.call_return:
+            self._resume_call()
             return
         x86 = self.x86
-        dll, name = hit[0], ordinal_name(*hit)
+        service = address == self.wow64_gate
+        if service:
+            esp = mu.reg_read(x86.UC_X86_REG_ESP)
+            name = self.service_names.get(mu.reg_read(x86.UC_X86_REG_EAX))
+            if name is None:
+                mu.reg_write(x86.UC_X86_REG_EAX, 0xC000001C)
+                mu.reg_write(x86.UC_X86_REG_ESP, esp + 4)
+                mu.reg_write(x86.UC_X86_REG_EIP, self._u32(esp))
+                return
+            dll = "ntdll.dll"
+            resume = self._u32(esp)
+            esp += 4
+        else:
+            hit = self.api_at.get(address - Module.TRAP) or self.com_traps.get(address - Module.TRAP)
+            if hit is None or self._overwritten(address, 6):
+                return
+            if self.tracing is not None:
+                self.tracing.append(address - Module.TRAP)
+                mu.emu_stop()
+                return
+            dll, name = hit[0], ordinal_name(*hit)
+            esp = mu.reg_read(x86.UC_X86_REG_ESP)
         self.api_calls += 1
-        esp = mu.reg_read(x86.UC_X86_REG_ESP)
-        count = argument_count(dll, name)
+        count = METHODS[name].slots32 if dll == "COM" else argument_count(dll, name)
         try:
             words = struct.unpack(f"<{max(count, 6) + 1}I", mu.mem_read(esp, 4 * (max(count, 6) + 1)))
         except self.uc.UcError:
             mu.emu_stop()
             return
         caller, args = words[0], list(words[1:])
-        self.after, self.frame = (caller, esp + 4 + count * 4), esp
+        self.after = (resume, esp) if service else (caller, esp + 4 + count * 4)
+        self.frame, self.api_site = esp, address
         try:
             self._count_call(name, caller, args[0])
             result = self._call(dll, name, args, caller)
@@ -731,9 +786,15 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             if name.startswith(("LoadLibrary", "GetModuleHandle")) and args[0]:
                 shown = repr(self._text(args[0], name.endswith("W"), 260))
             self.log.line(f"API32 #{self.api_calls}: {dll}!{name}({shown}) from {caller:#x} -> "
-                          f"{'transfer' if result is None else hex(result & DWORD)}")
+                          f"{hex(result & DWORD) if isinstance(result, int) else 'transfer'}")
         if name in STARTUP_APIS and self.candidates:
             self._started(name, caller)
+        if isinstance(result, GeneratorType):
+            self._drive(result, (caller, esp + 4 + count * 4, esp, address), None)
+            return
+        if isinstance(result, Again):
+            self._repeat_later(result, esp, address)
+            return
         if result is None or self.stopped:
             return
         self._show_error()
@@ -745,6 +806,8 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
             mu.emu_stop()
 
     def _call(self, dll, name, a, caller):
+        if dll == "COM":
+            return self._com_call(name, a)
         for model in (lambda: self.network.handle(dll, name, a, caller), lambda: self.crypto.handle(name, a)):
             result = model()
             if result is not None:
@@ -778,6 +841,57 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         if key in self.unmodeled or len(self.unmodeled) < 256:
             self.unmodeled[key] = self.unmodeled.get(key, 0) + 1
         return self._unknown_answer(dll, name)
+
+    # Models that call guest code are generators. site is (caller, stack after the call, stack at the call, entry).
+
+    def _repeat_later(self, again, esp, entry):
+        """Let the call run again, from its own entry with its own arguments, after a while."""
+        self.mu.reg_write(self.x86.UC_X86_REG_ESP, esp)
+        self.mu.reg_write(self.x86.UC_X86_REG_EIP, entry)
+        self._pause(self._new_wait(milliseconds=again.milliseconds))
+
+    def _drive(self, model, site, value):
+        caller, after, esp, entry = site
+        try:
+            routine, arguments = model.send(value)
+        except StopIteration as stop:
+            if isinstance(stop.value, Again):
+                self._repeat_later(stop.value, esp, entry)
+                return
+            result = stop.value or 0
+        except Exception as exc:
+            self._model_failed("callback model", exc)
+            result = 0
+        else:
+            frames = self._this_thread().setdefault("frames", [])
+            if len(frames) < MAX_NESTED_CALLS:
+                frames.append((model, site))
+                self.counted = self.counted or self._busy()
+                self._go(routine, esp - 16, [self.call_return, *arguments])  # The call's own arguments stay.
+                return
+            result = 0
+        self._show_error()
+        self.mu.reg_write(self.x86.UC_X86_REG_EAX, result & DWORD)
+        self.mu.reg_write(self.x86.UC_X86_REG_ESP, after)
+        self.mu.reg_write(self.x86.UC_X86_REG_EIP, caller)
+
+    def _resume_call(self):
+        """Guest code returned to a model. An exception may have skipped calls above this one."""
+        esp = self.mu.reg_read(self.x86.UC_X86_REG_ESP)
+        frames = self._this_thread().get("frames", [])
+        while frames:
+            model, site = frames.pop()
+            if 0 <= site[2] - 16 - esp <= 64:  # A cdecl routine leaves its arguments.
+                self.frame, self.api_site, self.after = site[2], site[3], (site[0], site[1])
+                self._drive(model, site, self.mu.reg_read(self.x86.UC_X86_REG_EAX))
+                return
+        self.mu.emu_stop()
+
+    def _call_key(self):
+        return self._tid(), self.frame
+
+    def _thread_ids(self):
+        return [thread["id"] for thread in self.threads if thread["state"] != "done"]
 
     # What the shared loader models need from an emulator
 
@@ -906,31 +1020,10 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         if self.dispatches:
             self._w32(self.TEB, self.dispatches.pop()["head"])
 
-    def api_GetSystemMetrics(self, a):
-        return {0: 1920, 1: 1080, 16: 1920, 17: 1040, 19: 1, 43: 3, 78: 1920, 79: 1080, 80: 1}.get(a[0], 0)
-
-    def api_GetTickCount(self, a):
-        return self.tick
-
-    api_timeGetTime = api_GetTickCount
-
     def api_GetTickCount64(self, a):
-        self.mu.reg_write(self.x86.UC_X86_REG_EDX, 0)
-        return self.tick
-
-    def api_QueryPerformanceCounter(self, a):
-        self.mu.mem_write(a[0], struct.pack("<Q", self.tick * 10000))
-        return 1
-
-    def api_QueryPerformanceFrequency(self, a):
-        self.mu.mem_write(a[0], struct.pack("<Q", 10000000))
-        return 1
-
-    def api_CloseHandle(self, a):
-        self._close_pipe(a[0])
-        self._close_named_object(a[0])
-        known = self._close_file(a[0]) or 0x100 < a[0] <= self.next_handle and not a[0] & 3
-        return 1 if known else self.win32.fail(6)
+        value = super().api_GetTickCount64(a)
+        self.mu.reg_write(self.x86.UC_X86_REG_EDX, value >> 32)
+        return value
 
     def api_GetCommandLine(self, a, wide):
         address = self.PARAMS + 0xC00 + (0x800 if wide else 0)
@@ -950,6 +1043,20 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         return 1
 
     api_RtlRemoveVectoredExceptionHandler = api_RemoveVectoredExceptionHandler
+
+    def api_AddVectoredContinueHandler(self, a):
+        self.continuing.insert(0 if a[0] else len(self.continuing), a[1])
+        return a[1]
+
+    api_RtlAddVectoredContinueHandler = api_AddVectoredContinueHandler
+
+    def api_RemoveVectoredContinueHandler(self, a):
+        if a[0] not in self.continuing:
+            return 0
+        self.continuing.remove(a[0])
+        return 1
+
+    api_RtlRemoveVectoredContinueHandler = api_RemoveVectoredContinueHandler
 
     def api_SetUnhandledExceptionFilter(self, a):
         previous, self.top_filter = self.top_filter, a[0]
@@ -1040,10 +1147,14 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         return address
 
     def api_GetSystemInfo(self, a):
-        self.mu.mem_write(a[0], struct.pack("<IIIIIIIIHH", 0, 0x1000, 0x10000, 0x7FFEFFFF, 0xFF, 8, 586, 0x10000, 6, 0x9E0C))
+        self.mu.mem_write(a[0], struct.pack("<IIIIIIIIHH", 0, 0x1000, 0x10000, 0x7FFEFFFF, ALL_PROCESSORS, PROCESSORS, 586, 0x10000,
+                                                   6, REVISION))
         return 0
 
-    api_GetNativeSystemInfo = api_GetSystemInfo
+    def api_GetNativeSystemInfo(self, a):
+        self.mu.mem_write(a[0], struct.pack("<IIIIIIIIHH", 9, 0x1000, 0x10000, 0x7FFEFFFF, ALL_PROCESSORS, PROCESSORS, 8664, 0x10000,
+                                                   6, REVISION))
+        return 0
 
     # Running
 
@@ -1101,16 +1212,13 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         if self.interrupt is not None:
             number, self.interrupt = self.interrupt, None
             clear_pending_exception(mu, self.uc.UC_MODE_32)
-            if number == 3:
-                self._check("INT3")
-                # Unicorn stops after the instruction; Windows reports its first byte.
-                return self._raise(0x80000003, eip - 1, (0,), eip=eip - 1)
+            if number in (3, 0x2D):
+                self._check("INT3" if number == 3 else "INT 2D")
+                address = breakpoint_pc(mu, number, eip, x86.UC_X86_REG_EAX)
+                return self._raise(0x80000003, address, (0,), eip=address)
             if number == 1:
                 self._check("single step")
                 return self._raise(0x80000004, eip)
-            if number == 0x2D:
-                self._check("INT 2D")
-                return self._raise(0x80000003, eip, (0,), eip=eip)
             code = {0: 0xC0000094, 4: 0xC0000095, 5: 0xC000008C, 6: 0xC000001D, 13: 0xC0000096}.get(number)
             if code:
                 return self._raise(code, eip)
@@ -1132,7 +1240,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
                 running, self.turn_calls = self.current, self.api_calls
             self.counted = self._busy()
             try:
-                mu.emu_start(address, 0, timeout=max(1, int(remaining * 1_000_000)),
+                mu.emu_start(address, 0, timeout=max(20_000, int(remaining * 1_000_000)),
                              count=TURN_INSTRUCTIONS if self.counted else 0)
             except uc.UcError as exc:
                 if self.stopped:

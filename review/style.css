@@ -235,11 +235,12 @@ th { white-space:nowrap }
   .unit { display:inline }
 }
 .scroll:has(> .layers) { max-height:none }
-.layers td:first-child { width:55% }
+.layers td:first-child { width:36% }
 .layers td:last-child { white-space:nowrap }
 .layer-name { padding-left:calc(var(--depth) * 20px) }
 .layer-name strong { font-weight:600 }
 .found { display:block; font-size:13px }
+.layers .found::first-letter { text-transform:uppercase }
 @media(max-width:720px) {
   .layer-name { padding-left:calc(var(--depth) * 10px) }
 }

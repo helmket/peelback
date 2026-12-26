@@ -12,16 +12,18 @@ and the clock page behave the same in both. A host class provides guest memory, 
 
 import struct
 
+from unpack_cpu import CYCLES_PER_MS, PROCESSORS, PROCESSOR_FEATURES
+from unpack_triage import parse_tls_callbacks, tls_directory
 import unpack_win32io
-from unpack_triage import tls_directory
 
 DWORD = 0xFFFFFFFF
 WAIT_TIMEOUT, APC_RAN, WAIT_ABANDONED = 0x102, 0xC0, 0x80
 STATUS_CANCELLED = 0xC0000120
 CLOCK_PAGE = 0x7FFE0000  # KUSER_SHARED_DATA
-CYCLES_PER_MS = 2_600_000
-TICKS_PER_SECOND = 64
+QPC_FREQUENCY = 10_000_000
+TICK_MULTIPLIER = 1 << 24  # The model runs with a 1 ms tick.
 CALLS_PER_MS = 32
+QUIET_CALLS = 20_000  # So many calls in a row from places that called before mean that the program does nothing new.
 CLOCK_QUERIES = frozenset((
     "GetTickCount", "GetTickCount64", "timeGetTime", "QueryPerformanceCounter",
     "GetSystemTime", "GetLocalTime", "GetSystemTimeAsFileTime", "GetSystemTimePreciseAsFileTime",
@@ -36,6 +38,7 @@ CLOCK_HELPERS = frozenset((
 MAX_STATIC_TLS = 1 << 20
 MAX_NAMED_OBJECTS = 64
 MAX_UNBLOCKED = 64
+MAX_CALL_SITES = 1 << 16
 # Offsets in the TEB.
 TLS_POINTER, TLS_SLOTS, LAST_ERROR = {4: 0x2C, 8: 0x58}, {4: 0xE10, 8: 0x1480}, {4: 0x34, 8: 0x68}
 TEB_SLOTS = 64
@@ -45,8 +48,10 @@ BREAKPOINT_EXPORTS, BREAKPOINT_CODE = frozenset(("DebugBreak", "DbgBreakPoint"))
 
 class Waits:
     def _init_waits(self):
-        self.tsc = 0x1000000000
-        self.clock_calls = 0
+        self.tsc = self.tick * CYCLES_PER_MS
+        self.clock_calls = self.last_news = 0
+        self.call_sites = set()
+        self.handle_flags = {}
         self.tls_used, self.more_tls = 0, {}
         self.named_objects = {}
         self.unblocked = 0
@@ -57,6 +62,7 @@ class Waits:
         self.static_tls = (start, end - start, size) if first <= start <= end <= last and size <= 2 * MAX_STATIC_TLS else None
         if self.static_tls and first <= index <= last - 4 and self._u32(index):
             self._w32(index, 0)
+        self._init_clock_page()
 
     def _object(self, kind, **fields):
         handle = self._handle()
@@ -65,10 +71,18 @@ class Waits:
 
     def _advance(self, tick):
         if tick > self.tick:
-            self.tsc += (tick - self.tick) * CYCLES_PER_MS
+            self.tsc = max(self.tsc, tick * CYCLES_PER_MS)
             self.tick = tick
             self._show_time()
             self._fire_timers()
+
+    def _cpu_cycles(self, cycles):
+        self.tsc += cycles
+        if self.tsc >= (self.tick + 1) * CYCLES_PER_MS:
+            self._advance(self.tsc // CYCLES_PER_MS)
+
+    def _counter(self):
+        return self.tsc * (QPC_FREQUENCY // 1000) // CYCLES_PER_MS
 
     def _fire_timers(self):
         """Queue the completion routine of each timer that is due to the thread that set it."""
@@ -76,16 +90,21 @@ class Waits:
         for handle, (due, period, thread, call) in list(self.timer_calls.items()):
             if now < due:
                 continue
-            if call not in thread["apcs"]:
+            routine, (argument, _, _) = call
+            if not any(queued[0] == routine and list(queued[1][:1]) == [argument] for queued in thread["apcs"]):
                 thread["apcs"].append(call)
-            if period:
-                self.timer_calls[handle] = now + period, period, thread, call
+            if period:  # The routine gets the time of the signal that it answers, so the next call gets a later one.
+                date = unpack_win32io.FILETIME_BASE + (now + period) * 10000
+                self.timer_calls[handle] = now + period, period, thread, (routine, (argument, date & DWORD, date >> 32))
             else:
                 del self.timer_calls[handle]
 
     def _count_call(self, name, caller, first_arg):
         # Group calls so a burst of cheap APIs does not run timers ahead of guest work.
         self.clock_calls += 1
+        if (name, caller) not in self.call_sites and len(self.call_sites) < MAX_CALL_SITES:
+            self.call_sites.add((name, caller))
+            self.last_news = self.clock_calls
         if self.clock_calls >= self.next_measure:  # Small entries add up too. More of them are counted less often.
             self.next_measure = self.clock_calls + max(1024, self._measure_stores() // 16)
         elapsed = int(self.clock_calls % CALLS_PER_MS == 0)
@@ -103,13 +122,38 @@ class Waits:
         if elapsed:
             self._advance(self.tick + elapsed)
 
+    def _init_clock_page(self):
+        buf = bytearray(0x1000)
+        struct.pack_into("<I", buf, 4, TICK_MULTIPLIER)
+        struct.pack_into("<HH", buf, 0x2C, 0x14C, 0x8664)
+        root = unpack_win32io.WINDOWS_DIR.encode("utf-16le")
+        buf[0x30:0x30 + len(root)] = root
+        struct.pack_into("<I", buf, 0x244, 0x200000)  # Minimum large page.
+        major, minor, build = unpack_win32io.OS_VERSION
+        struct.pack_into("<IIBxHII", buf, 0x260, build, 1, 1, 9, major, minor)
+        for feature in PROCESSOR_FEATURES:
+            buf[0x274 + feature] = 1
+        struct.pack_into("<I", buf, 0x2D0, 0x100)
+        struct.pack_into("<I", buf, 0x2D8, 1)
+        struct.pack_into("<I", buf, 0x2E8, 0x3FD5F1)
+        struct.pack_into("<Q", buf, 0x300, QPC_FREQUENCY)
+        struct.pack_into("<H", buf, 0x36A, 8)
+        struct.pack_into("<IB", buf, 0x3C0, PROCESSORS, 1)
+        self.mu.mem_write(CLOCK_PAGE, bytes(buf))
+        self._show_time()
+
+    def api_IsProcessorFeaturePresent(self, a):
+        return int((a[0] & DWORD) in PROCESSOR_FEATURES)
+
     def _show_time(self):
         """Put the time where programs read it without a call."""
         elapsed = self.win32.clock() * 10000
         date = unpack_win32io.FILETIME_BASE + elapsed
         self.mu.mem_write(CLOCK_PAGE + 8, struct.pack("<6I", elapsed & DWORD, elapsed >> 32, elapsed >> 32,
                                                       date & DWORD, date >> 32, date >> 32))
-        self.mu.mem_write(CLOCK_PAGE + 0x320, struct.pack("<Q", self.win32.clock() * TICKS_PER_SECOND // 1000))
+        ticks = self.tick
+        self.mu.mem_write(CLOCK_PAGE + 0x320, struct.pack("<QI", ticks, ticks >> 32))
+        self.mu.mem_write(CLOCK_PAGE + 0x348, struct.pack("<QQ", elapsed, elapsed))
 
     def _free_range(self, size, start):
         """First 64 KiB aligned range at or above start that does not touch the image."""
@@ -131,6 +175,11 @@ class Waits:
         self.mu.mem_write(block, bytes(self.mu.mem_read(start, initialized)) + bytes(size - initialized))
         self._wp(pointers, block)
         self._wp(teb + TLS_POINTER[self.PTR], pointers)
+
+    def _thread_attach_calls(self):
+        """The program's TLS callbacks, which Windows also calls when a thread starts, before its routine."""
+        return [self.base + rva for rva in parse_tls_callbacks(self.data, self.pe)[:8]
+                if 0 < rva < self.size and any(self.mu.mem_read(self.base + rva, 16))]
 
     def _tls_slot(self, index):
         return self._teb() + TLS_SLOTS[self.PTR] + index * self.PTR
@@ -158,7 +207,7 @@ class Waits:
         """The tick a LARGE_INTEGER stands for: an interval when negative, or else a date."""
         value = struct.unpack("<q", self.mu.mem_read(pointer, 8))[0]
         now = self.win32.clock()
-        return now - value // 10000 if value < 0 else max(now, (value - unpack_win32io.FILETIME_BASE) // 10000)
+        return now - value // 10000 if value < 0 else max(now, (value - unpack_win32io.FILETIME_BASE + 9999) // 10000)
 
     def api_CreateEvent(self, a, wide):
         return self._named_object(a[3], wide, "event", manual=bool(a[1] & DWORD), signaled=bool(a[2] & DWORD))
@@ -246,7 +295,8 @@ class Waits:
         timer = item.setdefault("timer", a[0])
         self.timer_calls.pop(timer, None)
         if a[3]:
-            self.timer_calls[timer] = due, period, self._this_thread(), (a[3], (a[4], 0, 0))
+            date = unpack_win32io.FILETIME_BASE + due * 10000
+            self.timer_calls[timer] = due, period, self._this_thread(), (a[3], (a[4], date & DWORD, date >> 32))
             self._fire_timers()
         return 1
 
@@ -256,6 +306,7 @@ class Waits:
         item = self.objects.get(a[0], {})
         if item.get("kind") != "timer":
             return self.win32.fail(6)
+        item["signaled"] = self._signaled(a[0])
         item["due"] = None
         self.timer_calls.pop(item.get("timer"), None)
         return 1
@@ -482,8 +533,6 @@ class Waits:
         handles = wait["handles"]
         thread = self._this_thread() if thread is None else thread
         states = [self._signaled(handle, thread) for handle in handles]
-        if wait.get("inbox") and not any(states):
-            return len(handles)
         if states and (all(states) if wait["all"] else any(states)):
             result = 0 if wait["all"] else states.index(True)
             first = result
@@ -562,8 +611,7 @@ class Waits:
         """The milliseconds of a system call's time limit."""
         if not pointer:
             return DWORD
-        value = struct.unpack("<q", self.mu.mem_read(pointer, 8))[0]
-        return min(abs(value) // 10000, DWORD - 1)
+        return min(self._due(pointer) - self.tick, DWORD - 1)
 
     def nt_WaitForSingleObject(self, a):
         return self._wait([a[0]], False, self._interval(a[2]), alertable=a[1])
@@ -588,6 +636,19 @@ class Waits:
         self._pause(wait)  # Even a sleep of no time lets the other threads run.
         return 0
 
+    # Ping. The sandbox has no network, so no echo comes back and the call takes its whole time limit.
+
+    def api_IcmpCreateFile(self, a):
+        return self._object("icmp")
+
+    def api_IcmpSendEcho(self, a):
+        if self.objects.get(a[0], {}).get("kind") != "icmp":
+            return self.win32.fail(6)
+        return self._wait([], False, a[7], finish=lambda _: self.win32.fail(11010))
+
+    def api_IcmpCloseHandle(self, a):
+        return self.api_CloseHandle(a)
+
     def api_Sleep(self, a):
         return self._sleep(a[0])
 
@@ -595,9 +656,16 @@ class Waits:
         return self._sleep(a[0], a[1])
 
     def api_SwitchToThread(self, a):
-        return self.api_Sleep([0])
+        if not self._busy():
+            return 0
+        self._pause(self._new_wait(milliseconds=0, finish=lambda _: 1))
+        return 1
 
-    nt_YieldExecution = api_SwitchToThread
+    def nt_YieldExecution(self, a):
+        if not self._busy():
+            return 0x40000024  # STATUS_NO_YIELD_PERFORMED
+        self._pause(self._new_wait(milliseconds=0))
+        return 0
 
     def nt_DelayExecution(self, a):
         return self._sleep(self._interval(a[1]), a[0])

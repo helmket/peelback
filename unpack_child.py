@@ -142,7 +142,7 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
         if worth > most or worth == most and start not in ways:  # A later step of the same loader says more.
             best, most, chosen = result, worth, folder
         if worth == RUNNABLE and result[1] is None:
-            waiting = [way for way in waiting if way in ways]
+            waiting = [way for way in waiting if way in ways]  # A changed copy is a payload with a layer of its own.
         elif worth == RUNNABLE and details.get("oep_reason") is not None:
             # An unpacked program goes on as a layer of its own, which starts in all of these ways again.
             waiting.clear()

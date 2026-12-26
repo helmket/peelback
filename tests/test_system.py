@@ -18,6 +18,7 @@ from unpack_memory import Block
 from unpack_start import Launch, Start
 from unpack_system import WindowsBasics
 from unpack_unicorn_ext import carve_dynamic_payloads
+from unpack_win32io import FILETIME_BASE
 from unpack_x86 import SCOPES, Sandbox32
 
 HERE = Path(__file__).resolve().parent / "packers"
@@ -394,6 +395,10 @@ def _boxes():
 
 @unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
 class ModelTests(unittest.TestCase):
+    def date(self, box):
+        now = FILETIME_BASE + box.tick * 10000
+        return now & 0xFFFFFFFF, now >> 32
+
     def text(self, box, value):
         address = box._heap(2 * len(value) + 2)
         box._store_text(address, value, True)
@@ -545,7 +550,8 @@ class ModelTests(unittest.TestCase):
                 thread = box._this_thread()
                 self.assertEqual((thread["apcs"], box._wakes(wait)), ([], [box.tick + 50]))
                 box._advance(box.tick + 50)
-                self.assertEqual(thread["apcs"], [(0x1234, (7, 0, 0))])
+                calls = [(0x1234, (7, *self.date(box)))]  # The routine learns when the timer was due.
+                self.assertEqual(thread["apcs"], calls)
                 name = self.text(box, "timer")
                 first, second = (box.api_CreateWaitableTimer((0, 0, name), True) for _ in range(2))
                 box.api_SetWaitableTimer((first, due, 0, 0x1234, 8))
@@ -553,7 +559,7 @@ class ModelTests(unittest.TestCase):
                 box.api_SetWaitableTimer((second, due, 0, 0x1234, 9))
                 box._close_named_object(second)
                 box._advance(box.tick + 50)
-                self.assertEqual(thread["apcs"], [(0x1234, (argument, 0, 0)) for argument in (7, 9)])
+                self.assertEqual(thread["apcs"], [*calls, (0x1234, (9, *self.date(box)))])
 
     def test_cancelled_callbacks_do_not_run(self):
         for wide, box in _boxes():
@@ -789,6 +795,25 @@ class ModelTests(unittest.TestCase):
                 box.win32.registry_actions(services, "create", "Start", "4", True)
                 self.assertEqual(box.win32.registry_actions(services, "create", "ImagePath", path, True), ())
                 self.assertEqual(len(box.win32.registry_actions(services, "create", "Start", "2", True)), 1)
+
+    def test_a_service_inside_svchost_starts_its_dll(self):
+        path = "C:\\Work\\service.dll"
+        for wide, box in _boxes():
+            for start, run in ((2, "scheduled"), (3, "started")):
+                with self.subTest(wide=wide, start=start):
+                    name, command = f"app{start}", "%SystemRoot%\\system32\\svchost.exe -k netsvcs"
+                    data = bytearray(box.data)
+                    data[struct.unpack_from("<I", data, 0x3C)[0] + 23] |= 0x20
+                    box.win32.write(box.win32.open_created(path, 0x40000000, 2), bytes(data))
+                    service = box.api_CreateService((1, self.text(box, name), 0, 0, 0x20, start, 0, self.text(box, command)), True)
+                    key = f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{name}\\Parameters"
+                    box.win32.registry_actions(key, "create", "ServiceDll", path, True)
+                    box.win32.registry_actions(key, "create", "ServiceMain", "Begin", True)
+                    if start == 3:
+                        self.assertTrue(box.api_StartService((service, 0, 0), True))
+                    box.win32.resolve_scheduled_launches()
+                    launches = [(launch["run"], launch["path"], launch["dll_calls"]) for launch in box.started_files()]
+                    self.assertIn((run, path, (("rundll32", "Begin", ""),)), launches)
 
 
 if __name__ == "__main__":

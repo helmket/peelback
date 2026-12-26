@@ -13,10 +13,10 @@ import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
-from unpack_formats import (FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream, detect_format,
+from unpack_formats import (MEI_MAGIC, FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream, detect_format,
                             find_archive, find_libarchive)
 from unpack_triage import packer_evidence
-from unpack_wrappers import MEI_MAGIC, extract_asar, extract_pyinstaller
+from unpack_wrappers import extract_asar, extract_pyinstaller
 
 
 class ContainerTests(unittest.TestCase):

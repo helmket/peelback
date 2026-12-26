@@ -7,6 +7,7 @@ import struct
 import time
 
 from unpack_carve import STAND_IN_STAMP
+from unpack_cpu import ALL_PROCESSORS, PROCESSORS, REVISION, hook_cpu
 from unpack_formats import FormatError
 from unpack_guest import TURN_INSTRUCTIONS
 from unpack_oep import LARGE_DLLS, LARGE_IMAGE, dll_export_calls, recover_run
@@ -17,11 +18,11 @@ from unpack_unicorn_ext import BackendLog, _read_cstr
 from unpack_desktop import MAX_CLOCK_SCAN, REGISTRY, VM_NAMES
 import unpack_network
 import unpack_x64seh
-import unpack_win32ui
 import unpack_win32io
 from unpack_waits import APC_RAN, BREAKPOINT_CODE, BREAKPOINT_EXPORTS, CLOCK_QUERIES
 import unpack_x86
 from unpack_win32io import SYSTEM_DIR
+from unpack_win32ui import Again
 
 
 MAX_EMU_IMAGE = 256 * 1024 * 1024
@@ -33,7 +34,7 @@ MAX_ENVIRONMENT = 6000  # Characters. The block ends before the next structure i
 MAX_CREATED_THREADS = 200
 MAX_TURNS = 20_000  # How often waiting programs may hand the processor around.
 
-# Authentic Windows 10 22H2 (Build 19045) x64 syscall numbers (SSNs).
+# Windows 10 22H2 (build 19045) x64 service numbers from j00ru/windows-syscalls.
 WIN10_19045_SSNS = {
     "AccessCheck": 0x0000,
     "AcceptConnectPort": 0x0002,
@@ -103,67 +104,78 @@ WIN10_19045_SSNS = {
     "SetInformationObject": 0x005C,
     "PowerInformation": 0x005F,
     "SetValueKey": 0x0060,
+    "CancelTimer": 0x0061,
+    "SetTimer": 0x0062,
     "AlertThread": 0x006F,
-    "AllocateLocallyUniqueId": 0x0073,
-    "CreateDebugObject": 0x00AC,
-    "CreateMutant": 0x00B3,
-    "CreateProcess": 0x00B9,
-    "CreateSemaphore": 0x00BF,
+    "AllocateLocallyUniqueId": 0x0071,
+    "CreateDebugObject": 0x00A6,
+    "CreateMutant": 0x00B4,
+    "CreateProcess": 0x00BA,
+    "CreateSemaphore": 0x00C0,
     "CreateThreadEx": 0x00C2,
     "CreateTimer": 0x00C3,
-    "CreateToken": 0x00C4,
-    "DebugActiveProcess": 0x00C9,
-    "DebugContinue": 0x00CA,
-    "DeleteFile": 0x00CC,
-    "DeleteKey": 0x00CD,
-    "DeleteValueKey": 0x00D0,
-    "FlushInstructionCache": 0x00E4,
-    "FlushVirtualMemory": 0x00EB,
-    "GetContextThread": 0x00F2,
-    "GetCurrentProcessorNumber": 0x00F3,
-    "GetNextProcess": 0x00F7,
-    "GetNextThread": 0x00F8,
-    "GetTickCount": 0x00FC,
-    "LoadDriver": 0x010B,
+    "CreateToken": 0x00C5,
+    "DebugActiveProcess": 0x00CE,
+    "DebugContinue": 0x00CF,
+    "DeleteFile": 0x00D3,
+    "DeleteKey": 0x00D4,
+    "DeleteValueKey": 0x00D7,
+    "FlushInstructionCache": 0x00E9,
+    "FlushVirtualMemory": 0x00EC,
+    "GetContextThread": 0x00F3,
+    "GetCurrentProcessorNumber": 0x00F4,
+    "GetNextProcess": 0x00F8,
+    "GetNextThread": 0x00F9,
+    "GetWriteWatch": 0x00FC,
+    "LoadDriver": 0x0106,
     "LockVirtualMemory": 0x010E,
-    "QueryKey": 0x010F,
-    "OpenMutant": 0x0128,
-    "OpenProcessToken": 0x012D,
-    "OpenSymbolicLinkObject": 0x0132,
-    "OpenThread": 0x0133,
-    "PulseEvent": 0x0139,
-    "QueryDebugFilterState": 0x013D,
-    "QueryDirectoryFileEx": 0x0140,
-    "QueryDirectoryObject": 0x0141,
-    "QueryEaFile": 0x0143,
-    "QueryEvent": 0x0144,
-    "QueryInformationJobObject": 0x0149,
-    "QueryInstallUILanguage": 0x014D,
-    "QueryFullAttributesFile": 0x0151,
-    "QueryLicenseValue": 0x0152,
-    "QueryMutant": 0x0154,
-    "QuerySecurityObject": 0x0159,
-    "QuerySymbolicLinkObject": 0x015C,
-    "QuerySystemEnvironmentValue": 0x015D,
-    "QuerySystemEnvironmentValueEx": 0x015E,
-    "RaiseException": 0x016A,
-    "RaiseHardError": 0x016B,
-    "RemoveProcessDebug": 0x0172,
-    "ResetEvent": 0x0178,
-    "ResumeProcess": 0x0179,
-    "SetContextThread": 0x018B,
-    "SetDebugFilterState": 0x018D,
-    "SetInformationToken": 0x01A2,
-    "SetSystemInformation": 0x01B0,
-    "ShutdownSystem": 0x01B8,
-    "SuspendProcess": 0x01BA,
-    "SuspendThread": 0x01BB,
-    "SystemDebugControl": 0x01BD,
-    "TestAlert": 0x01C0,
-    "UnloadDriver": 0x01C7,
-    "UnlockVirtualMemory": 0x01C9,
-    "WaitForDebugEvent": 0x01CC,
+    "QueryKey": 0x0016,
+    "OpenMutant": 0x0125,
+    "OpenProcessToken": 0x0129,
+    "OpenSymbolicLinkObject": 0x012E,
+    "OpenThread": 0x012F,
+    "PulseEvent": 0x013E,
+    "QueryDebugFilterState": 0x0142,
+    "QueryDirectoryFileEx": 0x0143,
+    "QueryDirectoryObject": 0x0144,
+    "QueryEaFile": 0x0146,
+    "QueryEvent": 0x0056,
+    "QueryInformationJobObject": 0x014B,
+    "QueryInstallUILanguage": 0x0151,
+    "QueryFullAttributesFile": 0x0147,
+    "QueryLicenseValue": 0x0154,
+    "QueryMutant": 0x0156,
+    "QuerySecurityObject": 0x015C,
+    "QuerySymbolicLinkObject": 0x015F,
+    "QuerySystemEnvironmentValue": 0x0160,
+    "QuerySystemEnvironmentValueEx": 0x0161,
+    "RaiseException": 0x0168,
+    "RaiseHardError": 0x0169,
+    "RemoveProcessDebug": 0x0173,
+    "ResetEvent": 0x017A,
+    "ResetWriteWatch": 0x017B,
+    "ResumeProcess": 0x017D,
+    "SetContextThread": 0x018D,
+    "SetDebugFilterState": 0x018E,
+    "SetInformationToken": 0x019D,
+    "SetSystemInformation": 0x01AC,
+    "ShutdownSystem": 0x01B6,
+    "SignalAndWaitForSingleObject": 0x01B8,
+    "SuspendProcess": 0x01BD,
+    "SuspendThread": 0x01BE,
+    "SystemDebugControl": 0x01BF,
+    "TestAlert": 0x01C2,
+    "UnloadDriver": 0x01C8,
+    "UnlockVirtualMemory": 0x01CD,
+    "WaitForDebugEvent": 0x01D3,
+    "IsProcessInJob": 0x004F,
+    "CreateUserProcess": 0x00C9,
+    "CreateWaitCompletionPacket": 0x00CA,
+    "AssociateWaitCompletionPacket": 0x0090,
+    "CancelWaitCompletionPacket": 0x0095,
 }
+SYSCALL_SLOT = 32
+SYSCALL_TAIL = bytes.fromhex("f604250803fe7f0175030f05c3cd2ec30f1f840000000000")
 
 NTDLL_EXPORTS = sorted(
     {f"Nt{name}" for name in WIN10_19045_SSNS}
@@ -270,16 +282,9 @@ for _dll, _exports in unpack_network.DLL_EXPORTS.items():
 def dll_exports(dll):
     """Names a system DLL exports, for code that walks export tables by hash. System calls keep their exact list."""
     known = unpack_x86.api_table().get("KERNELBASE.dll" if dll == "kernelbase.dll" else dll, ())
-    return sorted(set(BASE_DLL_EXPORTS.get(dll, ())) | {name for name in known if not name.startswith(("Nt", "Zw"))})
+    return sorted(set(BASE_DLL_EXPORTS.get(dll, ())) | {name for name in known if not name.startswith(("Nt", "Zw"))
+                                                   and not unpack_x86.NEWER_EXPORTS.fullmatch(name)})
 
-SYSTEM_METRICS = {
-    0: 1920, 1: 1080, 2: 17, 3: 17, 4: 23, 5: 1, 6: 1, 7: 3, 8: 3, 9: 17, 10: 17, 11: 32, 12: 32,
-    13: 32, 14: 32, 15: 20, 16: 1920, 17: 1017, 19: 1, 20: 17, 21: 17, 28: 136, 29: 39, 30: 36,
-    31: 22, 32: 4, 33: 4, 34: 136, 35: 39, 36: 4, 37: 4, 38: 75, 39: 75, 40: 0, 41: 1, 43: 3,
-    45: 2, 46: 2, 47: 160, 48: 28, 49: 16, 50: 16, 51: 23, 52: 22, 53: 22, 54: 19, 55: 19,
-    56: 8, 57: 160, 58: 28, 59: 1940, 60: 1100, 61: 1936, 62: 1056, 63: 3, 75: 1, 76: 0, 77: 0,
-    78: 1920, 79: 1080, 80: 1, 81: 1, 83: 1, 84: 1, 92: 4,
-}
 DEVICE_CAPS = {
     0: 0x4000, 2: 0, 4: 508, 6: 286, 8: 1920, 10: 1080, 12: 32, 14: 1, 16: -1 & 0xFFFFFFFF,
     18: -1 & 0xFFFFFFFF, 20: -1 & 0xFFFFFFFF, 22: 0, 24: -1 & 0xFFFFFFFF, 26: 0, 28: 0, 30: 0,
@@ -287,24 +292,6 @@ DEVICE_CAPS = {
     108: 24, 110: 0, 112: 0, 114: 0, 116: 60, 117: 1080, 118: 1920, 119: 1, 120: 0,
 }
 
-UI_PASSTHROUGH = frozenset((
-    "FindWindowA", "FindWindowW", "FindWindowExA", "FindWindowExW", "EnumWindows",
-    "EnumDisplayMonitors", "MonitorFromPoint", "MonitorFromWindow", "MonitorFromRect",
-    "GetMonitorInfoA", "GetMonitorInfoW", "GetSystemMetrics", "GetWindowThreadProcessId",
-))
-UI_OWN_WINDOW_ONLY = frozenset(("GetClassNameA", "GetClassNameW", "GetWindowTextA", "GetWindowTextW"))
-
-CLEAN_SMBIOS = (
-    b"\x00\x18\x00\x00\x01\x02\x00\xe8\x03\x0f\x90\xde\xcb\x7f\x00\x00\x00\x00\x03\x0d\x0f\x0f\xff\xff"
-    b"American Megatrends Inc.\x002801\x0007/14/2023\x00\x00"
-    b"\x01\x1b\x01\x00\x01\x02\x03\x04\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x01\x06\x05\x06"
-    b"ASUS\x00System Product Name\x00System Version\x00SYS-94827163\x00SKU-1001\x00Desktop\x00\x00"
-    b"\x02\x0f\x02\x00\x01\x02\x03\x04\x05\x09\x06\x03\x00\x0a\x00"
-    b"ASUSTeK COMPUTER INC.\x00PRIME Z390-A\x00Rev 1.xx\x00MB-1904827361\x00Default\x00\x00"
-    b"\x7f\x04\x03\x00\x00\x00"
-)
-
-CPU_BRAND = b"Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz".ljust(48, b"\x00")
 
 def unicorn_problem():
     try:
@@ -343,16 +330,6 @@ def _sec_flags_to_win_prot(flags):
     if w:
         return 0x04
     return 0x02 if r else 0x01
-
-
-# GetSysColor defaults for the Windows 10 light theme, as 0x00BBGGRR.
-SYS_COLORS = {
-    0: 0xC8C8C8, 1: 0x000000, 2: 0xD1B499, 3: 0xDBCDBF, 4: 0xF0F0F0, 5: 0xFFFFFF, 6: 0x646464,
-    7: 0x000000, 8: 0x000000, 9: 0x000000, 10: 0xB4B4B4, 11: 0xFCF7F4, 12: 0xABABAB,
-    13: 0xD77800, 14: 0xFFFFFF, 15: 0xF0F0F0, 16: 0xA0A0A0, 17: 0x6D6D6D, 18: 0x000000,
-    19: 0x000000, 20: 0xFFFFFF, 21: 0x696969, 22: 0xE3E3E3, 23: 0x000000, 24: 0xE1FFFF,
-    26: 0xCC6600, 27: 0xEAD1B9, 28: 0xF2E4D7, 29: 0xD77800, 30: 0xF0F0F0,
-}
 
 
 def _parse_import_dlls(data, pe):
@@ -461,10 +438,10 @@ class _Sandbox(Loader64):
         self.next_handle = 0x100
         self.next_tid = 4668
         self.api_calls = 0
-        self.tick = 1482000
+        self.tick = 13247519  # Milliseconds since the start of Windows, a working morning.
         self.win32.clock = lambda: self.tick
         self.win32.console = pe.subsystem == 3
-        self.veh_handlers = []  # list of (handle_id, handler_va)
+        self.veh_handlers, self.continue_handlers = [], []  # lists of (handle_id, handler_va)
         self.veh_dispatches = 0
         self.top_filter = 0
         self.pending_exception = None
@@ -480,7 +457,6 @@ class _Sandbox(Loader64):
         self.model_errors = {}
         self.stopped = False
         self.ssn_to_name = {}
-        self.next_extra_ssn = 0x1D0
         self.log = BackendLog()
 
         # Map PE image & track regions per section
@@ -508,7 +484,6 @@ class _Sandbox(Loader64):
         mu.mem_map(self.trap_base, self.trap_size, UC_PROT_ALL)
         mu.mem_write(self.trap_base + self.trap_size - 0x50, b"\x90" * 0x50)
         self.func_tables = unpack_x64seh.FunctionTables(mu, self.image_base, self.image_size)
-        self.ui = unpack_win32ui.Win32UI(self)
         self.callback_links = {}
 
         # Clean HEAP header at heap_base: Flags = HEAP_GROWABLE (0x2), ForceFlags = 0
@@ -519,18 +494,6 @@ class _Sandbox(Loader64):
         mu.mem_write(self.heaps_array_addr, struct.pack("<Q", self.heap_base))
         # Valid Windows 10 v6 API_SET_NAMESPACE header at PEB->ApiSetMap (+0x68)
         mu.mem_write(self.apiset_addr, struct.pack("<IIIIIII", 6, 0x1C, 0, 0, 0x1C, 0x1C, 31))
-
-        # Realistic KUSER_SHARED_DATA (Win10 22H2 19045, KdDebuggerEnabled=0, live TickCountQuad)
-        kbuf = bytearray(0x400)
-        struct.pack_into("<I", kbuf, 0x004, 0x0FA00000)
-        struct.pack_into("<I", kbuf, 0x260, 19045)
-        struct.pack_into("<I", kbuf, 0x264, 1)
-        struct.pack_into("<I", kbuf, 0x26C, 10)
-        struct.pack_into("<I", kbuf, 0x270, 0)
-        kbuf[0x2D4] = 0
-        struct.pack_into("<I", kbuf, 0x3C0, 8)
-        mu.mem_write(self.kuser_addr, bytes(kbuf))
-        self._show_time()
 
         # TEB & PEB
         self._init_waits()
@@ -544,7 +507,7 @@ class _Sandbox(Loader64):
         mu.mem_write(self.peb_addr + 0x20, struct.pack("<Q", self.proc_params))
         mu.mem_write(self.peb_addr + 0x30, struct.pack("<Q", self.heap_base))
         mu.mem_write(self.peb_addr + 0x68, struct.pack("<Q", self.apiset_addr))
-        mu.mem_write(self.peb_addr + 0xB8, struct.pack("<I", 8))
+        mu.mem_write(self.peb_addr + 0xB8, struct.pack("<I", PROCESSORS))
         mu.mem_write(self.peb_addr + 0xBC, struct.pack("<I", 0))
         mu.mem_write(self.peb_addr + 0xE8, struct.pack("<I", 1))
         mu.mem_write(self.peb_addr + 0xF0, struct.pack("<Q", self.heaps_array_addr))
@@ -777,9 +740,14 @@ class _Sandbox(Loader64):
                     extra_zws.append("Zw" + bname)
             names = sorted(set(names) | set(extra_zws))
 
+        base_to_ssn = {name: ssn for ssn, name in ssn_to_base.items()}
+        if is_ntdll:
+            extra = {name[2:] for name in names if name.startswith(("Nt", "Zw"))} - base_to_ssn.keys()
+            base_to_ssn.update((name, max_ssn + index + 1) for index, name in enumerate(sorted(extra)))
+
         text_rva = 0x1000
         total_slots = (max_ssn + 1 + len(names) + 64) if is_ntdll else (len(names) + 64)
-        text_size = _align_up(total_slots * 16)
+        text_size = _align_up(total_slots * SYSCALL_SLOT)
         edata_rva = text_rva + text_size
 
         n = len(names)
@@ -800,28 +768,22 @@ class _Sandbox(Loader64):
             edata_rva + fn_table_off, edata_rva + nm_table_off, edata_rva + ord_table_off,
         )
         exports_map = {}
-        base_to_ssn = {bname: ssn for ssn, bname in ssn_to_base.items()}
-        next_non_zw_slot = (max_ssn + 1) if is_ntdll else 0
+        next_non_zw_slot = len(base_to_ssn)
         text_buf = bytearray(text_size)
         for idx, nm in enumerate(names):
             is_nt_or_zw = is_ntdll and (nm.startswith("Nt") or nm.startswith("Zw"))
             if is_nt_or_zw:
                 base_sys = nm[2:]
-                if base_sys in base_to_ssn:
-                    ssn = base_to_ssn[base_sys]
-                else:
-                    ssn = self.next_extra_ssn
-                    self.next_extra_ssn += 1
-                    base_to_ssn[base_sys] = ssn
+                ssn = base_to_ssn[base_sys]
                 self.ssn_to_name[ssn] = "Nt" + base_sys
                 # Zw* and Nt* share the exact same syscall stub VA at slot `ssn` (just like real ntdll.dll!)
                 slot = ssn
-                stub = b"\x4c\x8b\xd1\xb8" + struct.pack("<I", ssn) + b"\x0f\x05\xc3\x90\x90\x90\x90\x90"
+                stub = b"\x4c\x8b\xd1\xb8" + struct.pack("<I", ssn) + SYSCALL_TAIL
             else:
                 slot = next_non_zw_slot
                 next_non_zw_slot += 1
-                stub = BREAKPOINT_CODE.ljust(16, b"\x90") if nm in BREAKPOINT_EXPORTS else b"\xc3" + b"\x90" * 15
-            stub_rva = text_rva + slot * 16
+                stub = (BREAKPOINT_CODE if nm in BREAKPOINT_EXPORTS else b"\xc3").ljust(SYSCALL_SLOT, b"\x90")
+            stub_rva = text_rva + slot * SYSCALL_SLOT
             stub_va = base + stub_rva
             struct.pack_into("<I", edata, fn_table_off + idx * 4, stub_rva)
             struct.pack_into("<I", edata, nm_table_off + idx * 4, name_rvas[idx])
@@ -830,7 +792,7 @@ class _Sandbox(Loader64):
             self._name_export(stub_va, dll_name, nm)
             if not is_nt_or_zw and nm not in BREAKPOINT_EXPORTS:
                 self.trap_to_api[stub_va] = (dll_name, nm)
-            text_buf[slot * 16:slot * 16 + 16] = stub
+            text_buf[slot * SYSCALL_SLOT:(slot + 1) * SYSCALL_SLOT] = stub
         edata[dll_str_off:] = str_blob
 
         edata_size = _align_up(len(edata))
@@ -879,7 +841,7 @@ class _Sandbox(Loader64):
 
         mod = {
             "base": base, "size": image_size, "name": dll_name, "exports": exports_map,
-            "next_dyn": base + text_rva + next_non_zw_slot * 16, "raw_bytes": bytes(full_img), "real_dll": False,
+            "next_dyn": base + text_rva + next_non_zw_slot * SYSCALL_SLOT, "raw_bytes": bytes(full_img), "real_dll": False,
         }
         self.dll_modules[dll_name.lower()] = mod
         self._export_data(mod, exports_map)
@@ -1033,6 +995,7 @@ class _Sandbox(Loader64):
         rsp = mu.reg_read(UC_X86_REG_RSP)
         ret_addr = struct.unpack("<Q", bytes(mu.mem_read(rsp, 8)))[0]
         rax = 0
+        self.api_site = mu.reg_read(UC_X86_REG_RIP)
 
         try:
             self._count_call(fn, ret_addr, rcx)
@@ -1053,15 +1016,11 @@ class _Sandbox(Loader64):
                 args.append(struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x28 + (index - 4) * 8, 8)))[0])
             network_result = self.network.handle(dll, fn, args, ret_addr)
 
-        ui_result = NotImplemented
-        if (modeled is None and network_result is None and dll.lower() == "user32.dll" and fn not in UI_PASSTHROUGH
-                and not (fn in UI_OWN_WINDOW_ONLY and self.ui.window(rcx) is None)):
-            def ui_arg(index):
-                if index < 4:
-                    return (rcx, rdx, r8, r9)[index]
-                return struct.unpack("<Q", bytes(mu.mem_read(rsp + 0x28 + (index - 4) * 8, 8)))[0]
-            ui_result = self.ui.handle(fn, ui_arg)
-
+        if isinstance(modeled, Again):  # The call runs again after a while, with its registers as they are.
+            self.pending_thread_wait = self._new_wait(milliseconds=modeled.milliseconds)
+            mu.reg_write(UC_X86_REG_RIP, self.api_site)
+            mu.emu_stop()
+            return
         if modeled is not None:
             if isinstance(modeled, int):
                 rax = modeled & 0xFFFFFFFFFFFFFFFF
@@ -1069,23 +1028,12 @@ class _Sandbox(Loader64):
                 self.pending_seh = ("call", modeled, fn)
         elif network_result is not None:
             rax = network_result
-        elif ui_result is not NotImplemented:
-            if isinstance(ui_result, int):
-                rax = ui_result & 0xFFFFFFFFFFFFFFFF
-            else:
-                self.pending_seh = ("call", ui_result, fn)
-                rax = 0
         elif fn in unpack_win32io.NARGS:
             count = unpack_win32io.NARGS[fn]
             args = [rcx, rdx, r8, r9][:count]
             if count > 4:
                 args.extend(struct.unpack("<" + "Q" * (count - 4), mu.mem_read(rsp + 0x28, 8 * (count - 4))))
             rax = self.win32.handle(fn, args)
-        elif fn == "GetSystemFirmwareTable":
-            self._note_check("GetSystemFirmwareTable")
-            if r8 >= 0x10000 and r9 >= len(CLEAN_SMBIOS):
-                mu.mem_write(r8, CLEAN_SMBIOS)
-            rax = len(CLEAN_SMBIOS)
         elif fn == "IsDebuggerPresent":
             self._note_check("IsDebuggerPresent")
             rax = 0
@@ -1102,13 +1050,6 @@ class _Sandbox(Loader64):
             rax = 0
         elif fn in ("GetPropA", "GetPropW"):
             rax = 0
-        elif fn in ("GetClassNameA", "GetClassNameW", "GetWindowTextA", "GetWindowTextW"):
-            win = next((w for w in BENIGN_WINDOWS if w[0] == rcx), None)
-            if win and rdx >= 0x10000 and r8 > 0:
-                txt = win[1] if fn.startswith("GetClassName") else win[2]
-                enc = (txt[:max(0, r8 - 1)].encode("utf-16le") + b"\x00\x00") if fn.endswith("W") else (txt[:max(0, r8 - 1)].encode("ascii") + b"\x00")
-                mu.mem_write(rdx, enc)
-                rax = len(txt)
         elif fn == "RtlLookupFunctionEntry":
             found = self.func_tables.lookup(rcx)
             if found:
@@ -1163,16 +1104,6 @@ class _Sandbox(Loader64):
             rax = 1 if self.func_tables.remove(rcx) else 0
         elif fn == "RtlInstallFunctionTableCallback":
             rax = 1
-        elif fn in ("GetTickCount", "GetTickCount64", "timeGetTime"):
-            rax = self.tick
-        elif fn == "QueryPerformanceCounter":
-            if rcx >= 0x10000:
-                mu.mem_write(rcx, struct.pack("<Q", self.tick * 10000))
-            rax = 1
-        elif fn == "QueryPerformanceFrequency":
-            if rcx >= 0x10000:
-                mu.mem_write(rcx, struct.pack("<Q", 10000000))
-            rax = 1
         elif fn in ("GetCommandLineA", "GetCommandLineW"):
             rax = self.command_line_w if fn.endswith("W") else self.command_line_a
         elif fn == "GetCurrentProcess":
@@ -1182,14 +1113,9 @@ class _Sandbox(Loader64):
         elif fn in ("GetSystemInfo", "GetNativeSystemInfo"):
             if rcx >= 0x10000:
                 si = bytearray(48)
-                struct.pack_into("<HHIQQQIII", si, 0, 9, 0, 0x1000, 0x10000, 0x7FFFFFFEFFFF, 0xFF, 8, 8664, 0x10000)
+                struct.pack_into("<HHIQQQIIIHH", si, 0, 9, 0, 0x1000, 0x10000, 0x7FFFFFFEFFFF, ALL_PROCESSORS, PROCESSORS, 8664,
+                                 0x10000, 6, REVISION)
                 mu.mem_write(rcx, bytes(si))
-        elif fn == "GetKeyState":
-            rax = 0  # No key is held or toggled.
-        elif fn == "GetSysColor":
-            rax = SYS_COLORS.get(rcx & 0xFFFFFFFF, 0)
-        elif fn in ("GetSystemMetrics", "GetSystemMetricsForDpi"):
-            rax = SYSTEM_METRICS.get(rcx & 0xFFFFFFFF, 0)
         elif fn == "GetDeviceCaps":
             rax = DEVICE_CAPS.get(rdx & 0xFFFFFFFF, 0) & 0xFFFFFFFF
         elif fn in ("GetDpiForWindow", "GetDpiForSystem", "GetSystemDpiForProcess"):
@@ -1277,7 +1203,8 @@ class _Sandbox(Loader64):
         self._write_teb(teb, tid, st_base, st_base + st_size)
         thread = {
             "tid": tid, "start_va": start_va, "stack_top": st_base + st_size - 0x1008, "teb": teb,
-            "suspended": bool(flags & 4), "done": False, "exit_code": 0, "arguments": [param], "apcs": [],
+            "suspended": bool(flags & 4), "done": False, "exit_code": 0, "arguments": [param],
+            "apcs": [(callback, [self.base, 2, 0]) for callback in self._thread_attach_calls()],
             "context": None, "resume": 0, "running": False, "wait": None, "result": None,
         }
         h = self._object("thread", thread=thread)
@@ -1312,13 +1239,12 @@ class _Sandbox(Loader64):
         eax = mu.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF
         name = self.ssn_to_name.get(eax, f"ssn_{eax:#x}")
         first_arg = mu.reg_read(UC_X86_REG_R10)
-        ret = 0
+        ret = 0xC000001C  # STATUS_INVALID_SYSTEM_SERVICE
         try:
             site = 0
             if name in CLOCK_QUERIES:
                 site = mu.reg_read(UC_X86_REG_RIP)
-                # In a generated ntdll stub, syscall is eight bytes past the export.
-                if self.all_exports_va.get(site - 8, (None,))[0] == "ntdll.dll":
+                if self.all_exports_va.get(site - 0x12, (None,))[0] == "ntdll.dll":
                     site = self._rp(mu.reg_read(UC_X86_REG_RSP))
             self._count_call(name, site, first_arg)
             modeled = self.system_call(name[2:], [first_arg, *self.arguments()[1:]])
@@ -1365,7 +1291,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         UC_X86_REG_RAX, UC_X86_REG_RBX, UC_X86_REG_RCX, UC_X86_REG_RDX,
         UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_RSI, UC_X86_REG_RDI,
         UC_X86_REG_RBP, UC_X86_REG_RSP, UC_X86_REG_RIP,
-        UC_X86_REG_EFLAGS, UC_X86_REG_GS_BASE, UC_X86_INS_CPUID, UC_X86_INS_SYSCALL,
+        UC_X86_REG_EFLAGS, UC_X86_REG_GS_BASE, UC_X86_INS_SYSCALL,
     )
 
     mu = unpack_unicorn_ext.new_guest(UC_MODE_64)
@@ -1415,15 +1341,20 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
     def hook_intr(uc, intno, ud):
         rip = uc.reg_read(UC_X86_REG_RIP)
         eflags = uc.reg_read(UC_X86_REG_EFLAGS)
+        if intno == 0x2E:
+            env.handle_syscall()
+            return
         if intno == 3:
             env._note_check("Exception:INT3")
-            env.pending_exception = (0x80000003, rip - 1, 0, 0, eflags)
+            address = unpack_unicorn_ext.breakpoint_pc(uc, intno, rip, UC_X86_REG_RAX)
+            env.pending_exception = (0x80000003, address, 0, 0, eflags)
         elif intno == 1:
             env._note_check("Exception:SingleStep")
             env.pending_exception = (0x80000004, rip, 0, 0, eflags & ~0x100)
         elif intno == 0x2D:
             env._note_check("Exception:INT2D")
-            env.pending_exception = (0x80000003, rip, 0, 0, eflags)
+            address = unpack_unicorn_ext.breakpoint_pc(uc, intno, rip, UC_X86_REG_RAX)
+            env.pending_exception = (0x80000003, address, 0, 0, eflags)
         elif intno == 0:
             env.pending_exception = (0xC0000094, rip, 0, 0, eflags)
         elif intno == 13:
@@ -1461,59 +1392,9 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             env.pending_exception = (0xC0000005, rip, addr, op, eflags)
         return False
 
-    def hook_cpuid(uc, ud):
-        eax = uc.reg_read(UC_X86_REG_RAX) & 0xFFFFFFFF
-        ecx = uc.reg_read(UC_X86_REG_RCX) & 0xFFFFFFFF
-        regs = (0, 0, 0, 0)
-        if eax == 0:
-            regs = (0x16, 0x756E6547, 0x6C65746E, 0x49656E69)  # GenuineIntel
-        elif eax == 1:
-            regs = (0x000906EC, 0x00100800, 0x7FFAFBBF & ~(1 << 31), 0xBFEBFBFF)
-        elif eax == 2:
-            regs = (0x76036301, 0x00F0B5FF, 0x00000000, 0x00C30000)
-        elif eax == 4:
-            caches = {
-                0: (0x1C004121, 0x01C0003F, 0x0000003F, 0x00000000),  # L1D 32KB
-                1: (0x1C004122, 0x01C0003F, 0x0000003F, 0x00000000),  # L1I 32KB
-                2: (0x1C004143, 0x00C0003F, 0x000003FF, 0x00000000),  # L2 256KB
-                3: (0x1C03C163, 0x03C0003F, 0x00002FFF, 0x00000006),  # L3 12MB
-            }
-            regs = caches.get(ecx, (0, 0, 0, 0))
-        elif eax == 7 and ecx == 0:
-            regs = (0x00000000, 0x029C6FBF, 0x00000000, 0xBC002E00)  # AVX2/BMI/SMEP/SMAP
-        elif eax == 0xB:
-            if ecx == 0:
-                regs = (0x00000000, 0x00000001, 0x00000100, 0x00000000)
-            elif ecx == 1:
-                regs = (0x00000003, 0x00000008, 0x00000201, 0x00000000)
-        elif eax == 0xD and ecx == 0:
-            regs = (0x0000001F, 0x00000340, 0x00000340, 0x00000000)
-        elif eax == 0x15:
-            regs = (2, 300, 24000000, 0)  # 3.60 GHz TSC
-        elif eax == 0x16:
-            regs = (3600, 4900, 100, 0)  # i7-9700K 3.6/4.9 GHz, 100 MHz bus
-        elif eax == 0x80000000:
-            regs = (0x80000008, 0, 0, 0)
-        elif eax == 0x80000001:
-            regs = (0, 0, 0x00000121, 0x2C100800)  # SYSCALL, NX, PDPE1GB, RDTSCP, LM
-        elif eax in (0x80000002, 0x80000003, 0x80000004):
-            off = (eax - 0x80000002) * 16
-            r_a, r_b, r_c, r_d = struct.unpack_from("<IIII", CPU_BRAND, off)
-            regs = (r_a, r_b, r_c, r_d)
-        elif eax == 0x80000008:
-            regs = (0x00003027, 0, 0, 0)  # 39-bit phys, 48-bit virt
-        elif 0x40000000 <= eax <= 0x400000FF:
-            env._note_check(f"CPUID:{eax:#x}")
-            regs = (0, 0, 0, 0)
-        uc.reg_write(UC_X86_REG_RAX, regs[0])
-        uc.reg_write(UC_X86_REG_RBX, regs[1])
-        uc.reg_write(UC_X86_REG_RCX, regs[2])
-        uc.reg_write(UC_X86_REG_RDX, regs[3])
-        return 1
-
     mu.hook_add(UC_HOOK_CODE, hook_api, begin=env.trap_base, end=env.trap_base + env.trap_size - 1)
     mu.hook_add(UC_HOOK_CODE, hook_api, begin=0x7FF800000000, end=0x7FF8FFFF0000 - 1)
-    mu.hook_add(UC_HOOK_INSN, hook_cpuid, None, 1, 0, UC_X86_INS_CPUID)
+    hook_cpu(env)
     env.CLOCK_REGISTERS = UC_X86_REG_RAX, UC_X86_REG_RDX, UC_X86_REG_RIP
     env._watch_clock(env.base, env.initial)
     mu.hook_add(UC_HOOK_INSN, lambda uc, ud: env.handle_syscall(), None, 1, 0, UC_X86_INS_SYSCALL)
@@ -1597,13 +1478,13 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             in_veh[0] = saved_in
             env.callback_links.pop(call_sp + 8, None)
 
-    def run_vectored(rec_va, ctx_va, ctx, scratch):
-        if not env.veh_handlers or env.veh_dispatches >= MAX_SEH_EVENTS:
+    def run_vectored(handlers, rec_va, ctx_va, ctx, scratch):
+        if not handlers or env.veh_dispatches >= MAX_SEH_EVENTS:
             return None
         env.veh_dispatches += 1
         ep_va = scratch + 0x570
         mu.mem_write(ep_va, struct.pack("<QQ", rec_va, ctx_va))
-        for _, handler_va in list(env.veh_handlers):
+        for _, handler_va in list(handlers):
             result = call_guest(handler_va, [ep_va], scratch, link_ctx=ctx) & 0xFFFFFFFF
             if result == 0xFFFFFFFF:  # EXCEPTION_CONTINUE_EXECUTION
                 return seh.load_context(mu, ctx_va)
@@ -1651,7 +1532,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         mu.mem_write(rec_va, record)
         mu.mem_write(ctx_va, seh.context_to_bytes(ctx))
         code = struct.unpack_from("<I", record, 0)[0]
-        resumed = run_vectored(rec_va, ctx_va, ctx, scratch)
+        resumed = run_vectored(env.veh_handlers, rec_va, ctx_va, ctx, scratch)
         if resumed is None:
             resumed = frame_dispatch(rec_va, ctx_va, ctx, scratch)
         if resumed is None and env.top_filter:
@@ -1665,6 +1546,15 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         if resumed is None:
             env.log.append(f"Unhandled exception {code:#x} at {struct.unpack_from('<Q', record, 0x10)[0]:#x}")
             return False
+        if env.continue_handlers:  # They see the context that the program goes on with, and can change it.
+            run_vectored(env.continue_handlers, rec_va, ctx_va, ctx, scratch)
+            resumed = seh.load_context(mu, ctx_va)
+        thread = env._this_thread()
+        if resumed["debug"] != thread.get("debug", bytes(0x30)):
+            thread["debug"] = resumed["debug"]
+            env._watch_debug_registers(thread)
+        if resumed["rip"] == ctx["rip"] and ctx["eflags"] & 0x10000:
+            thread["debug_resume"] = resumed["rip"]
         env.log.append(f"SEH: exception {code:#x} at {ctx['rip']:#x} -> resume {resumed['rip']:#x}")
         raise _Transfer(resumed)
 
@@ -1740,6 +1630,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             _, gen, name = event
             result = 0
             value = None
+            site = env.api_site  # Calls from the model move it.
             while True:
                 try:
                     func, args = gen.send(value)
@@ -1753,6 +1644,15 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
                 seh.write_context(mu, caller)
             if isinstance(result, tuple):  # The function does not return but unwinds the stack.
                 unwind_to(caller, *result[1:])
+            if isinstance(result, Again):  # Back to the entry of the call, which has its arguments still.
+                caller.update(rsp=caller["rsp"] - 8, rip=site)
+                seh.write_context(mu, caller)
+                wait = env._new_wait(milliseconds=result.milliseconds)
+                if env.current_thread is not None and not in_veh[0]:
+                    env.current_thread.update(wait=wait, paused=True)
+                else:
+                    run_threads(wait)
+                return
             caller["rax"] = result & 0xFFFFFFFFFFFFFFFF
             seh.write_context(mu, caller)
             return
@@ -1765,7 +1665,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             raise_exception(caller, record)
         elif kind == "raise_record":
             record = bytes(mu.mem_read(event[1], seh.EXCEPTION_RECORD_SIZE))
-            raise_exception(caller, record)
+            ctx = seh.load_context(mu, event[2]) if len(event) > 2 else caller
+            raise_exception(ctx, record)
         elif kind == "restore":
             raise _Transfer(seh.load_context(mu, event[1]))
         raise _Abort()
@@ -1776,7 +1677,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         ctx = seh.read_context(mu)
         ctx["rip"] = exc_rip
         ctx["eflags"] = eflags
-        params = (op, fault_addr) if fault_addr or code == 0xC0000005 else ()
+        ctx["debug"] = env._this_thread().get("debug", bytes(0x30))
+        params = (op, fault_addr) if code in (0x80000001, 0xC0000005) else (0,) if code == 0x80000003 else ()
         record = seh.pack_exception_record(code, 0, exc_rip, params)
         if not raise_exception(ctx, record):
             return None
@@ -1788,6 +1690,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         state = env.stopped, env.current_thread, env.win32.thread_id, in_veh[0]
         env.stopped = in_veh[0] = False
         env.current_thread, env.win32.thread_id, t["running"] = t, t["tid"], True
+        if env.debug_hooks or t.get("debug"):
+            env._watch_debug_registers(t)
         try:
             if t["context"] is not None:
                 mu.context_restore(t["context"])
@@ -1826,6 +1730,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         finally:
             t["running"] = False
             env.stopped, env.current_thread, env.win32.thread_id, in_veh[0] = state
+            if env.debug_hooks or env._this_thread().get("debug"):
+                env._watch_debug_registers(env._this_thread())
             env.stopped = env.stopped or env.process_exited or env.oep is not None
             mu.context_restore(saved)
 
@@ -1890,10 +1796,14 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
             if env.pending_exception is None and env.pending_seh is None:
                 errno = getattr(exc, "errno", None)
                 if errno == UC_ERR_INSN_INVALID:
-                    env._note_check("Exception:UD2")
-                    env.pending_exception = (
-                        0xC000001D, mu.reg_read(UC_X86_REG_RIP), 0, 0, mu.reg_read(UC_X86_REG_EFLAGS)
-                    )
+                    address = mu.reg_read(UC_X86_REG_RIP)
+                    flags = mu.reg_read(UC_X86_REG_EFLAGS)
+                    opcode = mu.mem_read(address, 1)
+                    if opcode == b"\xf1":
+                        env._note_check("Exception:ICEBP")
+                        env.pending_exception = (0x80000004, address + 1, 0, 0, flags & ~0x100)
+                    else:
+                        env.pending_exception = (0xC000001D, address, 0, 0, flags)
                 elif mu.reg_read(UC_X86_REG_RIP) not in sentinels:
                     env.log.append(f"Emulation exception at {mu.reg_read(UC_X86_REG_RIP):#x}: {exc}")
                     return None

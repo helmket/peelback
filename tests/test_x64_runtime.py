@@ -73,6 +73,17 @@ class GuestMemoryTests(unittest.TestCase):
                         mu.mem_read(0x400000, size)
             self.assertEqual(sizes, [0x300000, 2])
 
+    def test_a_lost_stop_is_repeated(self):
+        from unicorn import Uc, UC_MODE_32, UC_MODE_64
+        from unittest import mock
+        start = Uc.emu_start
+        for mode in (UC_MODE_32, UC_MODE_64):
+            with mock.patch.object(Uc, "emu_start", lambda mu, begin, until, timeout, count: start(mu, begin, until)):
+                mu = unpack_unicorn.unpack_unicorn_ext.new_guest(mode)
+                mu.mem_map(0x1000, 0x1000)
+                mu.mem_write(0x1000, b"\xeb\xfe")
+                mu.emu_start(0x1000, 0, timeout=1000)  # Comes back.
+
 
 class X64UnwindTests(unittest.TestCase):
     @_skip_without_unicorn
@@ -162,6 +173,26 @@ class X64UnwindTests(unittest.TestCase):
         self.assertEqual(interrupts, [1])
 
     @_skip_without_unicorn
+    def test_exception_context_round_trips_the_floating_point_state(self):
+        from unicorn.x86_const import UC_X86_REG_FPCW, UC_X86_REG_MXCSR
+
+        seh = unpack_unicorn.unpack_x64seh
+        mu = _machine()
+        mu.reg_write(UC_X86_REG_FPCW, 0x077F)
+        mu.reg_write(UC_X86_REG_MXCSR, 0x5F80)
+        mu.mem_write(BASE, b"\xd9\xe8\xd9\xee")  # fld1; fldz
+        mu.emu_start(BASE, BASE + 4)
+        before = seh.read_context(mu)
+        before["debug"] = struct.pack("<6Q", BASE + 8, 0, 0, 0, 0, 1)
+        seh.store_context(mu, STACK, before)
+        restored = seh.load_context(mu, STACK)
+        for key in ("debug", "mxcsr", "x87_control", "x87"):
+            self.assertEqual(restored[key], before[key])
+        mu.reg_write(UC_X86_REG_MXCSR, 0)
+        seh.write_context(mu, restored)
+        self.assertEqual(mu.reg_read(UC_X86_REG_MXCSR), 0x5F80)
+
+    @_skip_without_unicorn
     def test_store_context_leaves_vector_tail_alone(self):
         seh = unpack_unicorn.unpack_x64seh
         mu = _machine()
@@ -171,102 +202,6 @@ class X64UnwindTests(unittest.TestCase):
         raw = bytes(mu.mem_read(address, seh.CONTEXT_SIZE))
         self.assertEqual(raw[seh.CONTEXT_WRITTEN:], b"\xAA" * (seh.CONTEXT_SIZE - seh.CONTEXT_WRITTEN))
         self.assertEqual(seh.load_context(mu, address)["rip"], 0x1234)
-
-
-class _FakeEnv:
-    def __init__(self, mu):
-        self.mu = mu
-        self.tick = 1000
-        self.log = []
-        self.cursor = STACK + 0x1000
-        self.defproc = 0x7FF900000100
-
-    def scratch_alloc(self, size):
-        block = self.cursor
-        self.cursor += (size + 0xF) & ~0xF
-        return block
-
-    def api_address(self, dll, name):
-        return self.defproc
-
-    def api_name(self, va):
-        return "DefWindowProcW" if va == self.defproc else None
-
-    def _advance(self, tick):
-        self.tick = tick
-
-
-def _drive(result, guest):
-    """Run a Win32UI result, answering guest window procedure calls with guest(args)."""
-    if isinstance(result, int):
-        return result, []
-    calls = []
-    try:
-        request = next(result)
-        while True:
-            func, args = request
-            calls.append((func, args[1]))
-            request = result.send(guest(func, args))
-    except StopIteration as stop:
-        return stop.value or 0, calls
-
-
-class Win32UITests(unittest.TestCase):
-    def setUp(self):
-        if unpack_unicorn.unicorn_problem():
-            self.skipTest("unicorn package not installed")
-        import unpack_win32ui
-        self.ui_mod = unpack_win32ui
-        self.mu = _machine()
-        self.env = _FakeEnv(self.mu)
-        self.ui = unpack_win32ui.Win32UI(self.env)
-        self.proc = BASE + 0x5000
-
-    def _args(self, *values):
-        return lambda index: values[index] if index < len(values) else 0
-
-    def _register(self, name):
-        wclass = bytearray(0x50)
-        struct.pack_into("<IIQ", wclass, 0, 0x50, 0, self.proc)
-        name_va = STACK + 0x4000
-        self.mu.mem_write(name_va, name.encode("utf-16le") + b"\x00\x00")
-        struct.pack_into("<Q", wclass, 0x40, name_va)
-        self.mu.mem_write(STACK + 0x3000, bytes(wclass))
-        atom, _ = _drive(self.ui.handle("RegisterClassExW", self._args(STACK + 0x3000)), None)
-        self.assertTrue(atom)
-        return name_va
-
-    def _create(self, name_va, style):
-        answer = lambda func, args: 1  # noqa: E731
-        return _drive(self.ui.handle("CreateWindowExW", self._args(
-            0, name_va, 0, style, 100, 200, 300, 150, 0, 0, BASE, 0)), answer)
-
-    def test_create_window_sends_creation_messages_and_tracks_rect(self):
-        name_va = self._register("Nag")
-        hwnd, calls = self._create(name_va, 0x10000000)
-        messages = [msg for func, msg in calls if func == self.proc]
-        ui = self.ui_mod
-        for msg in (ui.WM_NCCREATE, ui.WM_CREATE, ui.WM_SIZE, ui.WM_MOVE):
-            self.assertIn(msg, messages)
-        self.assertLess(messages.index(ui.WM_NCCREATE), messages.index(ui.WM_CREATE))
-        rect = STACK + 0x6000
-        _drive(self.ui.handle("GetWindowRect", self._args(hwnd, rect)), None)
-        self.assertEqual(struct.unpack("<iiii", bytes(self.mu.mem_read(rect, 16))), (100, 200, 400, 350))
-
-    def test_visible_top_level_window_receives_simulated_click(self):
-        name_va = self._register("Nag")
-        hwnd, _ = self._create(name_va, 0x10000000)
-        msg = STACK + 0x6000
-        seen = []
-        for _ in range(4000):
-            got, _ = _drive(self.ui.handle("PeekMessageW", self._args(msg, 0, 0, 0, 1)), None)
-            if got:
-                target, message = struct.unpack("<QI", bytes(self.mu.mem_read(msg, 12)))
-                seen.append((target, message))
-                if message == self.ui_mod.WM_LBUTTONUP:
-                    break
-        self.assertIn((hwnd, self.ui_mod.WM_LBUTTONDOWN), seen)
-        self.assertIn((hwnd, self.ui_mod.WM_LBUTTONUP), seen)
 
 
 if __name__ == "__main__":

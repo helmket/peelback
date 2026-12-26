@@ -14,8 +14,10 @@ from unpack_native import NativeCalls
 from unpack_oep import EntryWatch, PROLOGUE_X64, STARTUP_APIS
 from unpack_resources import Resources
 from unpack_system import WindowsBasics
+from unpack_com import TRAMPOLINES, WindowsCOM
 from unpack_unicorn_ext import _read_cstr, _read_wstr
 from unpack_wincrypt import CryptoApi
+from unpack_win32ui import Windows
 from unpack_x64seh import (CONTEXT_PARTS, CONTEXT_SIZE, context_to_bytes, GP_NAMES, load_context, read_context, scope_handler,
                            store_context, write_context)
 from unpack_x86 import api_table, is_exported, ordinal_name
@@ -27,7 +29,8 @@ MAX_BLOCK = 0x10000000
 KEPT = "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"  # What setjmp saves next to rbx and rsp.
 
 
-class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, SystemText, Decoders, Resources, DroppedFiles, VirtualMemory, ChildProcesses):
+class Loader64(NativeCalls, Windows, Desktop, WindowsCOM, WindowsBasics, EntryWatch, CRuntime, SystemText, Decoders, Resources,
+               DroppedFiles, VirtualMemory, ChildProcesses):
     """Mixed into the 64-bit sandbox, which provides mu, pe, data, filename and win32."""
 
     PTR, PROLOGUE = 8, PROLOGUE_X64
@@ -45,8 +48,11 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
         self.entry, self.PEB = self.base + self.pe.entry_rva, self.peb_addr
         self.initial = bytes(self.mu.mem_read(self.base, self.size))
         self.objects = {}
+        self.debug_hooks = {}
         self.crypto = CryptoApi(self.mu, 8, self.win32, self._text, self.log.append)
         self._init_desktop()
+        self._init_ui()
+        self._init_com()
         self._init_runtime()
         self._init_decoders()
         self._init_files()
@@ -137,6 +143,12 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
     def _thread_id(self, thread):
         return thread["tid"]
 
+    def _thread_ids(self):
+        return [thread["tid"] for thread in (self.main_thread, *self.threads.values()) if not thread.get("done")]
+
+    def _call_key(self):
+        return self._tid(), self.mu.reg_read(self.SP)
+
     def _end_thread(self, code):
         thread = self._this_thread()
         thread.update(done=True, exit_code=code)
@@ -155,12 +167,6 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
 
     def _system_files(self):
         return (*(name for name in api_table() if name.endswith(".dll")), *(m["name"] for m in self.dll_modules.values()))
-
-    def _cursor(self):
-        return self.ui.cursor
-
-    def _own_window(self, handle):
-        return self.ui.window(handle) is not None
 
     def trace_pointer(self, address):
         """Follow a redirected import until it reaches a system API. Returns that API's address or None."""
@@ -229,13 +235,19 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
             return False
         if flags & 0x10:
             thread["debug"] = bytes(self.mu.mem_read(address + 0x48, 0x30))
-        if thread["running"] or not flags & 3:
+            if thread is self._this_thread():
+                self._watch_debug_registers(thread)
+        if thread["running"] or not flags & 0xB:
             return True
         context = load_context(self.mu, address)
         if thread["context"] is not None:
             old = read_context(thread["context"])
             kept = [name for name in (*GP_NAMES, "rip") if not flags & (1 if name in ("rsp", "rip") else 2)]
-            write_context(thread["context"], {**old, **context, **{name: old[name] for name in kept}, "xmm": old["xmm"]})
+            if not flags & 1:
+                kept.append("eflags")
+            if not flags & 8:
+                kept.extend(("xmm", "mxcsr", "x87", "x87_control"))
+            write_context(thread["context"], {**old, **context, **{name: old[name] for name in kept}})
             thread["resume"] = context["rip"] if flags & 1 else thread["resume"]
         elif flags & 1 and context["rip"] != self._module_address("ntdll.dll", "RtlUserThreadStart"):
             thread["start_va"] = context["rip"]
@@ -243,6 +255,34 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
         elif flags & 2:
             thread["start_va"], thread["arguments"] = context["rcx"], [context["rdx"]]
         return True
+
+    def _watch_debug_registers(self, thread):
+        """Only execution breakpoints are watched, and only while that thread can run."""
+        dr0, dr1, dr2, dr3, _, control = struct.unpack("<6Q", thread.get("debug", bytes(0x30)))
+        sites = {}
+        for index, address in enumerate((dr0, dr1, dr2, dr3)):
+            if 0 < address < self.USER_END and control >> (2 * index) & 3 and not control >> (16 + 4 * index) & 3:
+                sites[address] = sites.get(address, 0) | 1 << index
+        for address in self.debug_hooks.keys() - sites.keys():
+            self.mu.hook_del(self.debug_hooks.pop(address))
+        for address in sites.keys() - self.debug_hooks.keys():
+            self.debug_hooks[address] = self.mu.hook_add(self.uc.UC_HOOK_CODE, self._debug_breakpoint, begin=address, end=address)
+        self.debug_sites = sites
+
+    def _debug_breakpoint(self, mu, address, size, user):
+        if self.tracing is not None or self.pending_exception is not None:
+            return
+        from unicorn.x86_const import UC_X86_REG_EFLAGS
+
+        thread = self._this_thread()
+        if thread.pop("debug_resume", None) == address:
+            return
+        self._check("Exception:HardwareBreakpoint")
+        debug = thread["debug"]
+        thread["debug"] = debug[:0x20] + struct.pack("<Q", 0xFFFF0FF0 | self.debug_sites[address]) + debug[0x28:]
+        flags = mu.reg_read(UC_X86_REG_EFLAGS) & ~0x100
+        self.pending_exception = (0x80000004, address, 0, 0, flags | 0x10000)
+        mu.emu_stop()
 
     def _new_thread(self, start, arguments, suspended=False):
         handle = self._create_thread(start, arguments[0] if arguments else 0, 4 if suspended else 0)
@@ -328,6 +368,9 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
     def _pause(self, wait):
         self.pending_thread_wait = wait
 
+    def _busy(self):
+        return any(not (t["done"] or t["suspended"] or t["running"]) and self._ready(t) for t in self.threads.values())
+
     def _ready(self, thread):
         """Whether another thread can run now. Keeps the result of its wait when that is over."""
         if thread["wait"] is not None and self._alerted(thread["wait"], thread):
@@ -397,6 +440,20 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
 
     api_RtlRemoveVectoredExceptionHandler = api_RemoveVectoredExceptionHandler
 
+    def api_AddVectoredContinueHandler(self, a):
+        handle = self._handle()
+        self.continue_handlers.insert(0 if a[0] & DWORD else len(self.continue_handlers), (handle, a[1]))
+        return handle
+
+    api_RtlAddVectoredContinueHandler = api_AddVectoredContinueHandler
+
+    def api_RemoveVectoredContinueHandler(self, a):
+        before = len(self.continue_handlers)
+        self.continue_handlers = [entry for entry in self.continue_handlers if entry[0] != a[0]]
+        return int(len(self.continue_handlers) < before)
+
+    api_RtlRemoveVectoredContinueHandler = api_RemoveVectoredContinueHandler
+
     def api_SetUnhandledExceptionFilter(self, a):
         self.top_filter, previous = a[0], self.top_filter
         return previous
@@ -404,19 +461,20 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
     def api_ExitThread(self, a):
         return self._end_thread(a[0] & DWORD)
 
-    def api_CloseHandle(self, a):
-        self._close_pipe(a[0])
-        self._close_named_object(a[0])
-        self._close_file(a[0])
-        self.reg_handles.pop(a[0], None)
-        return 1
-
     # Dispatch
 
     def system_call(self, name, a):
         """Answer a system call by its name without Nt. None when the emulator's own model should."""
         method = getattr(self, "nt_" + name, None)
         return method(a) if method else None
+
+    def nt_Continue(self, a):
+        self.pending_seh = ("restore", a[0])
+        return 0
+
+    def nt_RaiseException(self, a):
+        self.pending_seh = ("raise_record", a[0], a[1])
+        return 0
 
     def arguments(self):
         """The register arguments followed by those on the stack."""
@@ -426,6 +484,8 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
 
     def model(self, dll, name, a):
         """Answer an API call. Returns its result, a generator that calls guest code first, or None."""
+        if dll == "COM":
+            return self._com_call(name, a)
         if name in STARTUP_APIS and self.candidates:
             self._started(name, self._rp(self.mu.reg_read(self.SP)))
         if name in ("_initterm", "_initterm_e"):
@@ -463,3 +523,10 @@ class Loader64(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, System
 
     def system_modules(self):
         return ((module["base"], module["size"]) for module in self.dll_modules.values())
+
+    def _com_trampoline(self, name):
+        address = self.trap_base + TRAMPOLINES[name]
+        if address not in self.trap_to_api:
+            self.mu.mem_write(address, b"\xc3")
+            self.trap_to_api[address] = ("COM", name)
+        return address

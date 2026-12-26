@@ -263,7 +263,7 @@ def recover_run(box, execute, destination, started, deadline=None):
         if box.anti_checks:
             box.log.append("Anti-env checks satisfied: " + ", ".join(box.anti_checks))
     if unimplemented:
-        box.log.append("Unimplemented APIs (returned 1): " + ", ".join(
+        box.log.append("Unimplemented APIs: " + ", ".join(
             f"{name} x{count}" for name, count in sorted(unimplemented.items(), key=lambda kv: -kv[1])))
     if dumped:
         box.log.append(f"Carved {len(dumped)} dynamic stage-2 payload(s)")

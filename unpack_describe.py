@@ -215,6 +215,12 @@ CHECKS = tuple((kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
 ))
 
 
+# What scripts and command lines do besides starting programs. The model reads them and runs none of it.
+SCRIPT_ACTIONS = {"download-url": ("A script downloads from", "A script may download from"),
+                  "windows-tool": ("A script or command line runs a Windows tool", "A script or command line may run a Windows tool"),
+                  "add-type-source": ("A script compiles this code", "A script may compile this code")}
+
+
 def actions(report):
     """What the code did while the emulator ran it, as (what, detail) in the order of the report."""
     found = []
@@ -229,6 +235,13 @@ def actions(report):
         found += [("Wrote a file", f"{file['path']} ({file['size']:,} bytes)") for file in seen.get("files_written", ())]
         found += [("Changed the registry", f"{value['key']}\\{value['name']} = {value['value']}")
                   for value in seen.get("registry_written", ())]
+        found += [(SCRIPT_ACTIONS[action["kind"]][action["doubtful"]], action["value"])
+                  for action in seen.get("script_actions", ())
+                  if action["kind"] in SCRIPT_ACTIONS and action["value"] not in seen.get("commands", ())]
+        found += [("Set Windows to move a file at the next start" if move["target"] else
+                   "Set Windows to delete a file at the next start",
+                   move["source"] + (f" to {move['target']}" if move["target"] else ""))
+                  for move in seen.get("reboot_file_moves", ())]
         checks = {}
         for check in record.get("anti_checks") or ():
             kind = next((kind for kind, pattern in CHECKS if pattern.search(check)), "Made other checks that can reveal analysis")

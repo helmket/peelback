@@ -1,0 +1,265 @@
+"""Harmless fixtures for batch interpretation and the files a command sees when it starts."""
+
+import base64
+from io import BytesIO
+import ntpath
+import struct
+import tarfile
+import unittest
+import zipfile
+
+from tests.test_cli import pe_fixture
+from unpack_formats import find_libarchive
+from unpack_script import World, command_contexts, script_contexts
+from unpack_start import Start, dll_invocation, start_target, started_as
+from unpack_win32io import Win32IO
+
+
+ROOT = r"C:\Work"
+PC = {"%temp%": r"C:\Users\Alex\AppData\Local\Temp", "%appdata%": r"C:\Users\Alex\AppData\Roaming"}
+SCRIPT = ntpath.join(ROOT, "probe.cmd")
+
+
+def followed(command, files):
+    """What the files and launches are after a command line, the way the report reads them: every launch of a file other
+    than the script, as (run, command, doubtful), the bytes held in memory, and the contents of every file."""
+    io = Win32IO(None, 8, Start.first(b"parent", "parent.exe"), 0x140000000, {})
+    io.cwd = ROOT
+    io.expand = lambda text: PC.get(text.casefold(), text)
+    for name, data in files.items():
+        path = ntpath.join(ROOT, name)
+        io.disk[path.casefold()] = {"path": path, "data": bytearray(data.encode() if isinstance(data, str) else data)}
+    folder = ROOT
+    while folder.casefold() not in io.directories:
+        io.directories[folder.casefold()] = folder
+        folder = ntpath.dirname(folder)
+    io.note_started(command)
+    io.resolve_scheduled_launches()
+    scripts = {f'"{ntpath.join(ROOT, name)}"'.casefold() for name in files if name.startswith("go.")}
+    launches = {(way.run, way.command, way.uncertain) for item in (*io.disk.values(), *io.deleted_files)
+                for launch in item.get("launches", ()) if (way := io.reported_launch(launch))
+                if way.command.casefold() not in scripts}
+    return launches, set(value for _, value in io.script_bytes), {key: bytes(item["data"]) for key, item in io.disk.items()}
+
+
+def started(*commands):
+    return {("started", command, False) for command in commands}
+
+
+class FollowedBatchTests(unittest.TestCase):
+    def test_common_dropper_batch_files(self):
+        program = bytes(pe_fixture())
+        text = base64.b64encode(program).decode()
+        lines = "".join(f"echo {text[at:at + 64]}>>b64.txt\n" for at in range(0, len(text), 64))
+        digits = program.hex()
+        rows = "\n".join(digits[at:at + 100] for at in range(0, len(digits), 100))
+        cases = (
+            (lines + "certutil -decode b64.txt u.exe\nstart u.exe\n", {}, started(r'"C:\Work\u.exe"')),
+            # A loop over more lines of the script itself than a command line mentions files.
+            ('for /f "usebackq skip=4 delims=" %%a in ("%~f0") do echo %%a>>h.hex\ncertutil -decodehex h.hex h.exe\n'
+             "h.exe\nexit /b\n" + rows + "\n", {}, started(r'"C:\Work\h.exe"')),
+            ('mshta vbscript:Execute("CreateObject(""WScript.Shell"").Run ""a.exe 2"", 0:close")\n', {"a.exe": program},
+             started(r'"C:\Work\a.exe" 2')),
+        )
+        for code, files, expected in cases:
+            with self.subTest(code=code[:60]):
+                files = {**files, "go.bat": code.replace("\n", "\r\n")}
+                self.assertEqual(followed(r"cmd /c C:\Work\go.bat", files)[0], expected)
+
+
+class BatchTests(unittest.TestCase):
+    def run_batch(self, code, files=(), command="", direct=False):
+        disk = {ntpath.join(ROOT, name).casefold(): data for name, data in files}
+        if isinstance(code, str):
+            code = code.encode("ascii")
+        disk[SCRIPT.casefold()] = code
+        folders = {ROOT.casefold(), "c:\\", *(ntpath.dirname(path) for path in disk)}
+
+        def write(path, data):
+            disk[path.casefold()] = data
+            return True
+
+        world = World(exists=lambda path: path.casefold() in disk or path.casefold() in folders,
+                      directory=lambda path: path.casefold() in folders, read=lambda path: disk.get(path.casefold()),
+                      write=write, tree=lambda path: ((name, False) for name in disk if name.startswith(path.casefold() + "\\")))
+        steps = (command_contexts(code.decode(), world, ROOT) if direct else
+                 ((part, guard or maybe, folder)
+                  for line, maybe, cwd in script_contexts(SCRIPT, code, world, command, ROOT)
+                  for part, guard, folder in command_contexts(line, world, cwd, doubtful=maybe)))
+        seen = []
+        for line, doubtful, cwd in steps:
+            target, folder = start_target(line)
+            if not target:
+                continue
+            if folder:
+                cwd = ntpath.normpath(ntpath.join(cwd, folder))
+            for name in disk:
+                if not name.endswith(".exe") or world.state(name) is False:
+                    continue
+                if match := started_as(target, name, cwd):
+                    seen.append((ntpath.relpath(name, ROOT), match[0].partition('" ')[2], doubtful or world.state(name) is not True,
+                                 cwd, disk[name]))
+        return seen, disk, world
+
+    def test_for_range_nested_and_argument_suffix(self):
+        code = ("for /l %%i in (2,-1,1) do for %%J in (a b) do start %%J%%i.exe %%i\n"
+                "for /l %%i in (2,1,1) do ignored.exe\n"
+                "for /l %%i in (1,0,3) do (a1.exe zero&goto :eof)\n")
+        names = ("a2.exe", "b2.exe", "a1.exe", "b1.exe", "ignored.exe")
+        launches, _, _ = self.run_batch(code, [(name, b"probe") for name in names])
+        self.assertEqual(launches, [(name, name[1], False, ROOT, b"probe") for name in names[:4]] +
+                         [("a1.exe", "zero", False, ROOT, b"probe")])
+
+    def test_for_f_literals_files_and_command_output(self):
+        code = (
+            'for /f "tokens=2,* delims=," %%A in ("tag,a.exe,extra words") do start %%A "%%B"\n'
+            'for /f "usebackq skip=1 delims=" %%i in ("list file.txt") do start "" "%%i" from-file\n'
+            "for /f %%i in ('echo a.exe ^| findstr /l .exe') do start %%i from-command\n"
+            'for /f "delims=" %%i in ("one") do (\n'
+            ' for /f "delims=" %%J in ("two") do a.exe %%i %%J\n)\n')
+        launches, _, _ = self.run_batch(code, [("a.exe", b"a"), ("list file.txt", b"header\r\na.exe\r\n")])
+        self.assertEqual(launches, [("a.exe", args, False, ROOT, b"a")
+                                    for args in ('"extra words"', "from-file", "from-command", "one two")])
+
+    def test_argument_shift_exit_and_setlocal(self):
+        code = (
+            "@echo off\n"
+            "set n=a.exe\ncall :sub unused b\n"
+            'start "" "%~dp0%n%" root\nexit /b\n'
+            ":sub\nsetlocal enabledelayedexpansion\nshift /1\n"
+            'set "n=%~nx1.exe"\nstart "" "%~dp0!n!" %*\n'
+            'shift\nstart "" "%~f0.exe" shifted\nexit /b\nignored.exe\n')
+        launches, _, _ = self.run_batch(code, [("a.exe", b"a"), ("b.exe", b"b"), ("ignored.exe", b"x")])
+        self.assertEqual(launches, [("b.exe", "unused b", False, ROOT, b"b"),
+                                    ("b.exe", "shifted", False, ROOT, b"b"), ("a.exe", "root", False, ROOT, b"a")])
+
+    def test_set_arithmetic_prompt_and_choice(self):
+        code = (
+            "set /p name=<label.txt\n"
+            'set /a "count=(0x21 & 15) << 2, count+=2"\n'
+            "if %count% EQU 6 start %name% known\n"
+            "choice /c yn /t 1 /d y\n"
+            "if errorlevel 2 a.exe maybe\n"
+            "a.exe after\n")
+        launches, _, _ = self.run_batch(code, [("a.exe", b"a"), ("label.txt", b"a.exe\r\nignored.exe\r\n")])
+        self.assertEqual(launches, [("a.exe", "known", False, ROOT, b"a"), ("a.exe", "maybe", True, ROOT, b"a"),
+                                    ("a.exe", "after", False, ROOT, b"a")])
+
+    def test_embedded_text_and_launch_snapshot(self):
+        code = (
+            '@cls\nchcp 437 >nul\n'
+            'findstr /b /c:"::marker" "%~f0" > tagged.txt\n'
+            'more +11 "%~f0" > data.hex\n'
+            'certutil -decodehex data.hex a.exe 12 && start "" a.exe first\n'
+            'copy /b a.exe+extra.dat b.exe >nul\n'
+            'type extra.dat >a.exe\n'
+            'start "" b.exe second\n'
+            'start "" a.exe third\n'
+            'exit /b\n::marker\n4d5a\n')
+        launches, disk, _ = self.run_batch(code.replace("\n", "\r\n"), [("extra.dat", b"+")])
+        self.assertEqual(disk.get(ntpath.join(ROOT, "tagged.txt").casefold()), b"::marker\r\n")
+        self.assertEqual(launches, [(name, args, False, ROOT, data) for name, args, data in
+                                    (("a.exe", "first", b"MZ"), ("b.exe", "second", b"MZ+"), ("a.exe", "third", b"+"))])
+
+    def test_oem_and_utf8_batch(self):
+        for code in ('chcp 437 >nul\r\nstart "" "é.exe"'.encode("cp437"),
+                     ('chcp 65001 >nul\r\nstart "" "é.exe"').encode("utf-8-sig")):
+            with self.subTest(code=code):
+                launches, _, _ = self.run_batch(code, [("é.exe", b"a")])
+                self.assertEqual(launches, [("é.exe", "", False, ROOT, b"a")])
+
+    def test_unknown_control_flow_and_overlong_line(self):
+        code = ('echo ' + 'x' * 8200 + ' & a.exe beyond-limit\n'
+                'if %random% EQU 0 a.exe possible\n'
+                'if %random% EQU 0 exit /b\n'
+                'a.exe possible-after\n')
+        launches, _, world = self.run_batch(code, [("a.exe", b"a")])
+        self.assertEqual(launches, [("a.exe", args, True, ROOT, b"a") for args in ("possible", "possible-after")])
+        self.assertTrue(world.cut)
+
+    def test_call_set_carets_and_redirected_echo(self):
+        code = (
+            'set "name=zztest,exezz"\nset /a start=2\n'
+            'call set "target=%%name:~%start%,8%%"\nset "target=%target:,=.%"\n'
+            'if defined target (echo(first>data.txt&echo(sec^\nond>>data.txt)\n'
+            'if not exist data.txt ignored.exe\n'
+            'if defined target start %target% okay\n'
+            'if exist data.txt (exit /b 3) else (ignored.exe)\n')
+        launches, disk, _ = self.run_batch(code, [("test.exe", b"a"), ("ignored.exe", b"x")])
+        self.assertEqual(launches, [("test.exe", "okay", False, ROOT, b"a")])
+        self.assertEqual(disk[(ROOT + r"\data.txt").casefold()], b"first\r\nsecond\r\n")
+
+    def test_cmd_odd_quoting_and_start_directory(self):
+        code = r'cmd /c "start /wait /b "fixture" /d Bin a.exe "two words""'
+        self.assertEqual(self.run_batch(code, [(r"Bin\a.exe", b"a")], direct=True)[0],
+                         [(r"bin\a.exe", '"two words"', False, ROOT + r"\Bin", b"a")])
+        self.assertEqual(self.run_batch('cmd /c "a.exe marker"', [("a.exe", b"a")], direct=True)[0],
+                         [("a.exe", "marker", False, ROOT, b"a")])
+
+    def test_archive_tools_and_scoped_unknown_destination(self):
+        zipped, tarred = BytesIO(), BytesIO()
+        with zipfile.ZipFile(zipped, "w") as archive:
+            archive.writestr("a.exe", b"zip")
+        with tarfile.open(fileobj=tarred, mode="w") as archive:
+            member = tarfile.TarInfo("a.exe")
+            member.size = 3
+            archive.addfile(member, BytesIO(b"tar"))
+        code = ("7z x fixture.zip -o. -y\na.exe first\n"
+                "tar -xf fixture.tar\na.exe second\n"
+                "curl -o a.exe https://example.invalid/file\na.exe third\nb.exe unrelated\n")
+        launches, _, world = self.run_batch(code, [("fixture.zip", zipped.getvalue()), ("fixture.tar", tarred.getvalue()), ("b.exe", b"b")])
+        self.assertEqual(launches, [("a.exe", "first", False, ROOT, b"zip"), ("a.exe", "second", False, ROOT, b"tar"),
+                                    ("a.exe", "third", True, ROOT, b"tar"), ("b.exe", "unrelated", False, ROOT, b"b")])
+        self.assertIn(("download-url", "https://example.invalid/file", False), world.observations)
+
+    @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
+    def test_cabinet_extraction(self):
+        member = struct.pack("<IIHHHH", 2, 0, 0, 0, 0, 0) + b"a.exe\0"
+        block_at = 44 + len(member)
+        block = struct.pack("<IHH", 0, 2, 2) + b"MZ"
+        header = struct.pack("<4s5IBB5H", b"MSCF", 0, block_at + len(block), 0, 44, 0, 3, 1, 1, 1, 0, 0, 0)
+        cabinet = header + struct.pack("<IHH", block_at, 1, 0) + member + block
+        for tool in ("expand -f:* files.cab .", "extrac32 /y /e files.cab /l ."):
+            with self.subTest(tool=tool):
+                self.assertEqual(self.run_batch(tool + "\na.exe", [("files.cab", cabinet)])[0],
+                                 [("a.exe", "", False, ROOT, b"MZ")])
+
+    def test_robocopy_and_replace_keep_the_source_known(self):
+        code = "robocopy Source Copy a.exe\nCopy\\a.exe first\nreplace Source\\a.exe Dest\nDest\\a.exe second\nSource\\a.exe source\n"
+        launches, _, _ = self.run_batch(code, [(r"Source\a.exe", b"new"), (r"Dest\a.exe", b"old")])
+        self.assertEqual(launches, [(name, arg, False, ROOT, b"new")
+                                    for name, arg in ((r"copy\a.exe", "first"), (r"dest\a.exe", "second"),
+                                                      (r"source\a.exe", "source"))])
+
+    def test_launch_bytes_on_both_widths(self):
+        data = bytes(pe_fixture())
+        target = ntpath.join(ROOT, "payload.exe").casefold()
+        files = {"original.bin": data + b"1", "replacement.bin": data + b"2", "names.txt": b"original.bin\n",
+                 "probe.cmd": b'for /f %%p in (names.txt) do copy /b %%p payload.exe\r\nstart "" payload.exe alpha\r\n'
+                              b'copy /b replacement.bin payload.exe\r\nstart "" payload.exe beta\r\n'}
+        for width in (4, 8):
+            with self.subTest(width=width):
+                io = Win32IO(None, width, Start.first(b"", "sample.exe"), 0x400000, {})
+                io.directories[ROOT.casefold()] = ROOT
+                for name, contents in files.items():
+                    path = ntpath.join(ROOT, name)
+                    io.disk[path.casefold()] = {"path": path, "data": contents}
+                io.note_started("cmd /c " + SCRIPT, cwd=ROOT)
+                launches = io.disk[target]["launches"]
+                self.assertEqual([(way.command.rsplit(" ", 1)[-1], way.cwd, way.uncertain) for way in launches],
+                                 [("alpha", ROOT, False), ("beta", ROOT, False)])
+                self.assertEqual([io.file_versions[target, way.program_digest][-1:] for way in launches], [b"1", b"2"])
+
+    def test_rundll_shell_and_pcalua(self):
+        line = 'rundll32 shell32.dll,ShellExec_RunDLL a.exe "two words"'
+        self.assertEqual(self.run_batch(line, [("a.exe", b"a")], direct=True)[0],
+                         [("a.exe", '"two words"', False, ROOT, b"a")])
+        line = 'pcalua -a a.exe -d Bin -c "two words"'
+        self.assertEqual(self.run_batch(line, [(r"Bin\a.exe", b"a")], direct=True)[0],
+                         [(r"bin\a.exe", "two words", False, ROOT + r"\Bin", b"a")])
+        self.assertEqual(dll_invocation('rundll32 a.dll,#23 "two words"'),
+                         ("a.dll", (("rundll32", "#23", '"two words"'),)))
+
+
+if __name__ == "__main__":
+    unittest.main()

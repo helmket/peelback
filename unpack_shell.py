@@ -19,39 +19,41 @@ MAX_TOKENS = 2048  # Of one expression.
 MAX_NESTING = 16
 UTF16_BOM = (b"\xff\xfe", b"\xfe\xff")
 # A string of each language. One that nothing closes goes on to the end of its line or text, so that no quote is read twice.
-SCRIPT_STRINGS = {".ps1": PS_HERE + r"""|'(?:''|[^'])*'?|"(?:\x60.|""|[^"\x60])*"?""", ".vbs": r'"(?:""|[^"\n])*"?',
-                  ".js": r"""'(?:\\.|[^'\\\n])*'?|"(?:\\.|[^"\\\n])*"?""", ".bat": r'"[^"\n]*"?'}
+SCRIPT_STRINGS = {".ps1": PS_HERE + r"""|'(?:''|[^'])*'?|"(?:\x60.|""|[^"\x60])*"?""", ".bat": r'"[^"\n]*"?'}
 SCRIPT_LEX = {
     ".ps1": re.compile(r"""(<#.*?(?:#>|\Z)|(?<![^\s;{}()|&])\#[^\n]*)"""
                        r"""|""" + SCRIPT_STRINGS[".ps1"] + "|`.", re.S),
-    ".vbs": re.compile(SCRIPT_STRINGS[".vbs"] + r"""|('[^\n]*|(?<![^\s:])Rem(?=\s|:|$)[^\n]*)""", re.I),
-    ".js": re.compile(SCRIPT_STRINGS[".js"] + r"""|(//[^\n]*|/\*.*?(?:\*/|\Z))""", re.S),
 }
+# A list of numbers written out, as shellcode and small programs stand in a script.
+PS_NUMBERS = re.compile(r"(?:\s*(?:0[xX][\da-fA-F]{1,2}|\d{1,3})\s*,)+\s*(?:0[xX][\da-fA-F]{1,2}|\d{1,3})(?![\w.,])")
 BATCH_DUP = r"[<>]&[0-9]+"
 BATCH_ECHO = r"\becho\("
 FILE_VERBS = {"copy": "copy", "xcopy": "copy", "move": "move", "ren": "rename", "rename": "rename",
               "del": "delete", "erase": "delete"}
-MODELED_TOOLS = {"cmd", "powershell", "pwsh", "certutil", "wmic", "forfiles"}
+MODELED_TOOLS = {"cmd", "powershell", "pwsh", "certutil", "wmic", "forfiles", "conhost", "explorer", "pcalua", "rundll32"}
+# Tools that change Windows itself, which a reader wants to see although they start no program.
+WINDOWS_TOOLS = {"at", "attrib", "auditpol", "bcdedit", "bitsadmin", "certutil", "cipher", "curl", "diskpart", "diskshadow", "fsutil",
+                 "icacls", "net", "net1", "netsh", "powercfg", "reg", "sc", "schtasks", "setx", "shutdown", "subst", "takeown",
+                 "taskkill", "vssadmin", "wbadmin", "wevtutil", "wmic"}
+MAX_TOOL_LINES = 48
 # What leaves the contents of the files it names alone. Droppers use rights, firewall and Defender settings before a start.
 READ_COMMANDS = {"echo", "ping", "timeout", "type", "dir", "attrib", "if", "findstr", "gc", "gi", "gci", "ls", "unblock-file",
                  "out-null", "where", "start", "start-process", "saps", "invoke-item", "ii", "import-module", "ipmo", "icacls",
-                 "cacls", "takeown", "netsh", "taskkill", "tasklist", "fc", "setx", "net"}
+                 "cacls", "takeown", "netsh", "taskkill", "tasklist", "fc", "setx", "net", "net1", "more"}
 PS_READS = re.compile(r"(?:get|test|resolve|split|join|select|where|compare|measure|write|format|stop|wait)-\w+"
                       r"|\w+-(?:mppreference|netfirewallrule)", re.I)
 READ_METHODS = {"exists", "fileexists", "folderexists", "getfile", "getfolder", "getparentfoldername", "getabsolutepathname", "regread",
                 "readallbytes", "readalllines", "readalltext", "getfiles", "getdirectories", "expandenvironmentstrings"}
 # The tokens of an expression.
 EXPRESSION = {
-    ".ps1": re.compile(SCRIPT_STRINGS[".ps1"] + r"""|\$\{[\w:]+\}|\$[\w:]+|::|-[A-Za-z]+|\d+|[A-Za-z_][\w-]*|\S""", re.S),
-    ".vbs": re.compile(SCRIPT_STRINGS[".vbs"] + r'|\d+|[A-Za-z_]\w*|\S'),
-    ".js": re.compile(SCRIPT_STRINGS[".js"] + r"""|\d+|[A-Za-z_$][\w$]*|\S"""),
+    ".ps1": re.compile(SCRIPT_STRINGS[".ps1"] + r"""|\$\{[\w:]+\}|\$[\w:]+|::|\.\.|-[A-Za-z]+|0[xX][\da-fA-F]+|\d+|[A-Za-z_]\w*(?:-[A-Za-z_]\w*)*|\S""", re.S),
 }
 
 
 def _statements(text, kind):
     """Split command lists without splitting quotes or grouped statements."""
     batch = kind == ".bat"
-    quotes = SCRIPT_STRINGS[kind] + {".bat": r"|\^.|" + BATCH_ECHO + "|" + BATCH_DUP, ".ps1": "|`.", ".js": ""}[kind]
+    quotes = SCRIPT_STRINGS[kind] + {".bat": r"|\^.|" + BATCH_ECHO + "|" + BATCH_DUP, ".ps1": "|`."}[kind]
     tokens = re.compile(quotes + r"|(&&|\|\||[&|;\n(){}])", re.S | (re.I if batch else 0))
     opens, closes = ("(", ")") if batch else ("({", ")}")
     nesting, before, start = 0, "", 0
@@ -72,7 +74,9 @@ def _statements(text, kind):
             part = text[start:match.start()].strip()
             if token == "\n" and not batch and (
                     part[:2].casefold() == "if" and part.endswith(")") and
-                    (kind == ".js" or text[match.end():match.end() + 200].lstrip().startswith("{"))
+                    text[match.end():match.end() + 200].lstrip().startswith("{")
+                    or kind == ".ps1" and part.endswith("}") and re.match(r"do\b", part, re.I)
+                    and re.match(r"\s*(?:while|until)\s*\(", text[match.end():match.end() + 200], re.I)
                     or part.endswith("}") and re.match(r"\s*(?:else(?:if)?|catch|finally)\b",
                                                        text[match.end():match.end() + 200], re.I)):
                 continue
@@ -109,18 +113,33 @@ class World:
     """What scripts and command lines find around them. Each answer may be None for not known."""
 
     def __init__(self, expand=str, exists=lambda _: None, glob=lambda _: None, directory=lambda _: None,
-                 read=lambda _: None, write=lambda path, data: None, tree=lambda _: (), may_write=lambda _: True):
+                 read=lambda _: None, write=lambda path, data: None, tree=lambda _: (), may_write=lambda _: True,
+                 observe=None):
         self.expand, self.exists, self.glob, self.directory = expand, exists, glob, directory
         self.read, self.write, self.may_write = read, write, may_write
         self.tree = tree
         self.files, self.files_known = {}, True
         self.subtrees, self.patterns = {}, {}
+        self.readonly = {}
         self.write_room = MAX_WRITES
         self.work = MAX_WORK  # What all scripts of one launch have left together.
         self.cuts = 0
         self.active = True  # Scheduled commands have not changed the disk.
         self.job_files = None
         self.pending_jobs = []
+        self.observe = observe
+        self.observations = []
+
+    def observation(self, kind, value, doubtful):
+        entry = kind, value, doubtful or not self.active
+        if entry not in self.observations and self.within(len(self.observations) < 64) and self.spend(len(value)):
+            self.observations.append(entry)
+            if self.observe is not None:
+                self.observe(*entry)
+
+    def note_tool(self, command, doubtful):
+        if len(self.observations) < MAX_TOOL_LINES and _stem((split_command_line(command) or ("",))[0]) in WINDOWS_TOOLS:
+            self.observation("windows-tool", command, doubtful)
 
     @property
     def cut(self):
@@ -173,6 +192,7 @@ class World:
             self.files.clear()
             self.subtrees.clear()
             self.patterns.clear()
+            self.readonly.clear()
             self.files_known = False
             return
         key = path.casefold()
@@ -181,10 +201,13 @@ class World:
             return
         if tree:
             prefix = key.rstrip("\\") + "\\"
-            for facts in (self.files, self.subtrees, self.patterns):
+            for facts in (self.files, self.subtrees, self.patterns, self.readonly):
                 for name in list(facts):
                     if (name[0] if isinstance(name, tuple) else name).startswith(prefix):
-                        del facts[name]
+                        if facts is self.readonly and state is not False:
+                            facts[name] = None
+                        else:
+                            del facts[name]
             self.files[key, True] = self.subtrees[key] = state
         elif pattern:
             parent, mask = ntpath.split(key)
@@ -200,14 +223,18 @@ class World:
                     del self.files[name, directory]
         else:
             self.files[key, directory] = state
+            if not directory and state is False:
+                self.readonly.pop(key, None)
 
     @contextmanager
     def shadow_files(self):
         facts = self.files.copy(), self.subtrees.copy(), {path: masks.copy() for path, masks in self.patterns.items()}, self.files_known
+        readonly = self.readonly.copy()
         try:
             yield
         finally:
             self.files, self.subtrees, self.patterns, self.files_known = facts
+            self.readonly = readonly
 
     @contextmanager
     def forecasting(self, scheduled):
@@ -224,12 +251,15 @@ class World:
     @contextmanager
     def background_job(self, identity):
         changes, outer = {}, self.job_files
+        readonly = self.readonly.copy()
         with self.shadow_files():
             self.job_files = changes
             try:
                 yield
             finally:
                 self.job_files = outer
+                uncertain = [path for path, value in self.readonly.items() if readonly.get(path, False) is not value]
+        self.readonly.update(dict.fromkeys(uncertain))
         for effect, (path, _, _) in changes.items():
             _, tree, directory = effect
             if any(effect in pending for _, pending in self.pending_jobs):
@@ -353,8 +383,8 @@ class _Value:
 
     def made(self, value):
         """Every value that is read or built comes through here, which bounds its length and the memory of all together."""
-        size = len(value) if isinstance(value, (str, bytes, list)) else 1
-        if size > MAX_SCRIPT or not self.shell.world.spend(size):
+        size = len(value) if isinstance(value, (str, bytes, bytearray, list, range)) else 1
+        if not self.shell.world.within(size <= MAX_SCRIPT) or not self.shell.world.spend(size):
             raise _Unknown
         return value
 
@@ -375,39 +405,109 @@ class _Value:
 
     def expression(self):
         value = self.concatenation()
-        while self.kind == ".ps1" and self.peek().casefold() in ("-join", "-replace"):
-            if self.take().casefold() == "-join":
-                value = _joined(value if isinstance(value, list) else [value], _text(self.concatenation()))
+        while (op := self.peek().casefold()) in ("-join", "-replace", "-split"):
+            self.take()
+            if op == "-join":
+                value = _joined(value if isinstance(value, (list, bytes, bytearray, range)) else [value],
+                                _text(self.concatenation()))
                 continue
-            old = _text(self.term())
-            new = _text(self.term()) if self.accept(",") else ""
-            if not re.fullmatch(r"[\w #@!~,;:=%&'-]*", old):  # A regular expression.
+            old = _text(self.concatenation())
+            if op == "-split":
+                if not isinstance(value, str) or not old:
+                    raise _Unknown
+                if old == r"\s+":
+                    pattern = old
+                elif re.fullmatch(r"(?:[\w #@!~,;:=%&'/\x22-]|\\[.\[\]()+*?{}|^$\\])+", old):
+                    pattern = old
+                else:
+                    raise _Unknown
+                count = self.concatenation() if self.accept(",") else 0
+                if type(count) is not int or count < 0 or self.peek() == ",":
+                    raise _Unknown
+                parts = re.split(pattern, value, maxsplit=min(count - 1, MAX_TOKENS) if count > 1 else MAX_TOKENS, flags=re.I)
+                value = [value] if count == 1 else parts
+                if not self.shell.world.within(len(value) <= MAX_TOKENS):
+                    raise _Unknown
+                continue
+            new = _text(self.concatenation()) if self.accept(",") else ""
+            if "$" in new or not re.fullmatch(r"[\w #@!~,;:=%&'-]+", old):
                 raise _Unknown
             value = _replaced(_text(value), old, new, re.I)
+        compare = {"-eq": lambda a, b: a == b, "-ne": lambda a, b: a != b, "-lt": lambda a, b: a < b,
+                   "-le": lambda a, b: a <= b, "-gt": lambda a, b: a > b, "-ge": lambda a, b: a >= b}
+        if (op := self.peek().casefold()) in compare:
+            self.take()
+            other = self.concatenation()
+            if type(value) is not type(other) or not isinstance(value, (str, int)):
+                raise _Unknown
+            if isinstance(value, str):
+                value, other = value.casefold(), other.casefold()
+            value = compare[op](value, other)
+        bitwise = {"-bxor": int.__xor__, "-band": int.__and__, "-bor": int.__or__}
+        while (op := self.peek().casefold()) in bitwise:
+            self.take()
+            other = self.concatenation()
+            if type(value) is not int or type(other) is not int:
+                raise _Unknown
+            value = bitwise[op](value, other)
         return self.made(value)
 
     def concatenation(self):
-        value = self.formatted()
-        while self.peek() == "+" or self.kind == ".vbs" and self.peek() == "&":
-            sign, other = self.take(), self.formatted()
-            if isinstance(value, list):
-                value = list(self.shell.world.limit(value + (other if isinstance(other, list) else [other]), MAX_TOKENS))
-            elif sign == "+" and isinstance(value, int) and isinstance(other, int) and abs(value + other) < 1 << 32:
-                value += other
-            else:
+        value = self.product()
+        while self.peek() in ("+", "-"):
+            sign, other = self.take(), self.product()
+            if sign == "+" and isinstance(value, (list, bytes, bytearray, range)):
+                suffix = other if isinstance(other, (list, bytes, bytearray, range)) else [other]
+                if not self.shell.world.within(len(value) + len(suffix) <= MAX_SCRIPT):
+                    raise _Unknown
+                value = [*value, *suffix]
+            elif sign in ("+", "-") and type(value) is int and type(other) is int:
+                value = value + other if sign == "+" else value - other
+            elif sign == "+" and isinstance(value, str):
                 value = _joined((value, other))
+            else:
+                raise _Unknown
             self.made(value)
         return value
 
-    def formatted(self):
-        value = self.term()
-        if self.kind == ".ps1" and self.accept("-f"):
-            items = [self.term()]
-            while self.accept(","):
-                items.append(self.term())
-            parts = re.split(r"\{(\d{1,3})\}", _text(value))
-            value = _joined([items[int(part)] if index % 2 else part for index, part in enumerate(parts)])
+    def product(self):
+        value = self.formatted()
+        while self.peek() in ("*", "/", "%"):
+            op, other = self.take(), self.formatted()
+            if (type(value) is not int or type(other) is not int or op != "*" and other <= 0 or value < 0
+                    or op == "/" and value % other):  # A quotient that is no whole number is a Double.
+                raise _Unknown
+            value = value * other if op == "*" else value % other if op == "%" else value // other
+            if value >= 1 << 63:
+                raise _Unknown
         return value
+
+    def formatted(self):
+        value = self.span()
+        if self.accept("-f"):
+            items = [self.span()]
+            while self.accept(","):
+                items.append(self.span())
+            value = self.format(value, items)
+        return value
+
+    def span(self):
+        value = self.term()
+        if self.accept(".."):
+            end = self.term()
+            if type(value) is not int or type(end) is not int or not self.shell.world.within(abs(end - value) < MAX_SCRIPT):
+                raise _Unknown
+            step = 1 if end >= value else -1
+            return range(value, end + step, step)
+        return value
+
+    @staticmethod
+    def format(template, items):
+        parts = re.split(r"(\{\{|\}\}|\{\d{1,3}\})", _text(template))
+        if any("{" in part or "}" in part for part in parts[::2]):
+            raise _Unknown
+        parts[1::2] = [part[0] if part in ("{{", "}}") else items[int(part[1:-1])] for part in parts[1::2]]
+        return _joined(parts)
 
     def term(self):
         self.depth += 1
@@ -422,9 +522,19 @@ class _Value:
                 value = (self.method(value, chain, name.casefold(), self.listed("(", ")")) if self.peek() == "("
                          else self.member(value, chain, name))
                 chain = f"{chain}.{name}"
-            elif self.peek() == "[" and isinstance(value, (str, list)):
+            elif self.peek() == "[" and isinstance(value, (str, list, bytes, bytearray, range, dict)):
                 index = self.listed("[", "]")
-                value = value[index[0]] if len(index) == 1 else _joined([value[i] for i in index])
+                if isinstance(value, dict):
+                    if len(index) != 1 or not isinstance(index[0], str):
+                        raise _Unknown
+                    value = value.get(index[0].casefold())
+                elif len(index) != 1 or isinstance(index[0], range):
+                    indexes = index[0] if len(index) == 1 else index
+                    if not all(type(item) is int for item in indexes):
+                        raise _Unknown
+                    value = [value[i] for i in indexes]
+                else:
+                    value = value[index[0]]
             else:
                 self.depth -= 1
                 return value
@@ -444,35 +554,66 @@ class _Value:
         word = token.casefold()
         if token[0] in "'\"" or token.startswith(("@'", '@"')):
             return self.literal(token), ""
-        if token.isdigit():
-            return int(token[:10]), ""
-        if token == "(" or token == "@" and self.kind == ".ps1":
+        if token.isdigit() or word.startswith("0x"):
+            number = int(token, 16 if word.startswith("0x") else 10) if len(token) <= 20 else 1 << 64
+            if number >= 1 << 63 or word.startswith("0x") and number >= 1 << 31:
+                raise _Unknown
+            return number, ""
+        if token == "-":
+            value = self.term()
+            if type(value) is not int:
+                raise _Unknown
+            return -value, ""
+        if token == "$" and self.peek() == "(":
+            token = self.take()
+        if token in ("(", "@"):
+            if token == "(":
+                value = self.command_group()
+                if value is not None:
+                    return value, ""
             self.at -= token == "("
             values = self.listed("(", ")")
+            if token == "@" and len(values) == 1 and isinstance(values[0], (bytes, bytearray, list, range)):
+                return list(values[0]), ""
             return (values[0] if len(values) == 1 and token == "(" else values), ""
         if token == "[":
-            if self.kind == ".ps1":
-                return self.static(), ""
-            self.at -= 1
-            return self.listed("[", "]"), ""
-        if self.kind == ".ps1":
-            if word == "-join":
-                value = self.term()
-                return _joined(value if isinstance(value, list) else [value]), ""
-            if word == "join-path":
-                return self.join_path(), ""
-            if token[0] == "$":
-                return self.variable(token), ""
+            return self.static(), ""
+        if word == "-join":
+            value = self.span()
+            return _joined(value if isinstance(value, (list, bytes, bytearray, range)) else [value]), ""
+        if word == "-split":
+            return re.split(r"\s+", _text(self.span()).strip(), maxsplit=MAX_TOKENS), ""
+        if word == "join-path":
+            return self.join_path(), ""
+        if token[0] == "$":
+            return self.variable(token), word
+        raise _Unknown
+
+    def command_group(self):
+        """The value of a group after its "(" that holds a command, a pipeline or a long list of numbers.
+        None for a plain expression."""
+        start = self.tokens[self.at - 1].end()
+        word = re.compile(r"\s*([\w-]+|%)(?=\s|$|\))").match(self.text, start)
+        word = word[1].casefold() if word else ""
+        command = word in ("get-content", "gc", "new-object", "get-command", "gcm", "convertto-securestring")
+        numbers = PS_NUMBERS.match(self.text, start)
+        if not (command or numbers or word in self.shell.functions or "|" in self.text):
+            return None
+        if not self.shell.world.spend(len(self.text) - start):
             raise _Unknown
-        if word in ("true", "false"):
-            return word == "true", ""
-        if word == "new":
-            name = self.take().casefold()
-            return (self.function(name, self.listed("(", ")")) if self.peek() == "(" else None), ""
-        if self.peek() == "(":
-            return self.function(word, self.listed("(", ")")), token
-        name = word if self.kind == ".vbs" else token
-        return self.shell.names.get(name), name
+        inside, tail = _group(self.text[start - 1:], "(", ")")
+        end = len(self.text) - len(tail)
+        if numbers and self.text[numbers.end():].lstrip()[:1] == ")":
+            value = [int(item, 0) for item in numbers[0].split(",")]
+        elif command or word in self.shell.functions or any(before == "|" for before, _ in _statements(inside, ".ps1")):
+            value = self.shell.ps_assigned(inside, self.depth) if command else self.shell.ps_value_of(inside)
+            if value is None:
+                raise _Unknown
+        else:
+            return None
+        while self.at < len(self.tokens) and self.tokens[self.at].start() < end:
+            self.at += 1
+        return value
 
     def literal(self, token):
         here = token.startswith(("@'", '@"'))
@@ -485,37 +626,52 @@ class _Value:
             raise _Unknown
         else:
             body = token[1:-1]
-        if self.kind == ".vbs":
-            return body.replace('""', '"')
-        if self.kind == ".js":
-            return re.sub(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(.))",
-                          lambda m: m[3] if m[3] else chr(int(m[1] or m[2], 16)), body)
         if quote == "'":
             return body if here else body.replace("''", "'")
         escapes = r"\x60." if here else r'\x60.|""'
-        parts = re.split(r"(" + escapes + r"|\$\([^()]*\)|\$\{[\w:]+\}|\$(?:env:)?\w+)", body, flags=re.I)
+        parts = re.split(r"(" + escapes + r"|\$\((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\)|\$\{[\w:]+\}|\$(?:(?:env|script|global|local|using):)?\w+)", body, flags=re.I)
+        if any("$(" in part for part in parts[::2]):
+            raise _Unknown
         for index in range(1, len(parts), 2):
             part = parts[index]
             if part[0] == "$":
-                reader = _Value(part[2:-1] if part.startswith("$(") else part, self.kind, self.shell)
+                reader = _Value(part[1:] if part.startswith("$(") else part, self.kind, self.shell)
                 reader.depth, reader.work = self.depth + 1, self.work // 2
-                parts[index] = _text(reader.expression())
+                if not reader.complete:
+                    raise _Unknown
+                value = reader.expression()
+                if reader.at != len(reader.tokens):
+                    raise _Unknown
+                parts[index] = _text(value) if not isinstance(value, list) else _joined(value, " ")
                 self.work = reader.work
             else:
-                parts[index] = part[1]
+                parts[index] = {"0": "\0", "a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                                "v": "\v"}.get(part[1], part[1])
         return _joined(parts)
 
     def variable(self, token):
         name = token[1:].strip("{}")
         if name.casefold().startswith("env:"):
-            own = self.shell.names.get("$" + name.casefold())  # The script may have set it.
-            return own if isinstance(own, str) else self.environment(name[4:])
+            names = self.shell.ps_names(name.casefold())
+            key = "$" + name.casefold()
+            return self.environment(name[4:]) if key not in names else self.known(names[key])
         name = name.casefold()
+        if name == "pshome":
+            return self.known(self.shell.ps_home)
+        if name == "pscommandpath" and self.shell.path:
+            return self.shell.path
         if name == "psscriptroot" and self.shell.path:
             return ntpath.dirname(self.shell.path)
         if name == "pwd" and self.shell.cwd:
             return self.shell.cwd
-        value = {"null": "", "true": True, "false": False}.get(name, self.shell.ps_names(name).get("$" + name.split(":")[-1]))
+        if name.startswith("using:"):
+            return self.known(self.shell.names.get("$" + name))
+        automatic = {"null": "", "true": True, "false": False, "args": list(self.shell.arguments),
+                     "myinvocation": ("invocation",), "executioncontext": ("execution-context",)}
+        return self.known(automatic.get(name, self.shell.ps_names(name).get("$" + name.split(":")[-1])))
+
+    @staticmethod
+    def known(value):
         if value is None:
             raise _Unknown
         return value
@@ -547,48 +703,98 @@ class _Value:
         names = []
         while (token := self.take()) != "]" and len(names) < 12:
             names.append(token.casefold())
-        kind = "".join(names).removeprefix("system.")
-        if kind == "byte[" and self.peek() == "]":
-            self.take("]")
-            value = self.term()
-            if isinstance(value, (list, bytes)):
-                return bytes(value)
+        if token != "]":
             raise _Unknown
-        if kind in ("char", "string") and self.peek() != "::":
-            return chr(int(self.term())) if kind == "char" else _text(self.term())
+        kind = "".join(names).removeprefix("system.")
+        if kind.endswith("[") and self.peek() == "]":
+            self.take("]")
+            kind = kind[:-1] + "[]"
+        if kind in ("char", "string", "byte", "int", "int32", "char[]", "byte[]", "wmiclass") and self.peek() != "::":
+            value = self.term()
+            if kind == "wmiclass":
+                if isinstance(value, str) and value.casefold() in ("win32_process", r"\\.\root\cimv2:win32_process"):
+                    return ("win32-process",)
+                raise _Unknown
+            if kind == "byte[]":
+                return bytearray(value if isinstance(value, (list, bytes, bytearray, range)) else [int(value)])
+            if kind == "char[]":
+                items = value if isinstance(value, (str, list, bytes, bytearray, range)) else [value]
+                return [self.character(item) for item in items]
+            if kind == "char":
+                return self.character(value)
+            if kind == "string":
+                return _joined(value, " ") if isinstance(value, list) else _text(value)
+            number = int(value) if isinstance(value, (int, str)) and len(str(value)) <= 20 else None
+            if number is None or not (0 <= number <= 255 if kind == "byte" else -(1 << 31) <= number < 1 << 31):
+                raise _Unknown
+            return number
         self.take("::")
         member = self.take().casefold()
         arguments = self.listed("(", ")") if self.peek() == "(" else None
-        if kind == "text.encoding" and member in ("utf8", "unicode", "ascii", "default"):
-            return ("encoding", {"unicode": "utf-16le", "ascii": "ascii"}.get(member, "utf-8"))
+        if kind == "text.encoding":
+            if arguments is None and member in ("utf8", "unicode", "bigendianunicode", "ascii", "default"):
+                codec = {"unicode": "utf-16le", "bigendianunicode": "utf-16be", "ascii": "ascii",
+                         "default": self.shell.ps_default_encoding}.get(member, "utf-8")
+                return ("encoding", self.known(codec))
+            if member == "getencoding" and arguments is not None and len(arguments) == 1:
+                codecs = {65001: "utf-8", 1200: "utf-16le", 1201: "utf-16be", 20127: "ascii", 1252: "cp1252",
+                          28591: "latin-1", "utf-8": "utf-8", "utf-16": "utf-16le", "utf-16be": "utf-16be",
+                          "us-ascii": "ascii", "windows-1252": "cp1252", "iso-8859-1": "latin-1"}
+                key = arguments[0].casefold() if isinstance(arguments[0], str) else arguments[0]
+                return ("encoding", self.known(codecs.get(key)))
         if arguments is None:
-            raise _Unknown
+            return self.known(self.shell.ps_static(kind, member, arguments))
         if kind == "io.path" and member == "combine" and arguments:
             return _path(arguments)
         if kind == "io.path" and member == "gettemppath":
             return self.environment("TEMP") + "\\"
         if kind == "environment" and member == "getenvironmentvariable":
             return self.environment(_text(arguments[0]))
-        if kind == "convert" and member == "frombase64string":
+        if kind == "convert" and member == "frombase64string" and len(arguments) == 1:
             return base64.b64decode(_text(arguments[0]).translate({ord(c): None for c in " \t\r\n"}), validate=True)
-        if kind == "string" and member == "join":
+        if kind == "convert" and member == "fromhexstring" and len(arguments) == 1:
+            text = _text(arguments[0])
+            if not re.fullmatch(r"[\da-fA-F]*", text, re.ASCII):
+                raise _Unknown
+            return bytes.fromhex(text)
+        if kind == "convert" and member in ("tobyte", "toint32") and len(arguments) in (1, 2):
+            value = _text(arguments[0])
+            base = arguments[1] if len(arguments) > 1 else 10
+            if base not in (2, 8, 10, 16) or len(value) > 40 or "_" in value or base != 10 and value.startswith("-"):
+                raise _Unknown
+            number = int(value, base)
+            if base != 10 and member == "toint32" and 1 << 31 <= number < 1 << 32:
+                number -= 1 << 32
+            if not (0 <= number <= 255 if member == "tobyte" else -(1 << 31) <= number < 1 << 31):
+                raise _Unknown
+            return number
+        if kind == "string" and member in ("join", "concat", "format"):
+            if member == "concat":
+                return _joined(arguments[0] if len(arguments) == 1 and isinstance(arguments[0], list) else arguments)
+            if member == "format":
+                items = arguments[1] if len(arguments) == 2 and isinstance(arguments[1], list) else arguments[1:]
+                return self.format(arguments[0], items)
             items = arguments[1] if len(arguments) == 2 and isinstance(arguments[1], list) else arguments[1:]
             return _joined(items, _text(arguments[0]))
+        return self.known(self.shell.ps_static(kind, member, arguments))
+
+    @staticmethod
+    def character(value):
+        if isinstance(value, str) and len(value) == 1 and ord(value) <= 0xffff:
+            return value
+        if type(value) is int and 0 <= value <= 0xffff:
+            return chr(value)
         raise _Unknown
 
     def member(self, value, chain, name):
         word = name.casefold()
-        if word == "scriptfullname" and chain.casefold() == "wscript":
-            return self.shell.path
         if word == "currentdirectory" and self.shell.cwd:
             return self.shell.cwd
         if word in ("path", "fullname") and isinstance(value, str):
             return value
-        return self.shell.names.get(f"{chain}.{name}".casefold() if self.kind == ".vbs" else f"{chain}.{name}")
+        return self.known(self.shell.ps_member(value, chain, word))
 
     def method(self, value, chain, name, arguments):
-        if name == "createobject":
-            return self.function(name, arguments)
         if name == "expandenvironmentstrings":
             parts = re.split(r"(%[\w()]+%)", _text(arguments[0]))
             parts[1::2] = map(self.shell.expand, parts[1::2])
@@ -599,46 +805,54 @@ class _Value:
             return ntpath.dirname(_text(arguments[0]))
         if name == "buildpath":
             return _path(arguments[:2])
-        if name == "fromcharcode" and chain.casefold() == "string":
-            return _joined([chr(code) for code in arguments])
-        if name == "getstring" and isinstance(value, tuple) and isinstance(arguments[0], (bytes, list)):
-            return bytes(arguments[0]).decode(value[1])
+        if name in ("indexof", "lastindexof") and isinstance(value, str) and len(arguments) == 1:
+            found = _text(arguments[0])
+            return value.find(found) if name == "indexof" else value.rfind(found)
+        if name == "tochararray" and isinstance(value, str) and not arguments:
+            return list(value)
+        if name in ("substring", "remove", "insert") and isinstance(value, str):
+            if not 1 <= len(arguments) <= 2 or type(arguments[0]) is not int:
+                raise _Unknown
+            start = arguments[0]
+            if not 0 <= start <= len(value):
+                raise _Unknown
+            if name == "insert":
+                return _joined((value[:start], arguments[1], value[start:]))
+            size = arguments[1] if len(arguments) == 2 else len(value) - start
+            if type(size) is not int or not 0 <= size <= len(value) - start:
+                raise _Unknown
+            return value[start:start + size] if name == "substring" else value[:start] + value[start + size:]
+        if isinstance(value, tuple) and len(value) == 2 and value[0] == "encoding":
+            if name == "getstring" and len(arguments) in (1, 3) and isinstance(arguments[0], (bytes, bytearray, list)):
+                data = bytes(arguments[0])
+                if len(arguments) == 3:
+                    start, size = arguments[1:]
+                    if type(start) is not int or type(size) is not int or start < 0 or size < 0 or start + size > len(data):
+                        raise _Unknown
+                    data = data[start:start + size]
+                text = data.decode(value[1], "replace")
+                return text.replace("\ufffd", "?") if value[1] == "ascii" else text
+            if name == "getbytes" and len(arguments) == 1 and isinstance(arguments[0], str):
+                return arguments[0].encode(value[1], "replace")
         if isinstance(value, list) and name in ("join", "reverse"):
             return value[::-1] if name == "reverse" else _joined(value, _text(arguments[0]) if arguments else ",")
         if isinstance(value, str):
             if name == "replace":
                 old, new = map(_text, arguments)
-                return _replaced(value, old, new, count=1 if self.kind == ".js" else 0)
+                return _replaced(value, old, new)
             if name == "split":
                 separator = _text(arguments[0])
-                return list(self.shell.world.limit(value.split(separator, MAX_TOKENS) if separator else value, MAX_TOKENS))
+                if len(arguments) != 1 or not separator:
+                    raise _Unknown
+                parts = value.split(separator, MAX_TOKENS)
+                if not self.shell.world.within(len(parts) <= MAX_TOKENS):
+                    raise _Unknown
+                return parts
             if name in ("tolower", "tolowercase", "toupper", "touppercase"):
                 return value.upper() if "upper" in name else value.lower()
             if name in ("tostring", "trim"):
                 return value.strip() if name == "trim" else value
-        raise _Unknown
-
-    def function(self, name, arguments):
-        """The built-in functions of VBScript. Another call gives an object the model does not know."""
-        if name in ("createobject", "activexobject") and arguments and isinstance(arguments[0], str):
-            return {"scripting.filesystemobject": ("fso",), "wscript.shell": ("wsh",)}.get(arguments[0].casefold())
-        if self.kind != ".vbs":
-            return None
-        if name in ("chr", "chrw", "chrb"):
-            return chr(int(arguments[0]))
-        if name == "array":
-            return arguments
-        if name == "join":
-            return _joined(arguments[0], _text(arguments[1]) if len(arguments) > 1 else " ")
-        if name in ("strreverse", "lcase", "ucase", "trim", "cstr", "split", "replace"):
-            value = _text(arguments[0])
-            if name == "split":
-                return list(self.shell.world.limit(value.split(_text(arguments[1]) if len(arguments) > 1 else " ", MAX_TOKENS),
-                                                   MAX_TOKENS))
-            if name == "replace":
-                return _replaced(value, _text(arguments[1]), _text(arguments[2]))
-            return {"strreverse": value[::-1], "lcase": value.lower(), "ucase": value.upper(), "trim": value.strip()}.get(name, value)
-        return None
+        return self.known(self.shell.ps_method(value, chain, name, arguments))
 
 
 def _value(text, kind, shell):
@@ -658,7 +872,7 @@ def _value(text, kind, shell):
 def _commas(text, kind):
     """The parts of a list that top-level commas separate. The end of the statement or of an outer group ends it."""
     depth, start = 0, 0
-    for match in re.finditer(r"[()\[\]{},;:]" if kind == ".vbs" else r"[()\[\]{},;]", _script_code(text, kind, mask_strings=True)):
+    for match in re.finditer(r"[()\[\]{},;]", _script_code(text, kind, mask_strings=True)):
         if match[0] in "([{":
             depth += 1
         elif match[0] in ")]}" and depth:
@@ -837,8 +1051,10 @@ class Shell:
             return None
         path = absolute
         parent = self.parent(path)
-        if parent is False or self.exists(path, directory=True) is True or not world.may_write(path):
+        readonly = world.readonly.get(path.casefold(), False)
+        if parent is False or readonly is True or self.exists(path, directory=True) is True or not world.may_write(path):
             return False
+        doubtful = doubtful or readonly is None
         state = None
         if parent and not doubtful:
             state = "changed"
@@ -1048,7 +1264,7 @@ class Shell:
     def scope(self, names, delayed):
         self.names, self.delayed = names, delayed
 
-    def condition(self, expression, kind):
+    def condition(self, expression):
         """Return a known branch, or None when the model lacks its inputs."""
         expression, negated = expression.strip(), False
         depth = 0
@@ -1057,19 +1273,15 @@ class Shell:
             if not outer:
                 break
             depth += 1
-            if kind == ".ps1" and not self.world.within(depth <= MAX_NESTING):
+            if not self.world.within(depth <= MAX_NESTING):
                 return None
             negated ^= bool(outer[1])
             expression = (outer[2] or outer[3] or "").strip()
-        if expression.casefold() in (("$true", "$false") if kind == ".ps1" else ("true", "false")):
+        if expression.casefold() in ("$true", "$false"):
             return expression.casefold().endswith("true") != negated
-        if kind == ".ps1":
-            test = re.fullmatch(r"""(?:Test-Path\s+(?:-LiteralPath\s+|-Path\s+)?|\[(?:System\.)?IO\.File\]::Exists\(\s*)"""
-                                r"""("[^"]*"|'[^']*'|[^\s()]+)\s*\)?""", expression, re.I)
-        else:
-            test = re.fullmatch(r"\w+\.FileExists\s*\(\s*([^()]+)\s*\)", expression, re.I)
+        test = re.fullmatch(r"""(?:Test-Path\s+(?:-LiteralPath\s+|-Path\s+)?|\[(?:System\.)?IO\.File\]::Exists\(\s*)"""
+                            r"""("[^"]*"|'[^']*'|[^\s()]+)\s*\)?""", expression, re.I)
         if not test:
             return None
-        path = test[1].strip('"\'') if kind == ".ps1" else _value(test[1], kind, self)
-        known = self.exists(path) if isinstance(path, str) else None
+        known = self.exists(test[1].strip('"\''))
         return None if known is None else known != negated

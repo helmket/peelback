@@ -624,7 +624,7 @@ class SystemModelTests(unittest.TestCase):
                 ("go.ps1", "Get-Item .\\a.exe | Set-Content -Value hi; a.exe; Bin\\a.exe", ["?", "started"]),
                 ("go.ps1", "Get-ChildItem -File | ForEach-Object { Remove-Item $_.FullName }; a.exe; Bin\\a.exe", ["", "started"]),
                 ("go.ps1", "Get-Item .\\a.exe | Unknown-Cmd; a.exe; Bin\\a.exe", ["?", "started"]),
-                ("go.bat", "robocopy Bin somewhere & a.exe & Bin\\a.exe", ["started", "?"]),
+                ("go.bat", "robocopy Bin somewhere & a.exe & Bin\\a.exe", ["started", "started"]),
                 ("go.bat", "tool /p=*.exe & a.exe & Bin\\a.exe", ["?", "started"]),
                 ("go.bat", "tool B?n\\a.exe & a.exe & Bin\\a.exe", ["started", "?"]),
                 ("go.bat", "echo a.exe | unknown & a.exe & Bin\\a.exe", ["?", "started"]),

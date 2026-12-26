@@ -1,23 +1,21 @@
 """What a batch, PowerShell, VBScript or JScript file or a command line starts, read without running it."""
 
 import base64
-from itertools import islice
 import ntpath
 import re
-from subprocess import list2cmdline
 
-from unpack_batch import BatchFiles, CMD_RUNS, _forfiles_runs
+from unpack_batch import BATCH_TOOLS, OBSERVED_TOOLS, BatchFiles, CMD_RUNS, _cmd_arguments, _cmd_body, _forfiles_runs
 from unpack_powershell import PowerShell, _powershell_code
-from unpack_shell import MAX_SCRIPT, MAX_SCRIPT_LINES, MAX_SCRIPT_STARTS, MODELED_TOOLS, READ_METHODS, Shell, UTF16_BOM
-from unpack_shell import World, _branches, _call_values, _commas, _group, _method_command, _script_code, _script_string
-from unpack_shell import _statements, _unknown_start, _unread_target, _value
-from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, MAX_SHELLS, POWERSHELL_RUNS, _stem, shell_path, split_command_line
+from unpack_shell import MAX_SCRIPT, MODELED_TOOLS, Shell, UTF16_BOM
+from unpack_shell import World, _script_code, _script_string, _unknown_start, _unread_target
+from unpack_start import MAX_COMMAND_LINE, MAX_SHELLS, POWERSHELL_RUNS, _stem, dll_invocation, shell_path, split_command_line
 from unpack_start import start_target
+from unpack_wsh import SCRIPT_KINDS, run_script, script_text
+from unpack_wsh_syntax import MAX_SOURCE
 
-SCRIPT_STARTS = re.compile(r"\.(run|exec|shellexecute|create)\b", re.I)  # Methods of WScript.Shell, Shell.Application and WMI.
-SCRIPT_CALLS = re.compile(SCRIPT_STARTS.pattern + r"|\.(copy|move|delete|create)(file|folder)\b", re.I)
-UNKNOWN_METHOD = r"(?:\.|::)(\w+)(?=\s*\(|[ \t])"
-VBS_ENTER, VBS_LEAVE = object(), object()
+# Methods of WScript.Shell, Shell.Application and WMI. The code that mshta is given on its line is read where it runs.
+SCRIPT_STARTS = re.compile(r"""^(?!\s*(?:"[^"]*?|[^"\s]*?)mshta(?:\.exe)?"?\s+"?(?:vbscript|javascript|about):)"""
+                           r""".*?\.(run|exec|shellexecute|create)\b""", re.I | re.S)
 
 
 class _Shell(BatchFiles, PowerShell, Shell):
@@ -55,7 +53,7 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         return
     inner, folder = start_target(command)
     # PowerShell's own reader expands the lists and variables that the short way leaves as they are.
-    if inner != command and _stem(split_command_line(inner)[0]) in MODELED_TOOLS and not (
+    if inner != command and _stem(split_command_line(inner)[0]) in MODELED_TOOLS | BATCH_TOOLS | OBSERVED_TOOLS and not (
             POWERSHELL_RUNS.match(command) and _unread_target(inner)):
         current = shell_path(folder, cwd) if folder else cwd
         if current and folder and world.state(current, world.directory(current), directory=True) is not True:
@@ -64,13 +62,14 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         return
     shell = CMD_RUNS.match(command)
     if shell:
-        rest = command[shell.end():].strip()
-        plain = rest.count('"') == 2 and not re.search(r"[&<>()@^|]", rest) and "/s" not in shell[1].lower()
-        if rest.startswith('"') and not plain:
-            before, _, after = rest[1:].rpartition('"')
-            rest = before + after
-        delayed = shell[1].casefold().rfind("/v:on") > shell[1].casefold().rfind("/v:off")
-        for part, guard, folder in _Shell(world, cwd=cwd, delayed=delayed, doubtful=doubtful).batch(rest):
+        options = shell[1].casefold()
+        rest = _cmd_body(command[shell.end():].strip(), options, lambda path: _stem(path) in MODELED_TOOLS or
+                         ntpath.splitext(path)[1].casefold() in (".exe", ".com", ".bat", ".cmd"))
+        delayed = options.rfind("/v:on") > options.rfind("/v:off")
+        reader = _Shell(world, cwd=cwd, delayed=delayed, doubtful=doubtful)
+        if "/u" in options.split():
+            reader.batch_output_encoding = "utf-16le"
+        for part, guard, folder in reader.batch(rest, doubtful):
             yield from command_contexts(part, world, folder, depth + 1, doubtful or guard)
         return
     shell = POWERSHELL_RUNS.match(command)
@@ -78,6 +77,11 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         kind, code = _powershell_code(command[shell.end():].strip())
         reader = _Shell(world, cwd=cwd, doubtful=doubtful)
         reader.level = depth
+        executable = split_command_line(command)[0]
+        if _stem(executable) == "pwsh":
+            reader.ps_home, reader.ps_default_encoding = ntpath.dirname(executable) or None, "utf-8"
+        elif ntpath.isabs(executable):
+            reader.ps_home = ntpath.dirname(executable)
         if kind == "encodedcommand":
             try:
                 code = base64.b64decode(code.split(None, 1)[0].strip("\"'"), validate=True).decode("utf-16le")
@@ -100,6 +104,21 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         return
     program, *args = split_command_line(command)
     tool = _stem(program)
+    world.note_tool(command, doubtful)
+    if tool == "rundll32" and (invocation := dll_invocation(command)):
+        library, (call,) = invocation
+        target = {"shell32.dll": {"shellexec_rundll", "shellexec_rundlla", "shellexec_rundllw"},
+                  "url.dll": {"fileprotocolhandler"}}.get(library.casefold(), ())
+        if call[1].casefold() in target and call[2] and "://" not in call[2]:
+            yield from command_contexts(call[2], world, cwd, depth + 1, doubtful)
+            return
+    if tool in ("conhost", "pcalua", "explorer"):
+        action, current = _runner_command(tool, command, args, cwd, world)
+        if action:
+            yield from command_contexts(action, world, current, depth + 1, doubtful or current is None)
+            return
+        if action == "":
+            return
     if tool in ("wmic", "forfiles"):
         options = [arg.casefold() for arg in args]
         created = tool == "wmic" and {"process", "win32_process"} & set(options) and next(
@@ -121,129 +140,81 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         return
     if tool == "certutil" and _Shell(world, cwd=cwd).certutil(command, doubtful):
         return
+    if tool in BATCH_TOOLS and _Shell(world, cwd=cwd).batch_tool(command, doubtful):
+        return
+    observed = tool in OBSERVED_TOOLS | {"net", "net1"} and _Shell(world, cwd=cwd).observe_tool(tool, args, command, doubtful)
     if re.match(r'(?:"[^"]*?|[^"\s]*?)\bschtasks(?:\.exe)?"?\s', command, re.I):
         # SCHTASKS reads quotes inside the quotes of /tr as quotes around the program.
         command = re.sub(r"""(/tr\s+")(?:'([^'"]*)'|\\"([^"\\]*(?:\\(?!")[^"\\]*)*)\\")""",
                          lambda m: m[1] + (m[2] or m[3] or ""), command, flags=re.I)
-    world.unknown_command(inner, shell_path(folder, cwd) if folder else cwd)
-    yield command, doubtful, cwd
+    yield command, doubtful or tool == "at", cwd
+    if not observed:
+        world.unknown_command(inner, shell_path(folder, cwd) if folder else cwd)
+    if tool in ("mshta", "rundll32", "regsvr32", "wscript", "cscript"):
+        yield from _commands(_hosted(tool, command, args, world, cwd, doubtful), world, doubtful)
+
+
+def _runner_command(tool, command, args, cwd, world):
+    if not args:
+        return "", cwd
+    if tool == "explorer":
+        if args[0].casefold().startswith(("/select,", "/root,", "/idlist,")):
+            return "", cwd
+        if any(arg.startswith(("/", ",")) for arg in args):
+            return None, cwd
+        return (command[len(_cmd_arguments(command)[0]):].lstrip() if len(args) == 1 else None), cwd
+    if tool == "conhost":
+        tail = command[len(_cmd_arguments(command)[0]):].lstrip()
+        options = r"^(?:(?:--(?:headless|inheritcursor|vtmode|resizeQuirk)\s+)|(?:--(?:width|height|signal|server)\s+\S+\s+))*"
+        action = re.sub(options, "", tail, count=1, flags=re.I)
+        return (action if not action.startswith("-") else None), cwd
+    options = dict(zip((arg.casefold() for arg in args[::2]), args[1::2]))
+    if len(args) % 2 or not options.get("-a") or options.keys() - {"-a", "-d", "-c"}:
+        return None, cwd
+    if "-d" in options:
+        cwd = shell_path(options["-d"], cwd)
+        if cwd and world.state(cwd, world.directory(cwd), directory=True) is not True:
+            cwd = None
+    return '"' + options["-a"] + '" ' + options.get("-c", ""), cwd
+
+
+def _hosted(tool, command, args, world, cwd, doubtful):
+    """Script code that a command line holds itself or names with another extension than a script's."""
+    reader = _Shell(world, cwd=cwd, doubtful=doubtful)
+    named = engine = ""
+    if tool == "mshta":
+        tail = re.match(r'\s*(?:"[^"]*"|\S+)\s*(.*)', command, re.S)[1].strip()
+        if tail[:1] == '"' and tail[-1:] == '"' and re.match(r"(?i)(?:vbscript|javascript|about):", tail[1:]):
+            tail = tail[1:-1]
+        if inline := re.match(r"(?i)(vbscript|javascript|about):(.*)", tail, re.S):
+            kind = {"vbscript": "vbs", "javascript": "js", "about": ".hta"}[inline[1].lower()]
+            code = re.sub(r"(?i)\(\s*(?:window\.|self\.)?close(?:\(\))?\s*\)\s*$", "", inline[2])
+            yield from run_script(kind, code, reader)
+            return
+        named, engine = args[0] if args else "", ".hta"
+    elif tool == "rundll32":
+        if inline := re.search(r'(?i)javascript:.*?RunHTMLApplication\s*"?\s*;(.*)', command, re.S):
+            yield from run_script("js", inline[1].replace("%20", " "), reader)
+        return
+    elif tool == "regsvr32":
+        if any(_stem(arg) in ("scrobj", "scrobj.dll") for arg in args):
+            named, engine = next((arg[3:] for arg in args if arg[:3].lower() == "/i:"), ""), ".sct"
+    else:
+        chosen = next((arg[4:].lower() for arg in args if arg.lower().startswith("//e:")), "")
+        engine = "vbs" if chosen.startswith("vbs") else "js" if chosen.startswith(("jscript", "javascript")) else ""
+        named = next((arg for arg in args if not arg.startswith("//")), "")
+    if not named or not engine or "://" in named or ntpath.splitext(named)[1].lower() in SCRIPT_KINDS and tool != "regsvr32":
+        return
+    data = reader.read_file(reader.expand(named))
+    if data is not None:
+        reader.path = shell_path(reader.expand(named), cwd) or ""
+        reader.arguments = [arg for arg in args[args.index(named) + 1:]] if named in args else []
+        yield from run_script(engine, script_text(data), reader)
 
 
 def command_parts(command, exists=lambda _: None):
     """The shell commands whose execution can be established."""
     return tuple(part for part, doubtful in command_steps(command, str, exists) if not doubtful)
-
-
-def _js_statements(text, world, doubtful=False, depth=0, functions=None):
-    """Yield statements in the order they run. A function runs where it is called."""
-    if not world.within(depth <= MAX_SHELLS) or not world.spend(len(text)):
-        return
-    parts, top = [], functions is None
-    functions = {} if top else functions
-    for before, part in world.limit(_statements(text, ".js"), MAX_SCRIPT_LINES):
-        while True:
-            declared = re.match(r"function\s+(\w+)\s*\([^()]*\)\s*(?=\{)", part) or re.match(
-                r"(?:(?:var|let|const)\s+)?(\w+)\s*=\s*function\b[^{]*(?=\{)", part)
-            if not declared:
-                break
-            body, part = _group(part[declared.end():], "{", "}", ".js")
-            functions[declared[1]] = [body, False]
-            part = part.strip()
-        if part:
-            parts.append((before, part))
-    possible_throw = False
-    for before, part in parts:
-        guard = doubtful or before in ("&&", "||")
-        if re.match(r"throw\b", part):
-            return "maybe throw" if guard else "throw"
-        ended = None
-        condition = re.fullmatch(r"if\s*\((.*?)\)\s*(.+)", part, re.S)
-        block = re.match(r"(else|for|while|switch|try|do)\b[^{]*(?=\{)|[(!+~-]*function\b[^{]*(?=\{)", part)
-        loop = None if block else re.match(r"(?:for|while)\s*(?=\()", part)
-        if loop:
-            body = _group(part[loop.end():], "(", ")", ".js")[1].strip()
-            ended = yield from _js_statements(body, world, True, depth + 1, functions)
-        elif condition:
-            test = condition[1].strip()
-            yes, no = _branches(condition[2], "{", "}", ".js")
-            if test != "false":
-                ended = yield from _js_statements(yes, world, guard or test != "true", depth + 1, functions)
-            if test != "true" and no:
-                body, _ = _branches(no, "{", "}", ".js")
-                other = yield from _js_statements(body, world, guard or test != "false", depth + 1, functions)
-                ended = ended or other
-        elif block:
-            body, tail = _group(part[block.end():], "{", "}", ".js")
-            ended = yield from _js_statements(body, world, guard or block[1] not in (None, "try", "do"), depth + 1, functions)
-            if block[1] == "try":
-                if handler := re.match(r"\s*catch\s*\([^()]*\)\s*(?=\{)", tail):
-                    body, tail = _group(tail[handler.end():], "{", "}", ".js")
-                    if ended:
-                        ended = yield from _js_statements(body, world, guard or ended != "throw", depth + 1, functions)
-                if handler := re.match(r"\s*finally\s*(?=\{)", tail):
-                    body, _ = _group(tail[handler.end():], "{", "}", ".js")
-                    ended = (yield from _js_statements(body, world, guard, depth + 1, functions)) or ended
-        else:
-            for name in re.findall(r"(?<![\w.$])(\w+)\s*\(", _script_code(part, ".js", mask_strings=True)):
-                if name in functions and not functions[name][1]:
-                    functions[name][1] = not guard
-                    ended = yield from _js_statements(functions[name][0], world, guard, depth + 1, functions)
-                    if ended:
-                        break
-            if ended != "throw":
-                yield part, guard or bool(ended)
-        if ended == "throw":
-            return ended
-        if ended:
-            possible_throw = doubtful = True
-    if top:
-        for body, called in list(functions.values()):
-            if not called:
-                yield from _js_statements(body, world, True, 1, functions)
-    return "maybe throw" if possible_throw else None
-
-
-def _vbs_statements(text, world):
-    """Yield lines in the order they run. A procedure runs where it is called."""
-    main, procedures, inside = [], {}, None
-    for line in world.limit((part.strip() for line in text.splitlines() for part in _vbs_parts(line)), MAX_SCRIPT_LINES):
-        begin = re.match(r"(?:(?:public|private)\s+)?(?:default\s+)?(?:sub|function)\s+(\w+)", line, re.I)
-        if begin:
-            inside = procedures[begin[1].casefold()] = [[], False]
-        elif re.fullmatch(r"end\s+(?:sub|function)", line, re.I):
-            inside = None
-        elif line:
-            (main if inside is None else inside[0]).append(line)
-
-    def follow(lines, depth):
-        for line in lines:
-            if not world.spend(len(line) + 16):
-                return
-            called = re.match(r"(?:call\s+)?(\w+)(?!\s*=)(?=[\s(]|$)|\w+\s*=\s*(\w+)\s*(?=\(|$)", line, re.I)
-            name = (called[1] or called[2]).casefold() if called else ""
-            if name in procedures and world.within(depth < MAX_SHELLS):
-                procedures[name][1] = True
-                yield VBS_ENTER, False
-                yield from follow(procedures[name][0], depth + 1)
-                yield VBS_LEAVE, False
-            else:
-                yield line, False
-
-    yield from follow(main, 0)
-    for lines, called in procedures.values():
-        if not called:
-            yield from ((line, True) for line in lines)
-
-
-def _vbs_parts(line):
-    """The statements that colons separate on one line. What follows Then stays with its condition."""
-    start, code = 0, _script_code(line, ".vbs", mask_strings=True)
-    if re.match(r"\s*if\b.*\bthen\s+\S", code, re.I):
-        code = ""
-    for match in re.finditer(":", code):
-        yield line[start:match.start()]
-        start = match.end()
-    yield line[start:]
 
 
 def script_steps(path, data, expand, command="", *files):
@@ -257,208 +228,30 @@ def script_contexts(path, data, world, command="", cwd="", doubtful=False):
 
 def _script_contexts(path, data, world, command, cwd, doubtful):
     kind = ntpath.splitext(path)[1].lower()
-    if kind not in (".bat", ".cmd", ".ps1", ".vbs", ".js"):
+    if kind not in (".bat", ".cmd", ".ps1", *SCRIPT_KINDS):
         return
     arguments = split_command_line(command)[1:]
+    if kind in SCRIPT_KINDS:
+        shell = _Shell(world, path, arguments, cwd, doubtful=doubtful)
+        world.within(len(data) <= MAX_SOURCE)
+        yield from run_script(kind, script_text(data), shell)
+        return
     text = _script_string(data)
     if not world.within(len(data) <= MAX_SCRIPT):
         text = text[:text.rfind("\n") + 1]
     shell = _Shell(world, path, arguments, cwd, doubtful=doubtful)
     if kind in (".bat", ".cmd"):
+        raw = bytes(data[:MAX_SCRIPT])
+        if len(data) > MAX_SCRIPT:
+            raw = raw[:raw.rfind(b"\n") + 1]
         if data[:2] in UTF16_BOM:
             shell.doubtful = True
-        elif "\ufffd" in text:
-            text = bytes(data[:MAX_SCRIPT]).decode("cp1252", "replace")
-        yield from _commands(shell.batch(text), world, shell.doubtful)
+            raw = b""
+        yield from shell.batch_source(raw, text, command)
         return
-    if kind == ".vbs":
-        text = re.sub(r"[ \t]_[ \t]*\r?\n[ \t]*", " ", text)  # A statement that goes on on the next line.
     text = _script_code(text, kind)
-    if kind == ".ps1":
-        params = re.match(r"\s*param\s*\(([^()]*)\)\s*;?", text, re.I)
-        if params:
-            for name, value in zip(re.findall(r"\$\w+", params[1]), arguments):
-                shell.names[name.casefold()] = value
-            text = text[params.end():]
-        yield from shell.powershell(text)
-        return
-    yield from _script_lines(text, kind, shell)
-
-
-def _script_lines(text, kind, shell, unsure=False, depth=0, resume=False):
-    """Follow the statements of VBScript or JScript. Returns True when they end the script, "maybe" when they may."""
-    if kind == ".js":  # object['Run'] is object.Run.
-        text = re.sub(r"""(?<=[\w)\]])\[\s*(["'])([A-Za-z_]\w*)\1\s*\]""", r".\2", text)
-    blocks, frames, ended, raising = [], [], False, False
-    shell.wmi = shell.wmi or "win32_process" in text.casefold()
-    statements = (_js_statements if kind == ".js" else _vbs_statements)(text, shell.world)
-    for line, doubtful in shell.world.limit(statements, MAX_SCRIPT_LINES):
-        if line is VBS_ENTER:
-            frames.append((resume, len(blocks)))
-            resume = False
-            continue
-        if line is VBS_LEAVE:
-            resume, level = frames.pop()
-            del blocks[level:]
-            if raising and resume is not False:
-                ended, raising = ended or resume is None, False
-            if raising and not frames:
-                return True
-            continue
-        if raising:
-            continue
-        doubtful = doubtful or unsure
-        if not shell.step(line):
-            break
-        if kind == ".vbs":
-            line = line.strip()
-            if re.match(r"(?:end\s+(?:if|select)|next|loop|wend)\b", line, re.I) and blocks:
-                blocks.pop()
-                continue
-            if re.match(r"(?:select\s+case|for|do|while)\b", line, re.I):
-                blocks.append((None, None))
-                continue
-            if re.match(r"case\b", line, re.I):
-                continue
-            otherwise = re.fullmatch(r"else(?:if\s+(.+?)\s+then)?", line, re.I)
-            if otherwise and blocks:
-                _, taken = blocks[-1]
-                active = False if taken is True else (None if taken is None else
-                         shell.condition(otherwise[1], kind) if otherwise[1] else True)
-                blocks[-1] = active, taken if active is False else active
-                continue
-            branch = re.fullmatch(r"if\s+(.+?)\s+then(?:\s+(.*))?", line, re.I)
-            if branch:
-                active = shell.condition(branch[1], kind)
-                if not branch[2]:
-                    blocks.append((active, active))
-                    continue
-                line = branch[2]
-                tail = re.search(r"\s+else\s+", _script_code(line, kind, mask_strings=True), re.I)
-                if tail and active is not None:
-                    line = line[:tail.start()] if active else line[tail.end():]
-                    active = True
-            else:
-                active = True
-            guards = [current for current, _ in blocks]
-            if active is False or False in guards:
-                continue
-            doubtful = doubtful or active is None or None in guards
-            if re.fullmatch(r"on\s+error\s+(?:resume\s+next|goto\s+0)", line, re.I):
-                setting = "resume" in line.casefold()
-                resume = None if doubtful and resume != setting else setting
-                continue
-        doubtful = doubtful or ended
-        _assign(line, kind, shell, doubtful)
-        if line:
-            code = _script_code(line, kind, mask_strings=True)
-            quit_call = re.search(r"\bwscript\.quit\b", code, re.I)
-            if kind == ".vbs" and resume is not True and re.match(r"(?:call\s+)?err\s*\.\s*raise\b", code, re.I):
-                if not doubtful and resume is False:
-                    if not frames:
-                        return True
-                    raising = True
-                else:
-                    ended = True
-                continue
-            evaluated = re.search(r"(?<![\w.])(?:execute(?:global)?|eval)\b", code, re.I)
-            if evaluated:
-                source = _call_values(line[evaluated.end():], kind, shell)[0]
-                if not isinstance(source, str) or not shell.world.within(depth < MAX_SHELLS):
-                    yield "$unknown " + line, True, shell.cwd
-                else:
-                    end = yield from _script_lines(_script_code(source, kind), kind, shell, doubtful, depth + 1, resume)
-                    if end is True and not doubtful:
-                        return True
-                    ended = ended or bool(end)
-                continue
-            for match in shell.world.limit(re.finditer(SCRIPT_CALLS.pattern + "|" + UNKNOWN_METHOD, code, re.I), MAX_SCRIPT_STARTS):
-                if quit_call and quit_call.start() < match.start():
-                    break
-                values = _call_values(line[match.end():], kind, shell)
-                if match[4]:
-                    method = match[4].casefold()
-                    if method in ("regwrite", "regdelete"):
-                        owner = re.search(r"([\w$]+)\s*$", code[:match.start()])
-                        name = owner[1].casefold() if owner and kind == ".vbs" else owner[1] if owner else ""
-                        if shell.names.get(name) == ("wsh",) or not owner and re.search(
-                                r"""(?:CreateObject|ActiveXObject)\s*\(["']WScript\.Shell["']\s*\)\s*$""", line[:match.start()], re.I):
-                            if isinstance(values[0], str):
-                                key, _, value_name = values[0].rpartition("\\")
-                                if key and method == "regdelete":
-                                    args = ["reg", "delete", key, *(("/v", value_name) if value_name else ("/f",))]
-                                    yield list2cmdline(args), doubtful, shell.cwd
-                                elif key and len(values) > 1 and isinstance(values[1], (str, int)):
-                                    args = ["reg", "add", key, *(("/v", value_name) if value_name else ("/ve",))]
-                                    if len(values) > 2 and isinstance(values[2], str):
-                                        args += ["/t", values[2]]
-                                    yield list2cmdline(args + ["/d", str(values[1])]), doubtful, shell.cwd
-                            continue
-                    if method not in READ_METHODS:
-                        shell.world.doubt_paths(values, shell.cwd)
-                    continue
-                method = (match[1] or match[2]).casefold()
-                if match[2]:
-                    owner = re.search(r"([\w$]+)\s*$", code[:match.start()])
-                    name = owner[1].casefold() if owner and kind == ".vbs" else owner[1] if owner else ""
-                    if shell.names.get(name) == ("fso",) or not owner and re.search(
-                            r"""(?:CreateObject|ActiveXObject)\s*\(["']Scripting\.FileSystemObject["']\s*\)\s*$""",
-                            line[:match.start()], re.I):
-                        folder = match[3].casefold() == "folder"
-                        if method == "create" and folder:
-                            success = shell.mkdir(values[0], doubtful) if isinstance(values[0], str) else None
-                        else:
-                            success = shell.change_files(method, values[:1 if method == "delete" else 2], doubtful,
-                                                         replace=method == "copy" and (len(values) < 3 or values[2] is not False),
-                                                         directories=folder, recurse=folder)
-                        if success is False and kind == ".vbs" and resume is not True:
-                            if not doubtful and resume is False:
-                                if not frames:
-                                    return True
-                                raising = True
-                            else:
-                                ended = True
-                            break
-                    else:
-                        shell.world.doubt_paths(values, shell.cwd)
-                    continue
-                if not isinstance(values[0], str):
-                    yield line, True, shell.cwd
-                    continue
-                folder = shell.cwd
-                if method == "shellexecute" and len(values) > 2 and values[2] != "":
-                    folder = shell_path(values[2] if isinstance(values[2], str) else "$unknown", folder)
-                started = _method_command(method, [values[0], *(value if isinstance(value, str) else "" for value in values[1:2])])
-                started = re.sub(r"%[\w()]+%", lambda m: shell.expand(m[0]), shell.expand(started.strip()))
-                yield started, doubtful or method == "create" and not shell.wmi or bool(re.search(r"%[\w()]+%", started)), folder
-            if quit_call:
-                if not doubtful:
-                    return True
-                ended = True
-    return "maybe" if ended else False
-
-
-def _assign(line, kind, shell, doubtful):
-    """Note the variables that a statement of VBScript or JScript sets."""
-    declared = re.match(r"\s*(?:var|let|const|dim|set)\s+", line, re.I)
-    parts = _commas(line[declared.end() if declared else 0:], kind)
-    parts = shell.world.limit(parts, MAX_MENTIONS) if declared else islice(parts, 1)
-    for part in parts:
-        assignment = re.match(r"\s*([\w.]+)\s*([+&]?)=(?!=)(.*)", part, re.S)
-        if not assignment:
-            continue
-        key = assignment[1].casefold() if kind == ".vbs" else assignment[1]
-        value = _value(assignment[3], kind, shell)
-        if assignment[2]:
-            old = shell.names.get(key)
-            size = len(old) + len(value) if isinstance(old, str) and isinstance(value, str) else 0
-            value = old + value if size and size <= MAX_SCRIPT and shell.world.spend(size) else None
-        if key.casefold().endswith(".currentdirectory"):
-            shell.location(value if isinstance(value, str) else "$unknown", doubtful)
-        elif doubtful or value is None:
-            shell.names.pop(key, None)
-        else:
-            shell.names[key] = value
+    shell.ps_source = data
+    yield from shell.powershell(shell.ps_params(text, arguments))
 
 
 def script_commands(path, data, expand, command=""):

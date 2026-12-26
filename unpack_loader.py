@@ -31,6 +31,9 @@ from unpack_wincrypt import Aes, Rc4, crypt_guest, hash_guest
 
 DWORD = 0xFFFFFFFF
 STUB_BASE = 0x400000
+SCRIPT_BYTES = {"assembly-bytes": ("assembly that a script loads", "assembly.dll"),
+                "hosted-assembly": (".NET assembly that the program loads itself", "assembly.exe"),
+                "marshal-copy-bytes": ("code that a script puts into memory", "script-memory.bin")}
 MAX_CHILD_MEMORY = 96 * 1024 * 1024
 MIN_WRITTEN_CODE = 32  # Changed bytes of a program image.
 SAME_START = 16  # Bytes at the start of new code that may equal the code it replaces.
@@ -47,6 +50,8 @@ MAX_DECOMPRESSED = 64 * 1024 * 1024
 MAX_COMMANDS = 32
 MAX_WORDS = 64  # On one command line.
 PROCESS_PARAMETERS = {4: 0x38, 8: 0x60}  # Where ImagePathName is, with CommandLine behind it.
+CURRENT_DIRECTORY = {4: 0x24, 8: 0x38}
+PROCESS_STATUS = {2: 0xC0000034, 193: 0xC000007B, 267: 0xC000003A, 8: 0xC0000017}
 MAX_TEXT = 1 << 20
 RUNTIME_DLLS = ("msvcr", "ucrtbase", "vcruntime", "api-ms-win-crt", "msvcp", "crtdll", "ntdll")
 UUID_TEXT = re.compile(r"\{?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\}?")
@@ -54,12 +59,12 @@ IPV4_TEXT = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
 IPV6_TEXT = re.compile(r"[0-9a-fA-F:.]+")
 MAC_TEXT = re.compile(r"[0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5}")
 # _spawnl, _wexecvp and the rest: whether it comes back, and how it takes the arguments.
-RUN_PROGRAM = re.compile(r"_?(w?)(spawn|exec)([lv])p?e?")
+RUN_PROGRAM = re.compile(r"_?(w?)(spawn|exec)([lv])(p?)(e?)")
 CHARACTER_TEST = re.compile(r"_?isw?(upper|lower|digit|space|punct|cntrl|xdigit|alpha|alnum|graph|print)(?:_l)?")
 CHARACTER_KINDS = {"upper": 1, "lower": 2, "digit": 4, "space": 8, "punct": 16, "cntrl": 32, "xdigit": 128, "alpha": 0x100,
                    "alnum": 0x104, "graph": 0x114, "print": 0x114}
 SCAN = re.compile(r"%(\*?)(\d*)(hh|h|ll|l|I64|I32|w|j|z|t)?([a-zA-Z%]|\[\^?\]?[^\]]*\])|(\s+)|([^%\s])")
-SCANNED = {"d": r"[-+]?\d+", "u": r"[-+]?\d+", "i": r"[-+]?(?:0[xX][0-9a-fA-F]+|\d+)", "x": r"[-+]?(?:0[xX])?[0-9a-fA-F]+",
+SCANNED = {"d": r"[-+]?\d+", "u": r"[-+]?\d+", "i": r"[-+]?(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9]\d*)", "x": r"[-+]?(?:0[xX])?[0-9a-fA-F]+",
            "o": r"[-+]?[0-7]+", "f": r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", "s": r"\S+", "c": r"(?s:.)"}
 FORMAT = re.compile(r"%([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?(hh|h|ll|l|I64|I32|I|j|z|t|w)?([a-zA-Z%])")
 
@@ -117,7 +122,7 @@ class CRuntime:
             return method(a)
         runs = RUN_PROGRAM.fullmatch(name)
         if runs:
-            return self._run_program(a, bool(runs[1]), runs[2] == "exec", runs[3] == "l")
+            return self._run_program(a, name, runs)
         tested = CHARACTER_TEST.fullmatch(name)
         if tested:
             char = chr(a[0] & 0xFFFF)
@@ -432,22 +437,31 @@ class CRuntime:
                 text = self._text(pointer, is_wide, 1 << 16) if pointer else "(null)"
                 text = text[:precision]
             elif kind in "cC":
-                text = chr(fetch(4) & 0xFFFF)
+                # A narrow %c takes the low byte of the int, whatever the rest of it holds.
+                is_wide = (kind == "C") != wide if size not in ("l", "w", "h") else size != "h"
+                text = chr(fetch(4) & (0xFFFF if is_wide else 0xFF))
             elif kind in "feEgGaA":
                 value = struct.unpack("<d", struct.pack("<Q", fetch(8)))[0]
-                text = value.hex() if kind in "aA" else format(value, f".{6 if precision is None else precision}{kind}")
+                if kind in "aA":
+                    text = value.hex().upper() if kind == "A" else value.hex()
+                else:
+                    text = format(value, f"{'#' if '#' in flags else ''}.{6 if precision is None else precision}{kind}")
             elif kind in "diuxXop":
                 bits = 64 if size in ("ll", "I64", "j") or kind == "p" and self.PTR == 8 or (
-                    size in ("z", "t", "I") and self.PTR == 8) else 32
-                value = fetch(bits // 8) & (1 << bits) - 1
+                    size in ("z", "t", "I") and self.PTR == 8) else {"h": 16, "hh": 8}.get(size, 32)
+                value = fetch(8 if bits == 64 else 4) & (1 << bits) - 1
                 if kind in "di":
                     value -= (value >> bits - 1) << bits
                 digits = {"x": "x", "X": "X", "o": "o", "p": "X"}.get(kind, "d")
                 text = format(value, digits)
                 if kind == "p":
                     text = text.zfill(self.PTR * 2)
-                if precision:
+                if precision == 0 and not value:
+                    text = ""
+                elif precision:
                     text = text.zfill(precision + text.startswith("-"))
+                if "#" in flags and kind == "o" and not text.startswith("0"):
+                    text = "0" + text
                 if "#" in flags and kind in "xX" and value:
                     text = "0" + kind + (text.zfill(width - 2) if "0" in flags and "-" not in flags else text)
             else:
@@ -457,7 +471,8 @@ class CRuntime:
             if "-" in flags:
                 text = text.ljust(width)
             else:
-                text = text.zfill(width) if "0" in flags and kind not in "sScC" else text.rjust(width)
+                zeros = "0" in flags and kind not in "sScC" and (precision is None or kind not in "diuxXo")
+                text = text.zfill(width) if zeros else text.rjust(width)
             room -= len(text)
             return text
         return FORMAT.sub(expand, self._text(address, wide, 1 << 16))
@@ -499,6 +514,8 @@ class CRuntime:
     def crt_wsprintfW(self, a):
         return self._print(a[0], None, self._format(a[1], True, self._inline_arguments(2)), True)
 
+    crt_swprintf = crt_wsprintfW  # msvcrt's own swprintf takes no room.
+
     def crt_snprintf(self, a):
         return self._print(a[0], a[1], self._format(a[2], False, self._inline_arguments(3)), False)
 
@@ -517,11 +534,15 @@ class CRuntime:
     def crt_wvsprintfW(self, a):
         return self._print(a[0], None, self._format(a[1], True, self._listed_arguments(a[2])), True)
 
+    crt_vswprintf = crt_wvsprintfW
+
     def crt_vsnwprintf(self, a):
         return self._print(a[0], a[1], self._format(a[2], True, self._listed_arguments(a[3])), True)
 
     def crt_vsnprintf(self, a):
         return self._print(a[0], a[1], self._format(a[2], False, self._listed_arguments(a[3])), False)
+
+    crt_vsprintf_s, crt_vswprintf_s = crt_vsnprintf, crt_vsnwprintf
 
     def _common_print(self, wide):
         # The options argument is 64 bits wide and takes two stack slots in 32-bit code.
@@ -687,24 +708,120 @@ class CRuntime:
     def crt_perror(self, a):
         return self._write_text(0, self._text(a[0], False, 1 << 16) + ": error\n") and 0
 
-    def crt_getchar(self, a):
-        return 13  # Somebody pressed Enter.
+    # Input: a person who reads what is printed and presses Enter
 
-    crt_getch = crt_getwch = crt_getwchar = crt_getchar
+    def crt_getch(self, a):
+        self.key_at = None
+        return self._after_reading(13)
+
+    crt_getwch = crt_getche = crt_getwche = crt_getch
+
+    def crt_kbhit(self, a):
+        return int(self._key_waits())
+
+    def crt_getchar(self, a):
+        return self._after_reading(10 if self._typed_line() else DWORD)
+
+    crt_getwchar = crt_getchar
+
+    def crt_fgetc(self, a):
+        file = self.win32.files.get(self.streams.get(a[0]))
+        if file is None:
+            return self.crt_getchar(a)
+        chunk = bytes(file["data"][file["pos"]:file["pos"] + 1])
+        file["pos"] += len(chunk)
+        return chunk[0] if chunk else DWORD
+
+    crt_getc = crt_fgetc
+
+    def _get_line(self, buffer, room, stream, wide, keep_end):
+        """fgets and gets: a line from a file, or else what the person types."""
+        file = self.win32.files.get(self.streams.get(stream))
+        if file is None:
+            line = "\n" if self._typed_line() else ""
+        else:
+            width = 2 if wide and not file.get("text") else 1
+            rest = bytes(file["data"][file["pos"]:file["pos"] + 2 * MAX_TEXT])
+            end = rest.find(b"\n\0" if width == 2 else b"\n")
+            piece = rest[:end + width if end >= 0 else len(rest)][:(room - 1) * width]
+            file["pos"] += len(piece)
+            line = piece.decode("utf-16le" if width == 2 else "latin1", "replace").replace("\r\n", "\n")
+        if not line or not room:
+            return 0
+        self._store_text(buffer, (line if keep_end else line.rstrip("\r\n"))[:room - 1], wide)
+        return self._after_reading(buffer) if file is None else buffer
+
+    def crt_fgets(self, a):
+        return self._get_line(a[0], a[1] & DWORD, a[2], False, True)
+
+    def crt_fgetws(self, a):
+        return self._get_line(a[0], a[1] & DWORD, a[2], True, True)
+
+    def crt_gets(self, a):
+        return self._get_line(a[0], MAX_TEXT, 0, False, False)
+
+    def crt_gets_s(self, a):
+        return self._get_line(a[0], a[1], 0, False, False)
+
+    def _scan_typed(self, picture, wide, fetch, sized=False):
+        line = "\n" if self._typed_line() else ""
+        return self._after_reading(self._scan(line, self._text(picture, wide), wide, fetch, sized))
+
+    def crt_scanf(self, a):
+        return self._scan_typed(a[0], False, self._inline_arguments(1))
+
+    def crt_wscanf(self, a):
+        return self._scan_typed(a[0], True, self._inline_arguments(1))
+
+    def crt_scanf_s(self, a):
+        return self._scan_typed(a[0], False, self._inline_arguments(1), True)
+
+    def crt_wscanf_s(self, a):
+        return self._scan_typed(a[0], True, self._inline_arguments(1), True)
+
+    def crt_stdio_common_vfscanf(self, a):
+        first = 2 if self.PTR == 4 else 1
+        _, picture, _, arguments = (self._parameter(first + i) for i in range(4))
+        return self._scan_typed(picture, False, self._listed_arguments(arguments), bool(self._parameter(0) & 1))
+
+    def crt_stdio_common_vfwscanf(self, a):
+        first = 2 if self.PTR == 4 else 1
+        _, picture, _, arguments = (self._parameter(first + i) for i in range(4))
+        return self._scan_typed(picture, True, self._listed_arguments(arguments), bool(self._parameter(0) & 1))
+
+    # Lengths of what a format would give
+
+    def crt_scprintf(self, a):
+        return len(self._format(a[0], False, self._inline_arguments(1)))
+
+    def crt_scwprintf(self, a):
+        return len(self._format(a[0], True, self._inline_arguments(1)))
+
+    def crt_vscprintf(self, a):
+        return len(self._format(a[0], False, self._listed_arguments(a[1])))
+
+    def crt_vscwprintf(self, a):
+        return len(self._format(a[0], True, self._listed_arguments(a[1])))
 
     def crt_system(self, a):
         if a[0]:
-            self._launch("cmd /c " + self._text(a[0], False, 1024))
-        return 0
+            self._launch("cmd /c " + self._text(a[0], False, 1024), how="system")
+            return 0
+        return 1
 
     def crt_wsystem(self, a):
         if a[0]:
-            self._launch("cmd /c " + self._text(a[0], True, 1024))
-        return 0
+            self._launch("cmd /c " + self._text(a[0], True, 1024), how="_wsystem")
+            return 0
+        return 1
 
-    def _run_program(self, a, wide, replaces, listed):
+    def _run_program(self, a, name, variant):
         """The _spawn and _exec functions. The arguments follow each other in the call, or a pointer leads to them."""
+        wide, replaces, listed = bool(variant[1]), variant[2] == "exec", variant[3] == "l"
         first = 0 if replaces else 1
+        mode = 2 if replaces else a[0] & DWORD
+        if not 0 <= mode <= 4 or not a[first] or not a[first + 1]:
+            return -1
         fetch = self._inline_arguments(first + 1) if listed else self._listed_arguments(a[first + 1])
         words = []
         while len(words) < MAX_WORDS:
@@ -713,18 +830,49 @@ class CRuntime:
                 break
             words.append(self._text(pointer, wide))
         program = self._text(a[first], wide)
-        self._launch(" ".join([f'"{program}"', *words[1:]]), application=program)
-        if replaces or a[0] & DWORD == 2:  # _P_OVERLAY
+        if variant[4]:
+            item, _ = self.win32.resolve_process(f'"{program}"', fallback=self._system_process_file)
+            if item is None:
+                return -1
+            program = item["path"]
+        elif not ntpath.splitext(program)[1]:
+            program += ".exe"
+        environment = None
+        if variant[5]:
+            address = fetch(self.PTR) if listed and len(words) < MAX_WORDS else a[first + 2] if not listed else 0
+            if address:
+                environment, entry = {}, self._listed_arguments(address)
+                for _ in range(MAX_WORDS):
+                    if not (pointer := entry(self.PTR)):
+                        break
+                    key, sep, value = self._text(pointer, wide, 1024).partition("=")
+                    if key and sep:
+                        environment[key] = value
+        # The CRT callers can include quotes in the argument strings they supply.
+        command = " ".join(words)
+        process, thread, _ = self._start_child(command, program, False, environment=environment, how=name)
+        if not process:
+            return -1
+        del self.objects[thread]
+        if mode == 2:  # _P_OVERLAY
             return self._quit(0)
-        return 0 if a[0] & DWORD == 0 else self._handle()  # The exit code after _P_WAIT, or else the process.
+        if mode in (0, 4):  # _P_WAIT, _P_DETACH
+            del self.objects[process]
+            return 0
+        return process
 
     def crt_popen(self, a):
-        self.crt_system(a)
-        return self._open_stream("NUL", "w")
+        return self._command_stream(a, False)
 
     def crt_wpopen(self, a):
-        self.crt_wsystem(a)
-        return self._open_stream("NUL", "w")
+        return self._command_stream(a, True)
+
+    def _command_stream(self, a, wide):
+        mode = self._text(a[1], wide, 8) if a[1] else ""
+        if not a[0] or mode not in ("r", "rt", "rb", "w", "wt", "wb"):
+            return 0
+        self._launch("cmd /c " + self._text(a[0], wide, 1024), how="_wpopen" if wide else "_popen")
+        return self._open_stream("NUL", mode)
 
     # Startup
 
@@ -1407,12 +1555,13 @@ class DroppedFiles(Pipes):
         result = dll_export_rva(module["data"], module["pe"], name, code=False)
         return base + result[1] if result else 0
 
-    def _load_local_dll(self, file):
+    def _load_local_dll(self, file, how="DLL dependency"):
         """Map a guest DLL, bind its imports, and return its process-attach calls once."""
         path = file["path"].casefold()
         known = self.local_dlls.get(path)
         if known:
             return known["base"], []
+        self._sync_file(file["data"])
         data = bytes(file["data"])
         try:
             pe = type(self.pe).parse(data)
@@ -1439,11 +1588,13 @@ class DroppedFiles(Pipes):
             return self.win32.fail(193), []
         self.local_dlls[path] = {"path": file["path"], "base": base, "data": data, "pe": pe, "size": size}
         calls = self._bind_local_imports(base, size, self._dll_imports(data, pe), local_only=False)
+        dependencies = len(calls)
         attach = (base, 1, 0)
         calls.extend((base + rva, attach) for rva in parse_tls_callbacks(data, pe)[:8] if 0 < rva < size)
         if pe.entry_rva and 0 < pe.entry_rva < size:
             calls.append((base + pe.entry_rva, attach))
-        self.win32.note_started("", application=file["path"], mapped_dll=True)
+        if len(calls) > dependencies:
+            self.win32.note_started("", application=file["path"], mapped_dll=True, how=how)
         self.log.append(f"Loaded guest DLL {file['path']} at {base:#x}")
         return base, calls
 
@@ -1480,7 +1631,7 @@ class DroppedFiles(Pipes):
         if file:
             if name.startswith("LoadLibraryEx") and a[2] & 0x63:
                 return self.win32.fail(50), []
-            base, calls = self._load_local_dll(file)
+            base, calls = self._load_local_dll(file, name)
         else:
             dll = ntpath.basename(path)
             dll = dll.rstrip(".") if dll.endswith(".") else dll if "." in dll else dll + ".dll"
@@ -1585,6 +1736,24 @@ class DroppedFiles(Pipes):
     def nt_CreateTransaction(self, a):
         self._wp(a[0], self._object("transaction"))
         return 0
+
+    def api_CommitTransaction(self, a):
+        return self._end_file_transaction(a[0], True)
+
+    def api_RollbackTransaction(self, a):
+        return self._end_file_transaction(a[0], False)
+
+    def _end_file_transaction(self, handle, commit):
+        item = self.objects.get(handle, {})
+        if item.get("kind") != "transaction":
+            return self.win32.fail(6)
+        if item.get("ended"):
+            return self.win32.fail(6701)
+        if commit and (move := item.get("move")) and not self._move_file(*move):
+            return 0
+        item.pop("move", None)
+        item["ended"] = True
+        return 1
 
     def api_CreateFileMapping(self, a, wide):
         name = self._text(a[5], wide, 260) if len(a) > 5 and a[5] else ""
@@ -1826,24 +1995,57 @@ class DroppedFiles(Pipes):
         data = file["data"] if file else self.data if self.win32.is_program(source) else self._system_file(source)
         if data is None:
             return self.win32.fail(2)
+        existing = self.win32.created(target)
+        if self.win32.full_path(source).casefold() == self.win32.full_path(target).casefold() or existing and data is existing["data"]:
+            return self.win32.fail(32)
+        self._sync_file(data)
+        replaced = existing["data"] if existing else b""
+        if self.win32._disk_bytes() + len(data) - (len(replaced) if isinstance(replaced, bytearray) else 0) > unpack_win32io.MAX_DISK:
+            return self.win32.fail(112)
         copy = self.win32.open_created(target, 0x40000000, 2)
         return 1 if copy and self.win32.write(copy, bytes(data)) else 0
 
     def api_CopyFile(self, a, wide):
-        return self._copy(self._text(a[0], wide), self._text(a[1], wide))
+        source, target = (self._text(pointer, wide) for pointer in a[:2])
+        if a[2] and (self.win32.created(target) or self.win32.is_program(target)):
+            return self.win32.fail(80)
+        return self._copy(source, target)
 
-    api_CopyFileEx = api_CopyFile
+    def api_CopyFileEx(self, a, wide):
+        return self.api_CopyFile((*a[:2], a[5] & 1), wide)
 
     def api_MoveFile(self, a, wide):
         return self._move_file(self._text(a[0], wide), self._text(a[1], wide)) if a[1] else self.win32.fail(87)
 
     def api_MoveFileEx(self, a, wide):
+        source, target = self._text(a[0], wide), self._text(a[1], wide) if a[1] else ""
         if a[2] & 4:  # MOVEFILE_DELAY_UNTIL_REBOOT
+            if not source or source.startswith("\\\\") or target.startswith("\\\\"):
+                return self.win32.fail(87)
+            self.win32.note_reboot_move(self.win32.full_path(source), self.win32.full_path(target) if target else "")
             return 1
-        return self._move_file(self._text(a[0], wide), self._text(a[1], wide), bool(a[2] & 1)) if a[1] else self.win32.fail(87)
+        return self._move_file(source, target, bool(a[2] & 1)) if target else self.win32.fail(87)
 
     def api_MoveFileWithProgress(self, a, wide):
         return self.api_MoveFileEx((*a[:2], a[4]), wide)
+
+    def api_MoveFileTransacted(self, a, wide):
+        item = self.objects.get(a[5], {})
+        if item.get("kind") != "transaction":
+            return self.win32.fail(6)
+        if item.get("ended"):
+            return self.win32.fail(6701)
+        if "move" in item or a[4] & ~1:  # ponytail: one rename per transaction, with no cross-volume copy.
+            return self.win32.fail(50)
+        if not a[0] or not a[1]:
+            return self.win32.fail(87)
+        source, target = (self.win32.full_path(self._text(pointer, wide)) for pointer in a[:2])
+        if not self._can_remove_file(source.casefold()):
+            return 0
+        if ntpath.splitdrive(source)[0].casefold() != ntpath.splitdrive(target)[0].casefold():
+            return self.win32.fail(17)
+        item["move"] = source, target, bool(a[4] & 1)
+        return 1
 
     def _move_file(self, source, target, replace=False):
         key = self.win32.full_path(source).casefold()
@@ -1870,18 +2072,32 @@ class DroppedFiles(Pipes):
         item.pop("version", None)
         self.win32.disk[destination] = item
         for handle in self._file_handles(item["data"]):
-            handle["name"] = target
-        if id(item["data"]) in self.delete_on_close:
+            if handle["name"].casefold() == key:
+                handle["name"] = target
+        if self.delete_on_close.get(id(item["data"]), "").casefold() == key:
             self.delete_on_close[id(item["data"])] = target
         return 1
 
     def api_CopyFile2(self, a):
-        return 0 if self.api_CopyFile(a, True) else 0x80070002
+        return 0 if self._copy(self._text(a[0], True), self._text(a[1], True)) else 0x80070002
 
     def api_CreateHardLink(self, a, wide):
-        return self._copy(self._text(a[1], wide), self._text(a[0], wide))
+        target, source = (self.win32.full_path(self._text(pointer, wide)) for pointer in a[:2])
+        if ntpath.splitdrive(target)[0].casefold() != ntpath.splitdrive(source)[0].casefold():
+            return self.win32.fail(17)
+        if self.win32.created(target) or self.win32.is_program(target) or target.casefold() in self.win32.directories:
+            return self.win32.fail(183)
+        item = self.win32.process_file(source)
+        if item is None:
+            return self.win32.fail(2)
+        if len(self.win32.disk) >= unpack_win32io.MAX_REMOVED_PATHS:
+            return self.win32.fail(112)
+        read_only = item.get("readonly") or not isinstance(item["data"], bytearray)
+        self.win32.disk[target.casefold()] = {"path": target, "data": item["data"], "readonly": read_only}
+        return 1
 
-    api_ReplaceFile = api_CreateHardLink
+    def api_ReplaceFile(self, a, wide):
+        return self._copy(self._text(a[1], wide), self._text(a[0], wide))
 
     def api_SHFileOperation(self, a, wide):
         """Copy, move or rename files. The names are in lists."""
@@ -1935,55 +2151,76 @@ class DroppedFiles(Pipes):
         if len(self.commands) < MAX_COMMANDS and command[:1024] not in self.commands:
             self.commands.append(command[:1024])
 
-    def _launch(self, command, service=False, application="", suspended=False, cwd="", environment=None, child_pid=0):
+    def _launch(self, command, service=False, application="", suspended=False, cwd="", environment=None, child_pid=0,
+                *, how="", shell=False):
         """Record the start of a program. application is its file when the call named it apart from the command line."""
         command = command.strip()
         shown = with_program(application, command)
         self.log.append(f"Process {shown[:200]!r}{' (suspended)' if suspended else ''}")
         if not suspended:
             self._note_command(shown)
-            self.win32.note_started(command, service, application, cwd, environment=environment, child_pid=child_pid)
+            self.win32.note_started(command, service, application, cwd, environment=environment, child_pid=child_pid,
+                                    how=how, shell=shell)
 
     def api_WinExec(self, a):
         command = self._text(a[0], False, 1024)
-        if self.win32.removed_program(split_command_line(command)[0]):
+        file, command = self.win32.resolve_process(command, fallback=self._system_process_file)
+        if file is None:
+            self.win32.note_unfollowed(command, self.win32.cwd)
             return 2
-        file, _ = self.win32.resolve_process(command)
-        if file is not None:
+        if file["data"] is not None:
             self._sync_file(file["data"])
-        if self.win32.bad_executable(file):
+        if self.win32.bad_executable(file) or self.win32.needs_association(file):
             return 11
-        self._launch(command)
+        self._launch(command, application=file["path"], how="WinExec")
         return 33
 
-    def _shell_execute(self, file, parameters, directory, wide, process_out=0):
+    def _shell_execute(self, file, parameters, directory, wide, process_out=0, *, verb=0, api="ShellExecute", mask=0):
         file, parameters, cwd = (self._text(p, wide, 1024) if p else "" for p in (file, parameters, directory))
-        application = file.strip('"')
-        folder = self.win32.full_path(cwd) if cwd else None
-        if self.win32.removed_program(application, folder):
+        action = self._text(verb, wide, 128).casefold() if verb else "open"
+        if not file:
             return self.win32.fail(2)
-        command = f'"{file}" {parameters}' if " " in file and file[0] != '"' else f"{file} {parameters}"
+        if action not in ("open", "runas", "explore") or mask & 0x3:  # SEE_MASK_CLASSNAME / CLASSKEY
+            self.win32.note_unfollowed(f"{api} {action} {file}", cwd)
+            return self.win32.fail(1155)
+        if mask & 0x200:  # SEE_MASK_DOENVSUBST
+            file, parameters, cwd = (self.win32.expand(text) for text in (file, parameters, cwd))
+        application = file.strip('"')
+        folder = self.win32.full_path(cwd) if cwd else self.win32.cwd
+        normalized = self.win32.full_path(application, folder).rstrip("\\")
+        if normalized.casefold() in self.win32.directories:
+            return 1
+        if action == "explore":
+            return self.win32.fail(2)
         known, _ = self.win32.resolve_process(f'"{application}"', cwd=folder, fallback=self._system_process_file)
-        if known is not None:
+        if known is not None and known["data"] is not None:
             self._sync_file(known["data"])
         if self.win32.bad_executable(known):
             return self.win32.fail(193)
-        if process_out and known:
-            application = known["path"]
-        if process_out and ntpath.splitext(application)[1].casefold() in (".exe", ".com", ".bat", ".cmd"):
-            process, thread, _ = self._start_child(command, application, False, cwd)
+        application = known["path"] if known else application
+        command = f'"{application}" {parameters}'.rstrip()
+        how = f"{api} ({action})"
+        if known is None and (self.win32.removed_program(application, folder) or
+                              ntpath.splitext(application)[1].casefold() in (".exe", ".com", ".scr")):
+            self.win32.note_unfollowed(command, folder)
+            return self.win32.fail(2)
+        if process_out and known and ntpath.splitext(application)[1].casefold() in (".exe", ".com", ".scr", ".bat", ".cmd"):
+            process, thread, _ = self._start_child(command, application, False, cwd, how=how)
             if not process:
                 return 0
             del self.objects[thread]
             self._wp(process_out, process)
         else:
-            self._launch(command, application=application, cwd=cwd)
+            if known and not application.casefold().endswith(unpack_win32io.PROGRAMS + unpack_win32io.ASSOCIATED):
+                self.win32.note_unfollowed(command, folder)
+            else:
+                self._launch(command, application=application, cwd=cwd, how=how, shell=True)
         return 1
 
     def api_ShellExecute(self, a, wide):
-        if self._shell_execute(a[2], a[3], a[4], wide):
+        if self._shell_execute(a[2], a[3], a[4], wide, verb=a[1]):
             return 42
-        return 11 if self.win32.last_error == 193 else 2
+        return {193: 11, 1155: 31}.get(self.win32.last_error, 2)
 
     def api_ShellExecuteEx(self, a, wide):
         info = a[0]
@@ -1991,9 +2228,17 @@ class DroppedFiles(Pipes):
         if not info or self._u32(info) < process + self.PTR - info:
             return self.win32.fail(87)
         self._wp(process, 0)
+        mask = self._u32(info + 4)
         base = info + (0x18 if self.PTR == 8 else 0x10)
-        return self._shell_execute(self._rp(base), self._rp(base + self.PTR), self._rp(base + 2 * self.PTR), wide,
-                                   process if self._u32(info + 4) & 0x40 else 0)  # SEE_MASK_NOCLOSEPROCESS
+        instance = info + (0x38 if self.PTR == 8 else 0x20)
+        if mask & 0x4 and self._rp(instance + self.PTR):
+            self.win32.note_unfollowed("ShellExecuteEx with an item ID list", self.win32.cwd)
+            self._wp(instance, 2)
+            return self.win32.fail(2)
+        done = self._shell_execute(self._rp(base), self._rp(base + self.PTR), self._rp(base + 2 * self.PTR), wide,
+                                   process if mask & 0x40 else 0, verb=self._rp(base - self.PTR), api="ShellExecuteEx", mask=mask)
+        self._wp(instance, 42 if done else {193: 11, 1155: 31}.get(self.win32.last_error, 2))
+        return done
 
 
 class Child:
@@ -2145,12 +2390,12 @@ class ChildProcesses:
         return self._child_thread_handle(child, {"entry": entry, "suspend_count": int(suspended),
                                                  "started": not suspended, "apcs": []})
 
-    def _create_process(self, a, wide):
+    def _create_process(self, a, wide, how):
         application = self._text(a[0], wide, 1024) if a[0] else ""
         command = self._text(a[1], wide, 1024) if a[1] else ""
         cwd = self._text(a[7], wide, 1024) if a[7] else ""
         environment = self._process_environment(a[6], bool(a[5] & 0x400)) if a[6] else None
-        process, thread, child = self._start_child(command, application, bool(a[5] & 4), cwd, environment)
+        process, thread, child = self._start_child(command, application, bool(a[5] & 4), cwd, environment, how=how)
         if child is None:
             return 0
         flags, stdin = (0x3C, 0x50) if self.PTR == 8 else (0x2C, 0x38)
@@ -2177,15 +2422,21 @@ class ChildProcesses:
             address += len(raw) + width
         return values
 
-    def _start_child(self, command, application, suspended, cwd="", environment=None):
+    def _start_child(self, command, application, suspended, cwd="", environment=None, *, how="CreateProcess"):
         """Start a program. Returns the handles of its process and its thread, and its record."""
         file, command = self.win32.resolve_process(command, application, fallback=self._system_process_file)
         if file is None:
             self.win32.fail(2)
+            self.win32.note_unfollowed(with_program(application, command), cwd or self.win32.cwd)
+            return 0, 0, None
+        folder = self.win32.full_path(cwd) if cwd else self.win32.cwd
+        if cwd and ntpath.normpath(folder).casefold() not in self.win32.directories and not folder.casefold().startswith(unpack_win32io.SYSTEM_TREES):
+            self.win32.fail(267)
             return 0, 0, None
         self._sync_file(file["data"])
-        if self.win32.bad_executable(file):
+        if self.win32.bad_executable(file) or self.win32.needs_association(file):
             self.win32.fail(193)
+            self.win32.note_unfollowed(with_program(application, command), folder)
             return 0, 0, None
         name = ntpath.basename(file["path"])
         if file["data"] is not None:
@@ -2199,7 +2450,7 @@ class ChildProcesses:
         if not self._memory_available(len(image) + PAGE):
             self.win32.fail(8)
             return 0, 0, None
-        self._launch(command, application=application, suspended=suspended, cwd=cwd, environment=environment, child_pid=pid)
+        self._launch(command, application=application, suspended=suspended, cwd=folder, environment=environment, child_pid=pid, how=how)
         child = Child(name, pid, image, base, entry, self.PEB, self.PTR)
         child.path = file["path"]
         if suspended:
@@ -2209,7 +2460,13 @@ class ChildProcesses:
             if self.suspended_state_bytes + size > MAX_SUSPENDED_STATE:
                 environment, size = None, 0
             self.suspended_state_bytes += size
-            child.launch = command, application, self.win32.full_path(cwd) if cwd else self.win32.cwd, environment, inherited, size
+            frozen = None
+            if file is self.win32.own_file:
+                frozen = {**file, "launch_owner": file}
+            elif file["data"] is not None and (digest := self.win32._remember_file(file)):
+                data = self.win32.file_versions[file["path"].casefold(), digest]
+                frozen = {"path": file["path"], "data": data, "version": file["version"], "launch_owner": file}
+            child.launch = command, application, folder, environment, inherited, size, how, frozen, file["data"] is not None
         child.first_thread.update(suspend_count=int(suspended), started=not suspended)
         return (*self._add_child(child), child)
 
@@ -2234,38 +2491,60 @@ class ChildProcesses:
         return 1 if a[0] else self.win32.fail(122)
 
     def api_CreateProcess(self, a, wide):
-        return self._create_process(a, wide)
+        return self._create_process(a, wide, "CreateProcess" + ("W" if wide else "A"))
 
     def api_CreateProcessInternal(self, a, wide):
-        return self._create_process(a[1:], wide)
+        return self._create_process(a[1:], wide, "CreateProcessInternal" + ("W" if wide else "A"))
 
-    api_CreateProcessAsUser = api_CreateProcessInternal
+    def api_CreateProcessAsUser(self, a, wide):
+        return self._create_process(a[1:], wide, "CreateProcessAsUser" + ("W" if wide else "A"))
 
     def api_CreateProcessWithTokenW(self, a):
-        return self._create_process((a[2], a[3], 0, 0, 0, *a[4:9]), True)
+        return self._create_process((a[2], a[3], 0, 0, 0, *a[4:9]), True, "CreateProcessWithTokenW")
 
     def api_CreateProcessWithLogonW(self, a):
-        return self._create_process((a[4], a[5], 0, 0, 0, *a[6:11]), True)
+        return self._create_process((a[4], a[5], 0, 0, 0, *a[6:11]), True, "CreateProcessWithLogonW")
 
     def api_RtlCreateProcessParametersEx(self, a):
         """Put the program and its command line where NtCreateUserProcess looks for them."""
         block, place = self._heap(0x440), PROCESS_PARAMETERS[self.PTR]
         self._w32(block, 0x440, 0x440, 1)
-        for offset, text in ((0, a[1]), (2 * self.PTR, a[4] or a[1])):
-            self.mu.mem_write(block + place + offset, self._bytes(text, 2 * self.PTR))
+        for offset, text in ((CURRENT_DIRECTORY[self.PTR], a[3]), (place, a[1]), (place + 2 * self.PTR, a[4] or a[1])):
+            if text:
+                self.mu.mem_write(block + offset, self._bytes(text, 2 * self.PTR))
+        self._wp(block + place + 4 * self.PTR, a[5])
         self._wp(a[0], block)
         return 0
 
     api_RtlCreateProcessParameters = api_RtlCreateProcessParametersEx
 
+    def _native_child(self, parameters, suspended, how, image=""):
+        if not parameters:
+            self.win32.fail(87)
+            return 0, 0, None
+        place = parameters + PROCESS_PARAMETERS[self.PTR]
+        application = image or self._path_text(place)
+        command = self._counted_text(place + 2 * self.PTR, True)
+        cwd = self._path_text(parameters + CURRENT_DIRECTORY[self.PTR])
+        env = self._rp(place + 4 * self.PTR)
+        return self._start_child(command, application, suspended, cwd, self._process_environment(env, True) if env else None,
+                                 how=how)
+
     def nt_CreateUserProcess(self, a):
-        place = a[8] + PROCESS_PARAMETERS[self.PTR]
-        application, command = (self._path_text(place + offset) for offset in (0, 2 * self.PTR))
-        process, thread, _ = self._start_child(command, application, bool(a[7] & 1))
+        process, thread, _ = self._native_child(a[8], bool(a[7] & 1), "NtCreateUserProcess")
         if not process:
-            return 0xC0000034 if self.win32.last_error == 2 else 0xC0000017
+            return PROCESS_STATUS.get(self.win32.last_error, 0xC000000D)
         self._wp(a[0], process)
         self._wp(a[1], thread)
+        return 0
+
+    def api_RtlCreateUserProcess(self, a):
+        if not a[0] or not a[2] or not a[9]:
+            return 0xC000000D
+        process, thread, child = self._native_child(a[2], True, "RtlCreateUserProcess", self._path_text(a[0]))
+        if child is None:
+            return PROCESS_STATUS.get(self.win32.last_error, 0xC000000D)
+        self._wp(a[9] + self.PTR, process, thread, child.pid, child.pid + 4)
         return 0
 
     def nt_OpenProcess(self, a):
@@ -2302,7 +2581,10 @@ class ChildProcesses:
     def _running_child(self, identity):
         """A process that the sample started, or one that ran before and that it may open."""
         if identity in self.INJECTABLE and identity not in self.children:
-            return Child(self.INJECTABLE[identity], identity, pointer_size=self.PTR)
+            child = Child(self.INJECTABLE[identity], identity, pointer_size=self.PTR)
+            if child.name == "explorer.exe":  # The shell is not in the system folder, and programs check where it is.
+                child.path = unpack_win32io.WINDOWS_DIR + "\\explorer.exe"
+            return child
         return self.children.get(identity)
 
     def _open_child_thread(self, identity):
@@ -2324,7 +2606,7 @@ class ChildProcesses:
         if child.exit_code is not None:
             return self.win32.fail(5)
         if child.launch:
-            self.suspended_state_bytes -= child.launch[-1]
+            self.suspended_state_bytes -= child.launch[5]
             child.launch = None
         child.exit_code = code
         return 1
@@ -2564,14 +2846,17 @@ class ChildProcesses:
         if thread.pop("entry_pending", False) or first_run:
             self._child_start(child, thread["entry"], "resumed")
         if thread is child.first_thread and child.launch:
-            command, application, cwd, environment, inherited, size = child.launch
+            command, application, cwd, environment, inherited, size, how, image, had_image = child.launch
             self.suspended_state_bytes -= size
             child.launch = None
             self._note_command(with_program(application, command))
             if not child.written and not child.shared:  # Otherwise the process runs what the sample wrote into it.
+                if had_image and image is None:
+                    self.win32.note_unfollowed(with_program(application, command), cwd)
+                    return 1
                 context = self._launch_state(environment, inherited=inherited)
                 self.win32.note_started(command, application=application, cwd=cwd, environment=environment,
-                                        context=context, child_pid=child.pid)
+                                        context=context, child_pid=child.pid, how=f"{how} (resumed)", image=image)
         return 1
 
     def _suspend_child_thread(self, thread):
@@ -2790,7 +3075,12 @@ class ChildProcesses:
                           for child in self.children.values()],
             "files_written": [{"path": file["path"], "size": len(file["data"])} for file in self._changed_files()
                               if file["data"] != file.get("known")][:64],
-            "registry_written": self.registry_written,
+            "registry_written": [*self.registry_written, *self.win32.registry_imports],
+            "potential_launch_values": [{"key": key, "name": name, "value": value}
+                                        for (key, name), value in self.win32.potential_starts.items()],
+            "script_actions": [{"kind": kind, "value": value, "doubtful": doubtful}
+                               for (kind, value), doubtful in self.win32.script_actions.items()],
+            "reboot_file_moves": [{"source": source, "target": target or None} for source, target in self.win32.reboot_moves],
             "printed": self.win32.printed.splitlines()[:40],
         }
         return {name: items for name, items in found.items() if items}
@@ -2827,6 +3117,8 @@ class ChildProcesses:
             for base in child.regions:
                 payloads.extend(self._live_child_payloads(child, base))
         payloads += [(f"piped into {program}", f"{program}.stdin", data, None) for program, data in self.piped_inputs()]
+        payloads += [(*SCRIPT_BYTES[kind], data, "uncertain" if doubtful else True)
+                     for (kind, data), doubtful in self.win32.script_bytes.items()]
         return payloads + [(WRITTEN_TO + file["path"], ntpath.basename(file["path"]), bytes(file["data"]),
                             max((launch.run for launch in file.get("launches", ())), key=RUN_RANK.get, default=None))
                            for file in self._changed_files()]

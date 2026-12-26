@@ -2,12 +2,16 @@
 
 import ast
 import base64
+from contextlib import closing
 from fnmatch import fnmatchcase
-from io import BytesIO
+from io import BytesIO, StringIO
+from itertools import islice, repeat
 import ntpath
 import operator
 import re
+from urllib.parse import urlsplit
 
+from unpack_formats import DECODER_ERRORS, FormatError, archive_members, decode_stream, detect_format
 from unpack_shell import BATCH_DUP, FILE_VERBS, MAX_FILE, MAX_SCRIPT_LINES, _Output, _branches, _changed, _group
 from unpack_shell import _statements
 from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, MAX_SHELLS, _stem, cmd_head, shell_path, split_command_line
@@ -16,8 +20,9 @@ MAX_SCOPES = 32  # SETLOCAL inside SETLOCAL, as in cmd.exe.
 # What may stand in front of a command in cmd.exe.
 CMD_RUNS = re.compile(r'(?:"[^"]*?\bcmd(?:\.exe)?"|(?:[^\s"]*[\\/])?cmd(?:\.exe)?)((?:\s*/(?![ckr])[a-z](?::\w+)?)*)\s*/[ckr]\s*', re.I)
 BATCH_COMMENT = re.compile(r"\s*@?\s*(?:::|rem(?:\s|$))", re.I)
+PATH_MODIFIER = r"~(?i:[fdpnxsatz]*)(?:\$\w+:)?"
 # cmd.exe reads %names% before it splits a line, and !names! when the command runs. One pass from left to right.
-BATCH_PERCENT = re.compile(r"%(?:(?P<percent>%)|(?P<star>\*)|(?P<modifier>~[a-z]*)?(?P<digit>[0-9])"
+BATCH_PERCENT = re.compile(r"%(?:(?P<percent>%)|(?P<star>\*)|(?P<modifier>" + PATH_MODIFIER + r")?(?P<digit>[0-9])"
                            r"|(?P<name>[^%:\n]+)(?::(?P<change>[^%\n]*))?%)", re.I)
 BATCH_DYNAMIC = {"cd", "cmdcmdline", "cmdextversion", "date", "errorlevel", "highestnumanodenumber", "random", "time"}
 BATCH_DELAYED = re.compile(r"!(?P<name>[^!:\n]+)(?::(?P<change>[^!\n]*))?!")
@@ -25,41 +30,96 @@ BATCH_CARET = re.compile(r'("[^"\n]*"?)|\^(.?)')
 BATCH_REDIRECT = re.compile(r'"[^"\n]*"|\^.|(?:(?<![^\s)])([0-9]))?(' + BATCH_DUP
                             + r'|(>>?|<)\s*("[^"]*"|[^\s<>&|)]+))')
 CMD_BUILTINS = FILE_VERBS.keys() | {"goto", "call", "exit", "cd", "chdir", "pushd", "popd", "echo", "set",
-                                    "if", "for", "start", "md", "mkdir", "rd", "rmdir"}
+                                    "if", "for", "start", "md", "mkdir", "rd", "rmdir", "shift", "setlocal", "endlocal",
+                                    "rem", "type", "chcp"}
+CMD_ARGS = re.compile(r'(?:"[^"]*"|[^\s;=,"])+')
+COMPARISONS = {"equ": operator.eq, "neq": operator.ne, "lss": operator.lt, "leq": operator.le,
+               "gtr": operator.gt, "geq": operator.ge}
+BATCH_TOOLS = {"7z", "7za", "7zr", "unrar", "tar", "expand", "extrac32", "makecab", "robocopy", "replace"}
+OBSERVED_TOOLS = {"at", "bcdedit", "bitsadmin", "curl", "mklink", "subst", "vssadmin", "waitfor"}
+BATCH_CODEPAGES = {"437": "cp437", "850": "cp850", "1252": "cp1252", "65001": "utf-8"}
+BATCH_URL = re.compile(r"(?:https?|ftp)://", re.I)
+CURL_VALUES = {"-A", "-b", "-c", "-d", "-e", "-H", "-u", "-U", "-x", "-X", "-K", "--header", "--data", "--data-raw",
+               "--cookie", "--cookie-jar", "--proxy", "--user", "--proxy-user", "--request", "--referer", "--user-agent", "--config"}
+
+
+def _cmd_arguments(text):
+    return tuple(match[0] for match in CMD_ARGS.finditer(text))
+
+
+def _cmd_body(text, options, executable):
+    quoted = re.match(r'"([^"]+)"', text)
+    plain = (quoted and executable(quoted[1]) and text.count('"') == 2 and
+             not re.search(r"[&<>()@^|]", text) and "/s" not in options.split())
+    if text.startswith('"') and not plain:
+        before, _, after = text[1:].rpartition('"')
+        return before + after
+    return text
 
 
 def _arithmetic(text, names):
     """The whole number that SET /A computes from numbers and known variables, or None."""
     signs = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
-             ast.Div: lambda a, b: int(a / b), ast.Mod: lambda a, b: a - b * int(a / b)}
+             ast.Div: lambda a, b: int(a / b), ast.Mod: lambda a, b: a - b * int(a / b),
+             ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor,
+             ast.LShift: lambda a, b: a << (b & 31), ast.RShift: lambda a, b: a >> (b & 31)}
+    unary = {ast.UAdd: operator.pos, ast.USub: operator.neg, ast.Invert: operator.invert}
+
+    def signed(value):
+        return (value + 2**31) % 2**32 - 2**31
 
     def number(node):
         if isinstance(node, ast.Constant) and type(node.value) is int:
-            return node.value
+            return signed(node.value)
         if isinstance(node, ast.Name):
-            return int(names.get(node.id.casefold(), ""))
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            return -number(node.operand)
+            return signed(int(names.get(node.id.casefold(), "")))
+        if isinstance(node, ast.UnaryOp) and type(node.op) in unary:
+            return signed(unary[type(node.op)](number(node.operand)))
         if isinstance(node, ast.BinOp) and type(node.op) in signs:
-            value = signs[type(node.op)](number(node.left), number(node.right))
-            return (value + 2**31) % 2**32 - 2**31
+            return signed(signs[type(node.op)](number(node.left), number(node.right)))
         raise ValueError
 
     try:
+        text = re.sub(r"(?<!\w)0([0-7]+)(?!\w)", r"0o\1", text)
         return number(ast.parse(text.strip(), mode="eval").body) if len(text) <= 100 else None
-    except (SyntaxError, ValueError, ZeroDivisionError, OverflowError):
+    except (SyntaxError, TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None
 
 
-def _path_part(value, modifier, cwd):
+def _path_part(value, modifier, shell):
     """%~dp0 and its relatives, of a parameter or of the variable of FOR. None for what the model does not know."""
-    path, letters = value.strip('"'), modifier[1:].casefold()
+    path = value.strip('"')
+    letters, search, variable = modifier[1:].partition("$")
+    letters = letters.casefold()
+    if search:
+        name = variable.rstrip(":")
+        folders = shell.names.get(name.casefold(), shell.expand(f"%{name}%"))
+        if not folders or folders.casefold() == f"%{name.casefold()}%":
+            return None
+        for folder in shell.world.limit(folders.split(";"), MAX_MENTIONS):
+            candidate = ntpath.join(folder.strip('"'), path)
+            found = shell.exists(candidate)
+            if found is None:
+                return None
+            if found:
+                path = candidate
+                break
+        else:
+            return ""
     if not letters:
         return path
-    if set(letters) - set("fdpnxs"):
+    if set(letters) - set("fdpnxsz"):
         return None
-    path = path and (shell_path(path, cwd) or path)
-    if "f" in letters:
+    path = shell_path(path, shell.cwd) if path else ""
+    if path is None:
+        return None
+    if "z" in letters:
+        data = shell.read_file(path)
+        return str(len(data)) if data is not None and letters == "z" else None
+    if "s" in letters and any(not re.fullmatch(r"[\w~!-]{1,8}(?:\.[\w~!-]{1,3})?", part, re.ASCII)
+                              for part in ntpath.splitdrive(path)[1].split("\\") if part):
+        return None
+    if "f" in letters or letters == "s":
         return path
     drive, rest = ntpath.splitdrive(path)
     folder, name = ntpath.split(rest)
@@ -125,12 +185,13 @@ class BatchFiles:
             if found["percent"]:
                 return "%"
             if found["star"]:
-                return " ".join(f'"{arg}"' if " " in arg else arg for arg in self.arguments)[:MAX_COMMAND_LINE]
+                return " ".join(self.arguments)[:MAX_COMMAND_LINE]
             number, modifier = int(found["digit"]), found["modifier"]
-            value = self.path if not number else (self.arguments[number - 1:number] or [""])[0]
+            params = getattr(self, "parameters", (f'"{self.path}"' if " " in self.path else self.path, *self.arguments))
+            value = params[number] if number < len(params) else ""
             if modifier:
-                return _path_part(value, modifier, self.cwd)
-            return f'"{value}"' if " " in value else value
+                return _path_part(value, modifier, self)
+            return value
         name = found["name"].casefold()
         reference = f"%{name}%"
         if name in self.names:
@@ -151,14 +212,32 @@ class BatchFiles:
         """!NAME! takes its value when the command runs, also inside a group."""
         return self._batch_expand(text, BATCH_DELAYED) if self.delayed else text
 
-    def batch(self, code):
+    def batch(self, code, doubtful=False, depth=0):
         """Follow labels and the common built-ins that govern execution."""
-        code = re.sub(r"\^\r?\n", "", code)
-        code = "\n".join("" if BATCH_COMMENT.match(line) else line for line in self.world.limit(code.splitlines(), MAX_SCRIPT_LINES))
+        code = re.sub(r"(?<!\^)((?:\^\^)*)\^\r?\n", r"\1", code)
+        code = "\n".join(line if not BATCH_COMMENT.match(line) and self.world.within(len(line) <= MAX_COMMAND_LINE) else ""
+                         for line in self.world.limit(code.split("\n"), MAX_SCRIPT_LINES))
         parts = list(self.world.limit(_statements(code, ".bat"), MAX_SCRIPT_LINES))
         labels = {part[1:].casefold(): index for index, (_, part) in enumerate(parts)
                   if re.fullmatch(r":[^\s:]+", part)}
-        yield from self._batch_frame(parts, labels, False, 0)
+        for part, guard, folder in self._batch_frame(parts, labels, False, depth):
+            yield part, doubtful or guard, folder
+
+    def batch_source(self, raw, decoded, command):
+        """Read declared OEM or ANSI pages. Preserve the existing decoding for an undeclared page."""
+        if not raw.startswith(b"\xef\xbb\xbf") and re.search(rb"[\x80-\xff]", raw):
+            encoding, lines = ("cp1252" if "\ufffd" in decoded else "utf-8"), []
+            prologue = True
+            for line in raw.split(b"\n"):
+                lines.append(line.decode(encoding, "replace"))
+                page = re.match(rb"\s*@?chcp\s+(\d{1,5})(?:\s*(?:>\s*nul)?\s*\r?$)", line, re.I)
+                if prologue and page:
+                    encoding = BATCH_CODEPAGES.get(page[1].decode("ascii"), encoding)
+                elif not re.match(rb"\s*@?\s*(?:(?:echo\s+off|cls|rem)\b|::|$)", line, re.I):
+                    prologue = False
+            decoded = "\n".join(lines)
+        self.arguments = _cmd_arguments(command)[1:]
+        return self.batch(decoded, self.doubtful)
 
     def _batch_frame(self, parts, labels, doubtful, depth, position=0):
         previous, self.scope_base = self.scope_base, len(self.scopes)
@@ -168,6 +247,131 @@ class BatchFiles:
             while len(self.scopes) > self.scope_base:
                 self.scope(*self.scopes.pop())
             self.scope_base = previous
+
+    def _batch_for(self, rest, doubtful, depth, parts, labels):
+        loop = re.fullmatch(r"(.*?)\s+%{1,2}([a-z])\s+in\s*\((.*?)\)\s+do\s+(.+)", " " + rest, re.I | re.S)
+        if not loop:
+            return
+        options, variable, values, body = loop.groups()
+        options = options.strip()
+        waiting = False
+        if re.fullmatch(r"/l", options, re.I):
+            nums = re.fullmatch(r"\s*(-?\d{1,10})\s*,\s*(-?\d{1,10})\s*,\s*(-?\d{1,10})\s*", values)
+            if nums and all(-(1 << 31) <= int(value) < 1 << 31 for value in nums.groups()):
+                begin, step, end = map(int, nums.groups())
+                waiting = step == 0 and begin <= end
+                elements = (((str(value),) for value in range(begin, end + (1 if step > 0 else -1), step)) if step else
+                            repeat((str(begin),)) if waiting else ())
+            else:
+                elements = (None,)
+        elif match := re.fullmatch(r'/f(?:\s+"([^"]*)")?', options, re.I):
+            elements = yield from self._batch_for_text(match[1] or "", values, doubtful, depth)
+        elif not options and "%" not in values:
+            elements = []
+            for value in self.world.limit(_cmd_arguments(values), MAX_SCRIPT_LINES):
+                matches = self.glob(value) if "*" in value or "?" in value else (value,)
+                if matches is None:
+                    elements.append(None)
+                else:
+                    elements.extend((match,) for match in self.world.limit(matches, MAX_SCRIPT_LINES))
+        else:
+            elements = (None,)
+        for row in self.world.limit(elements, MAX_SCRIPT_LINES):
+            if not self.step(body):
+                break
+            bindings = {chr(ord(variable) + index): value for index, value in enumerate(row or ())}
+
+            def bind(match):
+                if match[2] is None:
+                    return match[0]
+                value = bindings.get(match[2])
+                if value is None:
+                    return match[0]
+                result = _path_part(value, match[1], self) if match[1] else value
+                if result is None:
+                    return match[0]
+                return result if body[:match.start()].count('"') % 2 else re.sub(r"([&|<>^()])", r"^\1", result)
+
+            references = r"\^(?:[^%\r\n]|$)|%(" + PATH_MODIFIER + r")?([a-zA-Z])"
+            command = re.sub(references, bind, body) if bindings and "%" in body else body
+            if command.startswith("("):
+                flow = yield from self._batch_statement(command, doubtful or row is None, depth + 1, parts, labels)
+            else:
+                commands = list(self.world.limit(_statements(command, ".bat"), MAX_SCRIPT_LINES))
+                flow = yield from self._batch_list(commands, labels, doubtful or row is None, depth + 1, root=parts)
+            if flow:
+                return "?" + flow.lstrip("?") if row is None else flow
+        if waiting:
+            return "?:eof"
+
+    def _batch_for_text(self, spec, source, doubtful, depth):
+        options = {}
+        for option in re.finditer(r"(?:^|\s)(usebackq|skip|tokens|eol|delims)(?:=(.*?))?(?=\s+\w+=|\s+usebackq\b|$)", spec, re.I):
+            options[option[1].casefold()] = option[2]
+        if spec and not options:
+            return (None,)
+        usebackq = "usebackq" in options
+        command, literal = ("\x60", "'") if usebackq else ("'", '"')
+        source = source.strip()
+        if not source:
+            return ()
+        if source[0] == source[-1] == literal:
+            inputs = (source[1:-1],)
+        elif source[0] == source[-1] == command:
+            reader = self.__class__(self.world, cwd=self.cwd, delayed=self.delayed, doubtful=doubtful or self.doubtful)
+            reader.names, reader.names_known = self.names.copy(), self.names_known
+            reader.batch_encoding = getattr(self, "batch_encoding", "cp1252")
+            reader.output = _Output(min(MAX_FILE, max(0, self.world.work)))
+            nested = re.sub(r"\^([&|<>^])", r"\1", source[1:-1])
+            if wrapper := CMD_RUNS.match(nested):
+                options = wrapper[1].casefold()
+                nested = _cmd_body(nested[wrapper.end():].strip(), options, lambda path: bool(self.exists(path)))
+                if "/u" in options.split():
+                    reader.batch_output_encoding = "utf-16le"
+                reader.delayed = options.rfind("/v:on") > options.rfind("/v:off")
+            yield from reader.batch(nested, doubtful, depth + 1)
+            inputs = (reader.output.data,)
+        else:
+            inputs = (self.read_file(path) for path in self.world.limit(_cmd_arguments(source), MAX_MENTIONS)
+                      if self.exists(path) is not False)
+        skip, delimiters, eol = options.get("skip", "0"), options.get("delims", " \t"), options.get("eol", ";")
+        if skip is None or not re.fullmatch(r"\d{1,9}", skip) or delimiters is None or eol is None:
+            return (None,)
+        selectors = (options.get("tokens") or "1").split(",")
+        wanted, remainder = [], selectors[-1].endswith("*")
+        for selector in selectors:
+            selector = selector.rstrip("*")
+            if not selector:
+                continue
+            if not (span := re.fullmatch(r"([1-9]\d?)(?:-([1-9]\d?))?", selector)):
+                return (None,)
+            wanted.extend(range(int(span[1]), int(span[2] or span[1]) + 1))
+            if not self.world.within(len(wanted) <= MAX_MENTIONS):
+                return (None,)
+        word = re.compile("[^" + re.escape(delimiters) + "]+") if delimiters else re.compile(".+", re.S)
+        rows = []
+        for raw in inputs:
+            if raw is None or not self.world.spend(len(raw)):
+                rows.append(None)
+                continue
+            data = raw if isinstance(raw, str) else raw.decode(getattr(self, "batch_encoding", "cp1252"), "replace")
+            for index, line in enumerate(self.world.limit(StringIO(data), MAX_SCRIPT_LINES)):
+                line = line.rstrip("\r\n")
+                if index < int(skip):
+                    continue
+                if not line or eol and line.lstrip(delimiters).startswith(eol[0]):
+                    continue
+                fields = list(islice(word.finditer(line), max(wanted or [1])))
+                if wanted and max(wanted) > len(fields):
+                    continue
+                row = [fields[index - 1][0] for index in wanted]
+                if remainder:
+                    offset = fields[max(wanted) - 1].end() if wanted else 0
+                    row.append(line[offset:].lstrip(delimiters))
+                if not self.world.within(len(rows) < MAX_SCRIPT_LINES):
+                    return rows
+                rows.append(row)
+        return rows
 
     def _batch_list(self, parts, labels, doubtful, depth, position=0, root=None):
         if not self.world.within(depth <= MAX_SHELLS * 2):
@@ -198,8 +402,14 @@ class BatchFiles:
             if outgoing:
                 self.output = _Output(min(MAX_FILE, max(0, self.world.work)))
             try:
-                flow = yield from self._batch_statement(part, guard, depth, parts if root is None else root, labels,
-                                                        pipe=pipe if before == "|" else None)
+                source = parts if root is None else root
+                children = list(self.world.limit(_statements(part, ".bat"), MAX_SCRIPT_LINES)) if (
+                    root is None and part != parts[position - 1][1].lstrip("@ ") and re.search(r"[&|]", part)) else ()
+                if len(children) > 1:
+                    flow = yield from self._batch_list(children, labels, guard, depth + 1, root=source)
+                else:
+                    flow = yield from self._batch_statement(part, guard, depth, source, labels,
+                                                            pipe=pipe if before == "|" else None)
                 pipe = self.output.data if outgoing else None
             finally:
                 self.output = outer
@@ -212,8 +422,8 @@ class BatchFiles:
                         doubtful, meet = True, max(target, meet or 0)
                 elif root is not None:
                     return flow
-                elif flow == ":eof":
-                    return
+                elif flow in (":eof", ":exit"):
+                    return flow
                 elif flow not in labels:
                     return
                 else:
@@ -251,8 +461,8 @@ class BatchFiles:
             BATCH_REDIRECT.sub(strip_redirect, tail)
         else:
             body = None
-            line = self._delayed(line)
             line = BATCH_CARET.sub(lambda m: m[1] or m[2] or "", BATCH_REDIRECT.sub(strip_redirect, line)).lstrip("@ ")
+            line = self._delayed(line)
         outer = self.output
         stdout = next((index for index in range(len(redirects) - 1, -1, -1)
                        if redirects[index][0] in (None, "1") and redirects[index][1].startswith(">")), -1)
@@ -277,7 +487,10 @@ class BatchFiles:
         if failed:
             self.result(False, doubtful)
             return
-        source = next((target for _, _, mode, target in reversed(redirects) if mode == "<"), None)
+        source = next((self._delayed(target) for _, _, mode, target in reversed(redirects) if mode == "<"), None)
+        if source and source.strip('"').casefold() != "nul" and self.exists(source) is False:
+            self.result(False, doubtful)
+            return
         stdin = (b"" if source.strip('"').casefold() == "nul" else self.read_file(source)) if source else pipe
         if stdout >= 0:
             self.output = _Output(min(MAX_FILE, self.world.write_room), target, append, doubtful) if target else None
@@ -306,7 +519,7 @@ class BatchFiles:
         if verb == "if":
             head = re.match(r"(?:(/i)\s+)?(?:(not)\s+)?", rest, re.I)
             test = rest[head.end():]
-            unary = re.fullmatch(r'(exist|defined|errorlevel)\s+("[^"]*"|\S+)\s+(.+)', test, re.I | re.S)
+            unary = re.fullmatch(r'(exist|defined|errorlevel|cmdextversion)\s+("[^"]*"|\S+)\s+(.+)', test, re.I | re.S)
             compare = re.fullmatch(r'("[^"]*"|[^\s=]*)\s*==\s*("[^"]*"|\S+)\s+(.+)', test, re.S)
             known, tail = None, ""
             if unary:
@@ -315,20 +528,24 @@ class BatchFiles:
                 if key == "exist":
                     known = self.exists(value)
                 elif key == "defined":
-                    key, reference = value.casefold(), f"%{value}%"
-                    value = self.names.get(key, self.expand(reference))
-                    known = None if key in self.names and value == reference else bool(value and value != reference)
-                elif self.status is not None and re.fullmatch(r"-?[0-9]{1,10}", value):
+                    value = self._batch_name(value)
+                    known = None if value is None else bool(value)
+                elif key == "errorlevel" and self.status is not None and re.fullmatch(r"-?[0-9]{1,10}", value):
                     known = self.status >= int(value)
             elif compare:
                 first, second, tail = compare.groups()
                 first, second = self._delayed(first), self._delayed(second)
                 if not re.search("[%!]", first + second):
                     known = first.casefold() == second.casefold() if head[1] else first == second
-            else:
-                other = re.match(r'\S+\s+(?:equ|neq|lss|leq|gtr|geq)\s+\S+\s+(.+)', test, re.I | re.S)
-                if other:
-                    tail = other[1]
+            elif other := re.fullmatch(r'("[^"]*"|\S+)\s+(equ|neq|lss|leq|gtr|geq)\s+("[^"]*"|\S+)\s+(.+)', test, re.I | re.S):
+                first, op, second, tail = other.groups()
+                first, second = self._delayed(first), self._delayed(second)
+                if not re.search("[%!]", first + second):
+                    if all(re.fullmatch(r"[0-9]{1,10}", item) for item in (first, second)):
+                        first, second = int(first), int(second)
+                    elif head[1]:
+                        first, second = first.casefold(), second.casefold()
+                    known = COMPARISONS[op.casefold()](first, second)
             if known is not None and head[2]:
                 known = not known
             yes, no = _branches(tail, "(", ")")
@@ -344,52 +561,48 @@ class BatchFiles:
                             "?" + flow.lstrip("?") if possible_flow in (None, "?" + flow.lstrip("?")) else "?")
             return possible_flow
         if verb == "for":
-            loop = re.fullmatch(r"(.*?)\s+%{1,2}([a-z])\s+in\s+\((.*?)\)\s+do\s+(.+)", " " + rest, re.I | re.S)
-            if loop:
-                options, variable, values, body = loop.groups()
-                elements = list(self.world.limit((match[0] for match in re.finditer(r'"[^"]*"|[^\s,;]+', values)), MAX_MENTIONS))
-                simple = not options.strip() and "%" not in values
-                if simple and any("*" in value or "?" in value for value in elements):
-                    found = [self.glob(value) if "*" in value or "?" in value else (value,) for value in elements]
-                    simple = all(matches is not None for matches in found)
-                    if simple:
-                        elements = [match for matches in found for match in matches]
-                for value in self.world.limit(elements if simple else ("",), MAX_MENTIONS):
-                    if not self.step(body):
-                        break
-                    command = body if not simple else re.sub(
-                        rf"%{{1,2}}(~[a-zA-Z]*)?{variable}(?!\w)",
-                        lambda m: value if not m[1] else _path_part(value, m[1], self.cwd) or m[0], body)
-                    flow = yield from self._batch_statement(command, doubtful or not simple, depth + 1, parts, labels)
-                    if flow:
-                        return flow if simple else "?" + flow.lstrip("?")
-            return
+            return (yield from self._batch_for(rest, doubtful, depth, parts, labels))
         if verb == "goto":
             label = rest.casefold().lstrip(":")
             return ":eof" if label == "eof" else label
+        if verb == "rem":
+            return
         if verb == "exit":
-            value = rest[2:].strip() if rest.casefold().startswith("/b") else rest
+            local = re.match(r"(?i)/b(?:\s+|$)", rest)
+            value = rest[local.end():].strip() if local else rest
             if value:
                 self.status = int(value) if not doubtful and re.fullmatch(r"-?[0-9]{1,10}", value) else None
                 self.ok = None if self.status is None else not self.status
-            return ":eof"
+            return ":eof" if local else ":exit"
         if verb == "call" and rest.startswith(":"):
-            label, *arguments = split_command_line(rest)
+            label, *arguments = _cmd_arguments(rest)
             if label[1:].casefold() in labels:
-                previous, self.arguments = self.arguments, arguments
+                previous = self.arguments, getattr(self, "parameters", (self.path, *self.arguments))
+                self.arguments, self.parameters = tuple(arguments), (self.path, *arguments)
                 try:
-                    yield from self._batch_frame(parts, labels, doubtful, depth + 1, labels[label[1:].casefold()] + 1)
+                    flow = yield from self._batch_frame(parts, labels, doubtful, depth + 1, labels[label[1:].casefold()] + 1)
+                    if flow in (":exit", "?:exit"):
+                        return flow
                 finally:
-                    self.arguments = previous
+                    self.arguments, self.parameters = previous
             return
         if verb == "call":  # CALL reads the %names% of its command once more.
-            self.names_known = self.names_known and ".exe" in rest.casefold()  # Another batch file may set some.
+            if rest and cmd_head(rest, CMD_BUILTINS)[0] not in CMD_BUILTINS and ".exe" not in rest.casefold():
+                self.names_known = False  # Another batch file may set some.
             return (yield from self._batch_statement(self._batch_expand(rest), doubtful, depth + 1, parts, labels))
 
+        if verb == "shift":
+            offset = re.fullmatch(r"(?:/([0-8]))?", rest)
+            if offset and self.path:
+                start = int(offset[1] or "0")
+                params = getattr(self, "parameters", (self.path, *self.arguments))
+                self.parameters = (*params[:start], *params[start + 1:]) if not doubtful else (
+                    *params[:start], *(f"%{at}" for at in range(start, 10)))
+            return
         if verb == "set":
             if prompt := re.fullmatch(r'/p\s+"?=([^"]*)"?\s*', rest, re.I):
                 self._batch_output(prompt[1], doubtful or stdin != b"")
-            self._batch_set(rest, doubtful)
+            self._batch_set(rest, doubtful, stdin)
             return
         if verb in ("setlocal", "endlocal"):
             if verb == "setlocal":
@@ -429,19 +642,48 @@ class BatchFiles:
                 self._batch_output(None if text is None else text + "\r\n", doubtful)
             self.ok = None if doubtful else True
             return
-        if verb in ("title", "cls", "color", "pause"):
+        if verb in ("title", "cls", "color", "pause", "choice"):
             if verb == "pause":
                 self._batch_output(None, doubtful)
-            self.ok = None if doubtful else True
+            if verb == "choice":
+                self._batch_output(None, doubtful)
+                self.status = self.ok = None
+            else:
+                self.ok = None if doubtful else True
+            return "?:eof" if verb == "pause" else None
+        if verb == "chcp":
+            rest = rest.strip()
+            if rest in BATCH_CODEPAGES and not doubtful:
+                self.batch_encoding = BATCH_CODEPAGES[rest]
+            self._batch_output(None, doubtful)
+            self.result(True if not rest or rest in BATCH_CODEPAGES else None, doubtful)
             return
-        if verb in ("ver", "timeout", "chcp") or verb == "ping" and re.search(r"\s(?:127\.0\.0\.1|localhost)\b", line, re.I):
+        if verb in ("ver", "timeout") or verb == "ping" and re.search(r"\s(?:127\.0\.0\.1|localhost)\b", line, re.I):
             self._batch_output(None, doubtful)
             self.result(True, doubtful)
+            waiting = re.search(r"(?i)(?:^|\s)[/-]t(?:\s|$)", rest) if verb == "ping" else (
+                verb == "timeout" and re.search(r"(?:^|\s)-1(?:\s|$)", rest))
+            return "?:eof" if waiting else None
+        if verb == "type" or _stem(verb) in ("findstr", "more"):
+            self._batch_text(_stem(verb), rest, stdin, doubtful)
             return
-        if verb == "type" or _stem(verb) == "findstr":
-            self._batch_text(verb, rest, stdin, doubtful)
-            return
+        if verb == "dir":
+            args = _cmd_arguments(rest)
+            paths = [arg for arg in args if not arg.startswith("/")]
+            switches = {arg.casefold() for arg in args if arg.startswith("/")}
+            if "/b" in switches and switches <= {"/b", "/a-d", "/a:-d"} and len(paths) <= 1:
+                path = paths[0].strip('"') if paths else "."
+                if self.exists(path, directory=True) is True:
+                    path = ntpath.join(path, "*")
+                items = self.glob(path) if "*" in path or "?" in path else (path,) if self.exists(path) is True else None
+                self._batch_output(None if items is None else "".join(ntpath.basename(item.strip('"')) + "\r\n"
+                                                                     for item in self.world.limit(items, MAX_MENTIONS)), doubtful)
+                self.result(bool(items) if items is not None else None, doubtful)
+                return
         if _stem(split_command_line(line)[0]) == "certutil" and self.certutil(line, doubtful):
+            self._batch_output(None, doubtful)
+            return
+        if self.batch_tool(line, doubtful):
             self._batch_output(None, doubtful)
             return
         if verb in FILE_VERBS or verb in ("attrib", "md", "mkdir", "rd", "rmdir"):
@@ -453,30 +695,67 @@ class BatchFiles:
             self.world.unknown_command(line, self.cwd, stdin[:MAX_COMMAND_LINE].decode("cp1252", "replace"))
         self.status = self.ok = None
         self._batch_output(None, doubtful)
-        yield line.rstrip(), doubtful or self.delayed is None and "!" in line, self.cwd
+        unresolved = re.search(r"%[~\w][^%\s]*%|%~?[0-9A-Za-z]\b", line)
+        yield line.rstrip(), doubtful or bool(unresolved) or self.delayed is None and "!" in line, self.cwd
+        if _stem(verb) == "waitfor" and not re.search(r"(?i)(?:^|\s)/s(?:i|t)\b|(?:^|\s)/t\b", rest):
+            return "?:eof"
 
-    def _batch_set(self, rest, doubtful):
+    def _batch_set(self, rest, doubtful, stdin):
         flag = re.match(r"/([ap])\s*", rest, re.I)
         body = rest[flag.end():] if flag else rest
         if quoted := re.fullmatch(r'"(.*)"[^"]*', body):
             body = quoted[1]
         flag = flag[1].casefold() if flag else ""
-        assignment = re.fullmatch(r"([^=]+?)([-+*/]?)=(.*)" if flag == "a" else r"([^=]+)()=(.*)", body, re.S)
-        if not assignment:
-            return
-        name, sign, value = assignment[1].strip().casefold(), assignment[2], assignment[3]
         if flag == "a":
-            number = _arithmetic(f"{name}{sign}({value})" if sign else value, self.names)
-            value = None if number is None else str(number)
-        elif flag == "p":
-            value = None
+            result = True
+            for expression in self.world.limit(body.split(","), MAX_MENTIONS):
+                assignment = re.fullmatch(r"\s*([a-z_]\w*)\s*(<<|>>|[-+*/%&|^])?=(.*)", expression, re.I | re.S)
+                name, sign, value = assignment.groups() if assignment else ("", None, expression)
+                names = {}
+                for key in re.findall(r"\b[a-z_]\w*\b", value, re.I) + ([name] if sign else []):
+                    known = self._batch_name(key)
+                    if known is not None:
+                        names[key.casefold()] = known or "0"
+                number = _arithmetic(f"{name}{sign}({value})" if sign else value, names)
+                if name:
+                    name = name.casefold()
+                    self.names[name] = f"%{name}%" if doubtful or number is None else str(number)
+                if number is None:
+                    result = None
+            self.result(result, doubtful)
+            return
+        name, separator, value = body.partition("=")
+        if not separator:
+            return
+        name = name.casefold()
+        if flag == "p":
+            if stdin is None:
+                value = None
+            else:
+                line = bytes(stdin).partition(b"\n")[0].rstrip(b"\r")
+                if not line:
+                    self.result(False, doubtful)
+                    return
+                try:
+                    value = line[:1023].decode(getattr(self, "batch_encoding", "cp1252"))
+                except UnicodeError:
+                    value = None
+            self.result(None if value is None else True, doubtful)
         self.names[name] = f"%{name}%" if doubtful or value is None else value
-        if not doubtful:
+        if not doubtful and flag != "p":
             self.ok = True
+
+    def _batch_name(self, key):
+        reference = f"%{key}%"
+        value = self.names.get(key.casefold(), self.expand(reference))
+        if value.casefold() != reference.casefold():
+            return value
+        return "" if key.casefold() not in self.names and key.casefold() not in BATCH_DYNAMIC and self.names_known else None
 
     def _batch_output(self, text, doubtful):
         if self.output is not None:
-            data = text.encode("cp1252", "replace") if isinstance(text, str) else text
+            encoding = getattr(self, "batch_output_encoding", getattr(self, "batch_encoding", "cp1252"))
+            data = text.encode(encoding, "replace") if isinstance(text, str) else text
             self.output.add(None if doubtful else data)
 
     def _flush_output(self):
@@ -497,23 +776,46 @@ class BatchFiles:
             known = [self.exists(path) for path in args if path.casefold() != "nul"]
             self.result(None if None in known else all(known), doubtful)
             return
+        if verb == "more":
+            offset = re.fullmatch(r'\+(\d{1,9})(?:\s+("[^"]*"|\S+))?', rest.rstrip())
+            data = (self.read_file(offset[2]) if offset[2] else stdin) if offset else None
+            if data is None or not self.world.spend(len(data)):
+                self._batch_output(None, doubtful)
+                self.result(None, doubtful)
+                return
+            output = b"".join(islice(BytesIO(data), int(offset[1]), None))
+            self._batch_output(output, doubtful)
+            self.result(True, doubtful)
+            return
         args = split_command_line("findstr " + rest)[1:]
         opts = {arg.casefold() for arg in args if arg.startswith("/") and not arg.casefold().startswith("/c:")}
         operands = [arg[3:] if arg.casefold().startswith("/c:") else arg for arg in args
                     if not arg.startswith("/") or arg.casefold().startswith("/c:")]
         data = self.read_file(operands[1]) if len(operands) == 2 else stdin if len(operands) == 1 else None
         word = operands[0] if operands else ""
-        if data is None or not re.fullmatch(r"[\w-]+", word) or opts - {"/v", "/i", "/l", "/r"} or not self.world.spend(len(data)):
+        literal = "/l" in opts or "/r" not in opts and any(arg.casefold().startswith("/c:") for arg in args)
+        if not literal:
+            if word.startswith("^"):
+                opts.add("/b")
+                word = word[1:]
+            if word.endswith("$"):
+                opts.add("/e")
+                word = word[:-1]
+        if (data is None or not word or not literal and not re.fullmatch(r"[\w:/=%#\x22-]+", word)
+                or opts - {"/v", "/i", "/l", "/r", "/b", "/e", "/x"} or not self.world.spend(len(data))):
             self._batch_output(None, doubtful)
             self.status = self.ok = None
             return
-        needle = word.encode("cp1252", "replace")
+        needle = word.encode(getattr(self, "batch_encoding", "cp1252"), "replace")
         if "/i" in opts:
             needle = needle.lower()
         inverse = "/v" in opts
         result = bytearray()
         for line in BytesIO(data):
-            if (needle in (line.lower() if "/i" in opts else line)) != inverse:
+            body = (line.lower() if "/i" in opts else line).rstrip(b"\r\n")
+            matched = (body == needle if "/x" in opts or {"/b", "/e"} <= opts else
+                       body.startswith(needle) if "/b" in opts else body.endswith(needle) if "/e" in opts else needle in body)
+            if matched != inverse:
                 result.extend(line)
         self._batch_output(result, doubtful)
         self.result(bool(result), doubtful)
@@ -540,8 +842,11 @@ class BatchFiles:
             try:
                 if mode == "-decode":
                     data = data.strip()
-                    if data.startswith(b"-----BEGIN "):
-                        data = data.split(b"\n", 1)[-1].partition(b"-----END ")[0]
+                    if header := re.search(rb"(?m)^-----BEGIN ([A-Z0-9 ]{1,64})-----\r?$", data):
+                        body, close, _ = data[header.end():].partition(b"-----END " + header[1] + b"-----")
+                        if not close:
+                            raise ValueError
+                        data = body
                     data = base64.b64decode(data.translate(None, b" \t\r\n"), validate=True)
                 else:
                     fmt = int(operands[2], 16 if operands[2].lower().startswith("0x") else 10) if len(operands) == 3 else 4
@@ -552,6 +857,258 @@ class BatchFiles:
         else:
             data = None
         self.result(self.write_file(target, (data,), doubtful or known is None or occupied is None), doubtful)
+        return True
+
+    def batch_tool(self, line, doubtful):
+        program, *args = split_command_line(line)
+        verb = _stem(program)
+        if verb not in BATCH_TOOLS:
+            return False
+        if verb == "robocopy":
+            return self._robocopy(args, doubtful)
+        if verb == "replace":
+            return self._replace(args, doubtful)
+        if verb == "makecab":
+            paths = [arg for arg in args if not arg.startswith(("/", "-"))]
+            if len(paths) == 2 and not any(arg.startswith("/") for arg in args):
+                self.write_file(paths[1], (None,), doubtful)
+            elif len(paths) == 1 and not any(arg.startswith("/") for arg in args):
+                name = ntpath.basename(paths[0])
+                self.write_file((name[:-1] if "." in name else name + ".") + "_", (None,), doubtful)
+            self.result(None, doubtful)
+            return True
+        source, target, flatten, mask, password, overwrite = "", ".", False, "*", None, None
+        if verb == "tar":
+            mode = args[0].lstrip("-") if args else ""
+            if re.fullmatch(r"[xzjJv]*f", mode) and "x" in mode and args[1:]:
+                source, options = args[1], args[2:]
+            elif args and args[0] in ("-x", "--extract") and len(args) >= 3 and args[1] in ("-f", "--file"):
+                source, options = args[2], args[3:]
+            else:
+                options = ()
+            if not options or len(options) == 2 and options[0] in ("-C", "--directory"):
+                target = options[-1] if options else "."
+                overwrite = True
+            else:
+                source = ""
+        elif verb in ("expand", "extrac32"):
+            flags = [arg.casefold() for arg in args if arg.startswith(("/", "-"))]
+            files = [arg for arg in args if not arg.startswith(("/", "-"))]
+            if verb == "expand" and len(files) == 2:
+                source, target = files
+                mask = next((flag[3:] for flag in flags if flag.startswith("-f:")), "")
+                flatten = True
+                overwrite = True
+            elif verb == "extrac32" and "/e" in flags and "/a" not in flags:
+                options = iter(args)
+                positional = []
+                for option in options:
+                    if option.casefold() == "/l":
+                        target = next(options, "")
+                    elif not option.startswith("/"):
+                        positional.append(option)
+                if len(positional) in (1, 2):
+                    source = positional[0]
+                    mask = positional[1].casefold() if len(positional) == 2 else "*"
+                overwrite = True if "/y" in flags else None
+        elif args and args[0].casefold() in ("e", "x"):
+            flatten = args[0].casefold() == "e"
+            files = [arg for arg in args[1:] if not arg.startswith("-")]
+            flags = [arg for arg in args[1:] if arg.startswith("-")]
+            if len(files) in (1, 2) and all(re.match(r"^-(?:y$|o|p|ao|bd$|bb)", flag, re.I) for flag in flags):
+                source = files[0]
+                if verb == "unrar":
+                    target = files[1] if len(files) == 2 else "."
+                    overwrite = True if "-o+" in flags else False if "-o-" in flags else None
+                elif len(files) == 1:
+                    target = next((flag[2:] for flag in flags if flag.lower().startswith("-o") and
+                                   not flag.lower().startswith(("-oa", "-os", "-ot"))), ".")
+                    overwrite = False if "-aos" in flags else True if "-aoa" in flags or "-y" in flags else None
+                else:
+                    source = ""
+                password = next((flag[2:].encode("utf-8") for flag in flags if flag.lower().startswith("-p") and flag[2:] != "-"), None)
+        if not source:
+            return False
+        self._batch_extract(verb, source, target, flatten, mask, password, overwrite, doubtful)
+        return True
+
+    def observe_tool(self, verb, args, line, doubtful):
+        if verb not in OBSERVED_TOOLS and not (verb in ("net", "net1") and args and args[0].casefold() == "use"):
+            return False
+        if verb == "bitsadmin" and args and args[0].casefold() in ("/transfer", "/addfile"):
+            for url, path in self.world.limit(zip(args, args[1:]), MAX_MENTIONS):
+                if BATCH_URL.match(url):
+                    self.world.observation("download-url", url, doubtful)
+                    self.write_file(path, (None,), True)
+        elif verb == "curl":
+            flag, outputs, urls = "", [], []
+            folder = "."
+            for arg in self.world.limit(args, MAX_MENTIONS):
+                if flag:
+                    if flag == "--output-dir":
+                        folder = arg
+                    elif flag in ("-o", "--output"):
+                        outputs.append(arg)
+                    elif flag == "--url" and BATCH_URL.match(arg):
+                        urls.append(arg)
+                        self.world.observation("download-url", arg, doubtful)
+                    flag = ""
+                elif arg in {"-o", "--output", "--output-dir", "--url"} | CURL_VALUES:
+                    flag = arg
+                elif arg in ("-O", "--remote-name"):
+                    outputs.append(None)
+                elif arg.startswith("--output="):
+                    outputs.append(arg.partition("=")[2])
+                elif arg.startswith("-o") and not arg.startswith("--"):
+                    outputs.append(arg[2:])
+                elif BATCH_URL.match(arg):
+                    urls.append(arg)
+                    self.world.observation("download-url", arg, doubtful)
+            for index, path in enumerate(outputs):
+                if path is None and index < len(urls):
+                    try:
+                        path = ntpath.basename(urlsplit(urls[index]).path)
+                    except ValueError:
+                        continue
+                if path and path != "-":
+                    self.write_file(ntpath.join(folder, path), (None,), True)
+        elif verb == "mklink":
+            paths = [arg for arg in args if not arg.startswith("/")]
+            if len(paths) == 2 and (path := shell_path(paths[0], self.cwd)):
+                directory = any(arg.casefold() in ("/d", "/j") for arg in args)
+                if self.exists(path) is not True:
+                    self.world.affect(path, tree=directory)
+        self.status = self.ok = None
+        return True
+
+    def _batch_extract(self, verb, source, target, flatten, mask, password, overwrite, doubtful):
+        folder = shell_path(target, self.cwd) if mask else None
+        data = self.read_file(source)
+        if self.exists(source) is False:
+            self.result(False, doubtful)
+            return
+        if (mask and not folder) or data is None or not self.world.spend(len(data)):
+            if folder:
+                self.world.affect(folder, tree=True)
+            elif not mask:
+                self.write_file(target, (None,), doubtful)
+            self.result(None, doubtful)
+            return
+        kinds = {"7z": {"zip", "7z", "rar", "tar", "cab"}, "unrar": {"rar"},
+                 "tar": {"tar", "zip", "cab"}, "expand": {"cab"}, "extrac32": {"cab"}}
+        limit = min(MAX_FILE, max(0, self.world.work), self.world.write_room)
+        lost, matches = [], 0
+        status, incomplete = True, False
+        try:
+            kind = detect_format(data)
+            if verb == "tar" and kind in ("gzip", "bzip2", "xz"):
+                data = decode_stream(data, kind, limit)
+                if not self.world.spend(len(data)):
+                    raise FormatError("Archive exceeds the batch work budget")
+                kind = detect_format(data)
+            allowed = kinds.get(verb, kinds["7z"])
+            if kind not in allowed:
+                raise FormatError("Archive format is unsupported by this tool")
+            cuts = self.world.cuts
+            with closing(archive_members(data, kind, limit, password, [], lost=lost)) as members:
+                for name, item in self.world.limit(members, MAX_MENTIONS):
+                    name = name.replace("/", "\\")
+                    if ntpath.splitdrive(name)[0] or name.startswith("\\") or ".." in name.split("\\") or ":" in name:
+                        continue
+                    name = ntpath.basename(name) if flatten else name
+                    if mask and mask not in ("*", "*.*") and not fnmatchcase(name.casefold(), mask):
+                        continue
+                    if not mask and matches:
+                        raise FormatError("An explicit output file requires one cabinet member")
+                    matches += 1
+                    if not self.world.spend(len(item)):
+                        break
+                    path = ntpath.join(folder, name) if mask else target
+                    if mask:
+                        self.mkdir(ntpath.dirname(path), doubtful, force=True)
+                    found = self.exists(path)
+                    if found and overwrite is False:
+                        continue
+                    wrote = self.write_file(path, (item,), doubtful or found is not False and overwrite is not True)
+                    status = None if wrote is None or status is None else status and wrote
+            incomplete = bool(lost) or cuts != self.world.cuts
+        except DECODER_ERRORS:
+            incomplete = True
+        if incomplete:
+            if folder:
+                self.world.affect(folder, tree=True)
+            elif not mask:
+                self.write_file(target, (None,), doubtful)
+            status = None
+        self.result(status and bool(matches), doubtful)
+
+    def _replace(self, args, doubtful):
+        paths = [arg for arg in args if not arg.startswith("/")]
+        flags = {arg.casefold() for arg in args if arg.startswith("/")}
+        if len(paths) not in (1, 2) or flags - {"/a", "/r", "/s"} or {"/a", "/s"} <= flags:
+            return False
+        mask, *destination = paths
+        folder = shell_path(destination[0] if destination else ".", self.cwd)
+        if not folder:
+            return False
+        sources = self.glob(mask) if "*" in mask or "?" in mask else (mask,)
+        if sources is None:
+            self.world.affect(ntpath.join(folder, ntpath.basename(mask)), tree="/s" in flags)
+            self.result(None, doubtful)
+            return True
+        status = False
+        for source in self.world.limit(sources, MAX_MENTIONS):
+            if self.exists(source) is False:
+                continue
+            name = ntpath.basename(source.strip('"'))
+            found = (item for item, directory in self.entries(folder) if not directory and
+                     ntpath.basename(item).casefold() == name.casefold()) if "/s" in flags else (ntpath.join(folder, name),)
+            for target in self.world.limit(found, MAX_MENTIONS):
+                exists = self.exists(target)
+                if exists is None or exists != ("/a" in flags):
+                    absolute = shell_path(source, self.cwd)
+                    if absolute and absolute.casefold() == target.casefold():
+                        continue
+                    wrote = self.write_file(target, (self.read_file(source),), doubtful or exists is None)
+                    status = None if wrote is None or status is None else status or wrote
+        self.result(status, doubtful)
+        return True
+
+    def _robocopy(self, args, doubtful):
+        paths = [arg for arg in args if not arg.startswith("/")]
+        flags = {arg.casefold() for arg in args if arg.startswith("/")}
+        supported = {"/s", "/e", "/is", "/it", "/njh", "/njs", "/np", "/ndl", "/nfl"}
+        if len(paths) < 2 or flags - supported:
+            return False
+        source, target, *masks = paths
+        if self.exists(source, directory=True) is not True:
+            return False
+        src, dst = shell_path(source, self.cwd), shell_path(target, self.cwd)
+        if not src or not dst or src.casefold() == dst.casefold():
+            return False
+        if self.mkdir(dst, doubtful, force=True) is False:
+            self.result(False, doubtful)
+            return True
+        status = True
+        for item, directory in self.entries(src):
+            relative = ntpath.relpath(item, src)
+            if not flags & {"/s", "/e"} and "\\" in relative:
+                continue
+            target = ntpath.join(dst, relative)
+            if directory and "/e" in flags:
+                self.mkdir(target, doubtful, force=True)
+            elif not directory and any(fnmatchcase(ntpath.basename(item).casefold(), mask.casefold())
+                                       for mask in masks or ("*",)):
+                self.mkdir(ntpath.dirname(target), doubtful, force=True)
+                exists = self.exists(target)
+                data, old = self.read_file(item), self.read_file(target)
+                if data is not None and data == old:
+                    continue
+                ambiguous = exists is None or exists and (data is None or old is None or len(data) == len(old))
+                wrote = self.write_file(target, (data,), doubtful or ambiguous)
+                status = None if wrote is None or status is None else status and wrote
+        self.result(status, doubtful)
+        self.status = None  # Successful copies can still set a nonzero exit code.
         return True
 
     def _batch_files(self, verb, rest, doubtful):
