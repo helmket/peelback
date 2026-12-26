@@ -26,6 +26,10 @@ class FormatError(ValueError):
     """A format or data availability check failed."""
 
 
+class LimitError(FormatError):
+    """The data is fine, but does not fit in an output limit."""
+
+
 MAX_MEMBER = 128 * 1024 * 1024
 XZ_MEMORY_LIMIT = 128 * 1024 * 1024
 LIBARCHIVE_FORMATS = {"zip": ("zip",), "7z": ("7zip",), "rar": ("rar", "rar5"), "cab": ("cab",),
@@ -70,7 +74,7 @@ HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 
 
 def zip_end(data):
-    """Find the end record, even when its signature also appears in the comment."""
+    """Find the end record, even when its signature also appears in the comment or a lot of data follows."""
     minimum = max(0, len(data) - 65564)
     last = end = data.rfind(b"PK\x05\x06", minimum)
     while end >= minimum:
@@ -79,28 +83,32 @@ def zip_end(data):
             if 0 <= len(data) - stop <= 7 and not data[stop:].strip(b"\0"):
                 return end
         end = data.rfind(b"PK\x05\x06", minimum, end)
-    return last  # zipfile can still recover a ZIP with a truncated comment.
+    return last if last >= 0 else data.rfind(b"PK\x05\x06")  # zipfile can still recover a ZIP with a truncated comment.
 
 
-def zip_stream(data, end, stop=None):
-    # zipfile otherwise takes a signature in the comment for the end record.
-    stop = len(data) if stop is None else stop
+def zip_stream(data, end):
+    # zipfile otherwise takes a signature in the comment for the end record, and only looks for it near the end.
+    stop = len(data)
     if 0 <= end <= stop - 22:
-        declared_stop = end + 22 + int.from_bytes(data[end + 20:end + 22], "little")
-        if 0 < stop - declared_stop <= 7 and not data[declared_stop:stop].strip(b"\0"):
-            stop = declared_stop
+        stop = min(stop, end + 22 + int.from_bytes(data[end + 20:end + 22], "little"))
         if data.find(b"PK\x05\x06", end + 4, stop) >= 0:
             stop = end + 22
     return io.BytesIO(data[:stop])
 
 
-def zip_start(data):
-    """Locate a ZIP that ends the data by its directory and referenced local headers, or the first of several."""
+def zip_start(data, followed=False):
+    """Locate a ZIP that ends the data by its directory and referenced local headers, or the first of several.
+
+    With followed, other data can come behind one that starts near the beginning.
+    """
     end = zip_end(data)
     if end < 0 or end + 22 > len(data):
         return None
     stop = end + 22 + int.from_bytes(data[end+20:end+22], "little")
-    if not 0 <= len(data) - stop <= 7 or data[stop:].strip(b"\0"):
+    if stop > len(data):
+        return None
+    last = len(data) - stop <= 7 and not data[stop:].strip(b"\0")
+    if not last and not followed:
         return None
     # A ZIP in a PE resource belongs to the PE report. Only accept an overlay.
     minimum = 0
@@ -119,7 +127,7 @@ def zip_start(data):
                 if length:
                     minimum = max(minimum, start + length)
     try:
-        with zipfile.ZipFile(zip_stream(data, end, stop)) as archive:
+        with zipfile.ZipFile(zip_stream(data, end)) as archive:
             entries = archive.infolist()
     except ZIP_ERRORS:
         entries = []
@@ -128,7 +136,8 @@ def zip_start(data):
     starts = [entry.header_offset for entry in entries]
     for base, _, _, others in joined_zips(data, end, entries, Notes("zip", None)):
         starts.extend(base + entry.header_offset for entry in others if base + entry.header_offset >= minimum)
-    return min(starts, default=None)
+    start = min(starts, default=None)
+    return start if last or start is not None and start <= MAX_SETTINGS else None
 
 
 def has_zip_directory(data):
@@ -148,7 +157,7 @@ def find_archive(data):
     place = data.find(b"MSCF\0\0\0\0", 0, MAX_SETTINGS)
     if place >= 0 and data[place + 24:place + 26] == b"\3\1" and int.from_bytes(data[place + 8:place + 12], "little") <= len(data) - place:
         return place
-    return zip_start(data) or 0
+    return zip_start(data, followed=True) or 0
 
 
 def is_msi(data):
@@ -300,7 +309,7 @@ def detect_format(data):
 def bounded_read(stream, limit):
     data = stream.read(limit + 1)
     if len(data) > limit:
-        raise FormatError("Decoded data exceeds the per-member or remaining output limit")
+        raise LimitError("Decoded data exceeds the per-member or remaining output limit")
     return data
 
 
@@ -320,7 +329,7 @@ def _decode_members(data, kind, limit):
                 pos += len(block)
             output.extend(decoder.decompress(block, min(1024 * 1024, limit + 1 - len(output))))
             if len(output) > limit:
-                raise FormatError("Decoded data exceeds the per-member or remaining output limit")
+                raise LimitError("Decoded data exceeds the per-member or remaining output limit")
         pos -= len(decoder.unused_data)
         if kind == "xz":
             end = re.compile(b"\x00*").match(data, pos).end()
@@ -348,7 +357,7 @@ def decode_stream(data, kind, limit, archive_library=None):
     if kind == "zstd":
         for _, plain in libarchive_members(data, kind, limit, None, Notes(kind, None), archive_library):
             return plain
-        raise FormatError("Decoded data exceeds the per-member or remaining output limit")
+        raise LimitError("Decoded data exceeds the per-member or remaining output limit")
     if kind in {"xz", "bzip2"}:
         return _decode_members(data, kind, limit)
     if kind == "lzma-alone":
@@ -360,7 +369,7 @@ def decode_stream(data, kind, limit, archive_library=None):
         decoder = zlib.decompressobj()
     plain = decoder.decompress(data, limit + 1)
     if len(plain) > limit:
-        raise FormatError("Decoded data exceeds the per-member or remaining output limit")
+        raise LimitError("Decoded data exceeds the per-member or remaining output limit")
     if not decoder.eof:
         raise FormatError(f"Truncated {kind} stream")
     if decoder.unused_data:
@@ -372,10 +381,10 @@ def decode_text(data, kind, limit):
     text = data.translate(None, WHITESPACE)
     maximum = limit * 2 if kind == "hex" else ((limit + 2) // 3) * 4
     if len(text) > maximum:
-        raise FormatError("Encoded input exceeds the remaining output limit")
+        raise LimitError("Encoded input exceeds the remaining output limit")
     plain = binascii.unhexlify(text) if kind == "hex" else base64.b64decode(text, validate=True)
     if len(plain) > limit:
-        raise FormatError("Decoded data exceeds the remaining output limit")
+        raise LimitError("Decoded data exceeds the remaining output limit")
     return plain
 
 
@@ -674,7 +683,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
             raise FormatError(damage)
         if data.startswith(b"PK\x03\x04") and 0 not in starts:
             warnings.skip("No directory lists the first member of this ZIP file. The file may be cut off, and members may be missing.")
-        else:
+        elif beyond:
             yield from data_behind(data, stop, limit, warnings)
     elif kind == "asar":
         outside = 0

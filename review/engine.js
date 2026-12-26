@@ -350,14 +350,15 @@ function reviewEngine() {
     const analyzed = list(doc.layers)[final?.analysis_layer ?? final?.layer];
     // Only a rebuild can be incomplete. Without one, the file on offer is the program as Peelback found it.
     const rebuiltPart = !!final?.appended_omitted || final?.status === 'partial' && !final.not_emulated && !!analyzed?.result;
-    // A program that only lay in archives was never packed.
-    let plain = !!own && !analyzed?.result && !analyzed?.unpacked;
-    for (let up = list(doc.layers)[own?.parent], steps = 0; up && steps < list(doc.layers).length; up = list(doc.layers)[up.parent], steps++) {
-      if (up.executable || ['pe','upx','gzexe'].includes(up.format)) plain = false;
-    }
+    // A program that only lay in archives, or that another program carries without unpacking it, was never packed.
+    const above = [];
+    for (let up = list(doc.layers)[own?.parent]; up && !above.includes(up); up = list(doc.layers)[up.parent]) above.push(up);
+    const unpacked = !!analyzed?.result || !!analyzed?.unpacked || doc.status === 'payload-extracted' ||
+      above.some(up => ['upx','gzexe'].includes(up.format) || up.status === 'payload-extracted');
+    const plain = !!own && !unpacked && !above.some(up => up.format === 'pe');
     const candidates = [
       ['Innermost program', final, rebuiltPart ? 'Save partial executable' :
-        plain || final?.not_emulated || final?.depth_limit || final?.still_packed || ['extracted','partial'].includes(final?.status) ?
+        !unpacked || final?.not_emulated || final?.depth_limit || final?.still_packed || ['extracted','partial'].includes(final?.status) ?
           'Save inner program' : final?.entry_unknown ? 'Save rebuilt file' : 'Save unpacked program'],
       ['Rebuilt file', doc.rebuilt_pe, partial ? 'Save partial executable' : 'Save rebuilt file'],
       ['layers', doc.extraction, 'Save unpacked file'],
@@ -431,9 +432,7 @@ function reviewEngine() {
         heading = 'Sections recovered';
         messages.push('Peelback reached the program inside this file and recovered its sections.');
       } else {
-        const unpacked = analyzed?.result || analyzed?.unpacked || doc.format !== 'pe';
-        heading = plain ? 'Program extracted' :
-          unpacked || doc.status === 'payload-extracted' ? 'Program unpacked' : 'Inner program found';
+        heading = plain ? 'Program extracted' : unpacked ? 'Program unpacked' : 'Inner program found';
         messages.push(count > 1 && final.analysis_layer === undefined ? 'Peelback followed the program through ' + count + ' layers.' :
           doc.status !== 'payload-extracted' && run === 'started' ? 'Peelback saved the program that was started.' :
           doc.status !== 'payload-extracted' ? 'Peelback saved the program inside this file.' +

@@ -207,7 +207,8 @@ class SessionTests(unittest.TestCase):
                 diff_reports(self.first, self.second)
         for field, value in (("section_entropies", [None]), ("section_entropies", [{"section": ".text"}]),
                              ("section_entropies", [{"section": ".text", "entropy": 9.0, "raw_size": "x"}]),
-                             ("input", {"name": "a.exe", "size": "x"}), ("tls_callbacks", ["x"]), ("yara_matches", [5]),
+                             ("input", {"name": "a.exe", "size": "x"}), ("input", {"sha256": "unavailable"}),
+                             ("tls_callbacks", ["x"]), ("yara_matches", [5]),
                              ("capabilities", [{"abilities": [{}]}]), ("fingerprints", [["x"]]), ("fingerprints", "UPX"), ("fingerprints", [5]), ("iocs", {"urls": 5})):
             with self.subTest(field=field, value=value):
                 self.second.write_text(json.dumps({**good, field: value}))

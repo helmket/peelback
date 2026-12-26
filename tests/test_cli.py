@@ -227,11 +227,21 @@ class CliTest(unittest.TestCase):
         for name, data, expected, note, options in (
                 ("compressed archive behind a program", archive_of(host_exe=host + gzip.compress(tape.getvalue())), program, None, ()),
                 ("program behind an archive", archive_of(readme_txt=b"text") + program, program, None, ()),
+                ("archive between settings and a program", b"settings" + archive_of(readme_txt=b"text") + program, program, None, ()),
                 ("archive in PyInstaller", host + pyinstaller([(b"base_library.zip", archive_of(os_pyc=b"1")), (b"pkg.zip", inner)]),
                  program, None, ()),
+                ("TAR that begins like a program", gzip.compress(tarfile.TarInfo("MZtools.txt").tobuf() + bytes(1024)), None, None, ()),
+                ("nested archives in PyInstaller", host + pyinstaller([(b"zones.gz", gzip.compress(b"text")), (b"pkg.gz", gzip.compress(
+                    archive_of(tools_zip=archive_of(app_bin=program))))]), program, None, ()),
                 ("two programs in PyInstaller", host + pyinstaller([(b"first.exe", other), (b"pkg.zip", inner)]),
                  None, "holds 2 programs", ()),
                 ("loss beside the program", archive_of(small_exe=other, more_zip=archive_of(big_exe=big)),
+                 other, "may not be the final", ("--max-output", "1")),
+                ("stream that does not fit", archive_of(small_exe=other, big_gz=gzip.compress(big)),
+                 other, "may not be the final", ("--max-output", "1")),
+                ("damaged stream beside the program", archive_of(small_exe=other, big_gz=gzip.compress(program)[:-9]),
+                 other, "may not be the final", ()),
+                ("loss in PyInstaller", host + pyinstaller([(b"one.zip", archive_of(small_exe=other)), (b"two.zip", archive_of(big_exe=big))]),
                  other, "may not be the final", ("--max-output", "1")),
                 ("depth beside the program", archive_of(small_exe=other, more_zip=archive_of(big_exe=program)),
                  other, "may not be the final", ("--max-depth", "1"))):

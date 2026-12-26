@@ -256,6 +256,12 @@ test('a program that only lay in an archive is not called unpacked', () => {
   const item = {checks:[{kind:'Innermost program',path:'c.exe',state:'Match'}]};
   const said = () => { const {heading,saveLabel} = engine.describeResult(doc,item); return [heading,saveLabel]; };
   assert.deepEqual(said(),['Program extracted','Save inner program']);
+  doc.layers[1].format = 'pe';
+  assert.deepEqual(said(),['Inner program found','Save inner program']);
+  doc.layers[1].status = 'payload-extracted';
+  assert.deepEqual(said(),['Program unpacked','Save unpacked program']);
+  delete doc.layers[1].status;
+  doc.layers[1].format = 'zip';
   doc.layers[2].unpacked = true;
   assert.deepEqual(said(),['Program unpacked','Save unpacked program']);
   delete doc.layers[2].unpacked;

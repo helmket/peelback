@@ -342,6 +342,14 @@ class ContainerTests(unittest.TestCase):
                 self.assertEqual(found(data + bytes(1000)), listed)
                 self.assertEqual(found(data + bytes(8) + program), [*listed, ("data-behind-the-archive.bin", program)])
                 self.assertEqual(found(data + program, beyond=False), listed)
+                lost, much = [], program * 1000  # More than Python searches for the end of a ZIP.
+                self.assertEqual(found(data + much, lost=lost), [*listed, ("data-behind-the-archive.bin", much)])
+                self.assertEqual(found(data + bytes(100_000), lost=lost, beyond=False), listed)
+                self.assertEqual(lost, [])
+        empty = b"PK\5\6" + bytes(18)
+        self.assertEqual(list(archive_members(empty + much, "zip", 1 << 20, None, [])), [("data-behind-the-archive.bin", much)])
+        joined = b"settings" + packed.getvalue() + program
+        self.assertEqual((find_archive(joined), find_archive(bytes(1 << 17) + joined), detect_format(b"\x7fELF" + joined)), (8, 0, "elf"))
 
     def test_zstandard_streams(self):
         one, two = bytes.fromhex("28b52ffd045829000068656c6c6fa36d9f88"), bytes.fromhex("28b52ffd045821000020796f756df6e117")

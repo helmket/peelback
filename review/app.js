@@ -167,7 +167,7 @@ async function saveLocal(filesChanged = false) {
       await transact('readwrite', (sessions, contents) => {
         const last = sessions.get(id);
         last.onsuccess = () => {
-          apart = !!session.mark && last.result?.mark !== session.mark;
+          apart = !!session.id && (!last.result || last.result.mark !== session.mark);
           if (apart) id = crypto.randomUUID();
           if (withFiles || apart) contents.put(data, id);
           sessions.put({...record,id,mark});
@@ -970,8 +970,9 @@ function compareView() {
 }
 
 // The files that differ from what a report or an index recorded for them.
-const changedFiles = () => new Set(results.flatMap(({path,checks}) => engine.list(checks)
-  .filter(c => !engine.fine(c) && !c.range).map(c => path.slice(0,path.lastIndexOf('/') + 1) + c.path)));
+const savedChecks = path => engine.list(archive?.assessments).find(a => a?.path === path)?.checks;
+const changedFiles = () => new Set(results.flatMap(({path,checks = savedChecks(path)}) => engine.list(checks)
+  .filter(c => c?.path && !engine.fine(c) && !c.range).map(c => path.slice(0,path.lastIndexOf('/') + 1) + c.path)));
 
 function networkView() {
   const sources = logs();

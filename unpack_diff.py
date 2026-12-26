@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 
 from unpack_formats import FormatError
 from unpack_triage import _code
@@ -130,6 +131,8 @@ def diff_reports(old_path, new_path):
 def _diff_reports(old_rep, old_file, old_hash, new_rep, new_file, new_hash):
     old_in = old_rep.get("input") or {}
     new_in = new_rep.get("input") or {}
+    if any(item.get("sha256") and not re.fullmatch("[0-9a-f]{64}", item["sha256"]) for item in (old_in, new_in)):
+        raise ValueError("sha256 is not a SHA-256 value")
 
     old_secs, new_secs = _sections(old_rep), _sections(new_rep)
 

@@ -5,7 +5,6 @@ import argparse
 from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from hashlib import sha256
-import io
 from itertools import chain, groupby
 import json
 import lzma
@@ -20,7 +19,6 @@ import sys
 import tempfile
 import time
 import traceback
-import zipfile
 import zlib
 
 import unpack_backends
@@ -36,9 +34,9 @@ from unpack_carve import (
 )
 import unpack_child
 from unpack_formats import (
-    ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, QUIET_NOTES, STREAM_FORMATS, ZIP_ERRORS,
-    FormatError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
-    detect_format, find_archive, has_zip_directory, upx_decode,
+    ARCHIVE_FORMATS, DECODER_ERRORS, INPUT_FORMATS, MAX_MEMBER, QUIET_NOTES, STREAM_FORMATS,
+    FormatError, LimitError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
+    detect_format, find_archive, upx_decode, zip_start,
 )
 from unpack_start import RUN_RANK, Start, WRITTEN_TO
 import unpack_triage
@@ -821,23 +819,32 @@ def overlay_payloads(overlay, saved, budget):
         yield Payload(f"overlay-{offset:08x}.exe", f"data appended to the file, {method}", blob)
 
 
-def holds_program(data):
-    """Whether an archive has a program in it. The ones that belong to Python or a web page only hold modules or pictures."""
-    if data.startswith((b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07")):
-        return True
-    if not data.startswith(b"PK\x03\x04"):
+def is_program(data):
+    try:
+        return data.startswith(b"MZ") and not PE.parse(data).is_dll
+    except FormatError:
+        return False
+
+
+def holds_program(data, library, budget, depth=3):
+    """Whether an archive can have a program in it. Most that belong to Python or a web page only hold modules or pictures."""
+    kind, room, lost = detect_format(data), max(0, min(budget.left, MAX_MEMBER)), []
+    if kind not in ARCHIVE_FORMATS | STREAM_FORMATS:
         return False
     try:
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            return any(name.lower().endswith((".exe", ".scr", ".com")) for name in archive.namelist())
-    except ZIP_ERRORS:
-        return False
+        for _, blob in ([("", decode_stream(data, kind, room, library))] if kind in STREAM_FORMATS else
+                        archive_members(data, kind, room, None, [], library, lost)):
+            if not budget.spend(len(blob)) or not depth or is_program(blob) or holds_program(blob, library, budget, depth - 1):
+                return True
+    except DECODER_ERRORS as exc:  # The layer of a damaged archive says what is wrong with it.
+        return kind in ARCHIVE_FORMATS or isinstance(exc, LimitError)
+    return bool(lost)
 
 
-def member_payloads(wrapper, kind, stage):
+def member_payloads(wrapper, kind, stage, library):
     """The programs among the files of a PyInstaller or ASAR archive, and archives with one. Libraries belong to its runtime."""
     label = {"asar": "ASAR", "pyinstaller": "PyInstaller"}[kind]
-    files, disk = [], {}
+    files, disk, budget = [], {}, unpack_decode.Budget(MAX_SEARCH)
     for item in wrapper["items"]:
         saved = f"wrappers/{kind}/{item['path']}"
         blob = (stage / saved).read_bytes()
@@ -846,14 +853,10 @@ def member_payloads(wrapper, kind, stage):
             disk[path.casefold()] = Start.archive_file(path, blob)
         if blob.startswith(b"MZ"):
             files.append((item, blob, path, saved))
-        elif not item.get("incomplete") and holds_program(blob):
+        elif not item.get("incomplete") and holds_program(blob, library, budget):
             yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved)
     for item, blob, path, saved in files:
-        try:
-            library = PE.parse(blob).is_dll
-        except FormatError:
-            continue
-        if not library:
+        if is_program(blob):
             yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved,
                           start=Start.archive_member(blob, path, disk))
 
@@ -1566,7 +1569,7 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         found += resource_payloads(pe_res.get("rcdata") or (), stage)
         archives = [kind for kind in ("asar", "pyinstaller") if kind in wrappers]
         for kind in archives:
-            found += member_payloads(wrappers[kind], kind, stage)
+            found += member_payloads(wrappers[kind], kind, stage, opts.libarchive)
         if appended and not archives:
             found += overlay_payloads(appended, wrappers["overlay"].get("path", ""), budget)
         found += [Payload(Path(item["path"]).name, "Costura resource", (stage / item["path"]).read_bytes(), saved=item["path"])
@@ -1663,7 +1666,7 @@ def managed_entry(data):
 def identify(data, opts):
     """The format to unpack data as. A program with an archive behind it is a program, which opens the archive too."""
     kind = detect_format(data)
-    if kind == "unknown" and has_zip_directory(data):
+    if kind == "unknown" and zip_start(data, followed=True) is not None:
         return "zip"
     return "pe" if kind == "zip" and opts.recursive and data.startswith(b"MZ") and valid_pe(data) else kind
 
@@ -2045,7 +2048,7 @@ class LayerWalker:
                 entry["launches"] = launches
         if start and start.launch.uncertain and run not in ("started", "scheduled"):
             entry["launch_uncertain"] = True
-        if data.startswith(b"MZ"):
+        if data.startswith(b"MZ") and kind != "tar":  # A TAR begins with the name of its first file.
             entry["executable"] = True
             if kind in ("pe", "upx") and is_dll(data):
                 entry["dll"] = True
@@ -2190,6 +2193,8 @@ class LayerWalker:
                 if parent is not None:
                     self.analyze_pe(entry, data, name, start)
                 return
+            if kind != "zlib" or isinstance(exc, LimitError):  # Other data can begin like a zlib stream.
+                self.lose(layer_id)
             entry.update(status="partial" if len(self.layers) > before else "blocked", reason=str(exc))
         else:
             entry["status"] = "partial" if set(self.warnings[warnings_before:]) - QUIET_NOTES else "decoded"
@@ -2233,6 +2238,11 @@ class LayerWalker:
             return (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
                     "is the main one. The layers list each of them.")
 
+        def beside(item):
+            return item.get("origin") in ("file in the PyInstaller archive", "file in the ASAR archive") or (
+                item["format"] in ARCHIVE_FORMATS | STREAM_FORMATS and
+                item.get("origin") in ("archive appended to the file", "data appended to the file"))
+
         def losses(layer):
             """What a limit left out of a layer, and out of the containers next to the one that was followed."""
             pending, checked = [layer], set()
@@ -2244,8 +2254,8 @@ class LayerWalker:
                 inside = children.get(item["id"], ())
                 yield from self.lost.get(item["id"], ())
                 yield from ((child["sha256"], evidence(child)) for child in inside if child.get("reason") == LAYER_LIMIT and runs(child))
-                if layer["format"] != "pe":
-                    pending.extend(child for child in map(original, inside) if child["format"] != "pe")
+                pending.extend(original(child) for child in inside
+                               if original(child)["format"] != "pe" and (item["format"] != "pe" or beside(child)))
 
         children = {}
         for item in self.layers:
@@ -2272,10 +2282,7 @@ class LayerWalker:
                 if following is None and branches:
                     several = undecided(layer, programs)
             else:
-                archives = unique(item for item in inside if (
-                    item.get("origin") in ("file in the PyInstaller archive", "file in the ASAR archive") or
-                    item["format"] in ARCHIVE_FORMATS | STREAM_FORMATS and
-                    item.get("origin") in ("archive appended to the file", "data appended to the file")) and contains_program(item))
+                archives = unique(item for item in inside if beside(item) and contains_program(item))
                 # Programs in another format, such as UPX, count too. Their contents come next.
                 inside = [item for item in inside if runs(item) or item["format"] in ARCHIVE_FORMATS and
                           item.get("run") in ("started", "scheduled") and contains_program(item)]

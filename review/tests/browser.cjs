@@ -378,6 +378,14 @@ function serve() {
     await page.setInputFiles('#folder',out);
     await page.getByText(/0 events, /).waitFor({state:'detached'});
     assert.equal(await page.locator('#view').getByText('two/b/network.json').count(),0);
+    // An exported session still says that the log differs.
+    const [exported] = await Promise.all([page.waitForEvent('download'), page.click('#save')]);
+    await exported.saveAs(saved);
+    await page.click('#reset');
+    await page.setInputFiles('#session',saved);
+    await page.locator('nav button').filter({hasText:'Network'}).click();
+    await page.getByText('This log differs from what its report recorded.').waitFor();
+    await fs.unlink(saved);
     // Only so many programs are listed, and the page says how many are not.
     await page.click('#reset');
     const many = Array.from({length:14},(_,i) => ['p' + i + '/report.json',
