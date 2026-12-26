@@ -2073,9 +2073,9 @@ class DroppedFiles(Pipes):
             self.win32.move_program(target)
             return 1
         item = self.win32.remove_path(key)
+        if "known" in item and key != destination:
+            self.win32.note_change("Moved a file", f"{item['path']} to {target}")
         item["path"] = target
-        if key != destination:
-            item.pop("known", None)
         item.pop("version", None)
         self.win32.disk[destination] = item
         for handle in self._file_handles(item["data"]):

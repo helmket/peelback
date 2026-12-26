@@ -1654,6 +1654,7 @@ class LayerWalker:
         self.files_left = MAX_OUTPUT_FILES - len(REPORT_FILES) - 2  # Session and integrity index.
         self.known = {}  # The payloads of each layer. A program that was unpacked from it may give them again.
         self.lost = {}  # By layer: digest and evidence of what a limit left out, which the final result must weigh.
+        self.seen_later = {}  # By layer: what its unpacked program did when it was opened again without a layer of its own.
         self.final_note = None
         self.passed_over = 0
         self.clock = EmulationTime(opts.time_limit, opts.recursive)
@@ -1710,6 +1711,12 @@ class LayerWalker:
                               for item in payloads):
             entry["depth_limit"] = True
             self.warnings.append(f"Nesting depth limit reached inside {name}")
+        if later := self.seen_later.pop(entry["id"], None):
+            report["actions"] = list({tuple(item.values()): item for item in (*report.get("actions", ()), *later)}.values())
+            if nested:
+                before = (folder / "report.json").stat().st_size, (folder / "summary.md").stat().st_size
+                write_report(folder, report)
+                self.output_left -= sum((folder / name).stat().st_size for name in REPORT_FILES) - sum(before)
         return report
 
     def is_known(self, payload, layer):
@@ -1901,6 +1908,8 @@ class LayerWalker:
         if (entry.get("origin") == REPACKED and not entry.get("unpacked") and
                 not entry.get("not_emulated") and not entry.get("depth_limit") and len(self.layers) == layer_id + 1):
             self.warnings.extend(f"{name}: {warning}" for warning in report["warnings"])
+            if report.get("actions"):
+                self.seen_later[entry["parent"]] = report["actions"]
             shutil.rmtree(folder)
             self.forget(entry, *before)
             return
@@ -1974,7 +1983,8 @@ class LayerWalker:
             launches = []
             for way in observed:
                 if way.how or way.run or way.uncertain:
-                    event = {"method": way.how, "path": way.path, "command": way.command, "cwd": way.cwd, "run": way.run}
+                    event = {"method": way.how, "path": way.path, "command": way.command, "cwd": way.cwd,
+                             "run": way.run or ("scheduled" if way.later else None)}
                     if way.uncertain:
                         event["uncertain"] = True
                     if way.dll_calls:

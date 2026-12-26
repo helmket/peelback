@@ -981,9 +981,14 @@ class PowerShell:
                 self.world.note_tool(self.ps_literals(part), guard, tool=True)
                 return True
         elif word in ("set-item", "si", "new-item", "ni", "set-content", "sc") and re.search(r"\benv:", part, re.I):
-            args, options, _, unknown = _ps_parameters(self.ps_literals(part[len(word):], unknown_values=True),
-                                                       ("path", "literalpath", "value", "name", "itemtype"), ("force", "passthru"))
-            path = options.get("literalpath", options.get("path", args.pop(0) if args else ""))
+            args, options, switches, unknown = _ps_parameters(self.ps_literals(part[len(word):], unknown_values=True),
+                                                              ("path", "literalpath", "value", "name", "itemtype"),
+                                                              ("force", "passthru"))
+            if "whatif" in switches:
+                return True
+            path = options.get("literalpath", options.get("path"))
+            if path is None:
+                path = args.pop(0) if args else ""
             drive = re.fullmatch(r"env:\\?(\w+)", path, re.I)
             if not drive or unknown:
                 return False

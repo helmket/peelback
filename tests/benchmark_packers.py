@@ -41,7 +41,7 @@ def import_set(data, pe, parse=parse_pe_imports):
 
 
 def resources(data, pe):
-    return {(str(kind), str(name)): bytes(blob) for kind, name, blob in resource_items(data, pe)}
+    return {(str(kind), str(name), str(language)): bytes(blob) for kind, name, language, blob in resource_items(data, pe)}
 
 
 def matching(a, b):

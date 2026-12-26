@@ -14,6 +14,8 @@ MAX_SCRIPT = 256 * 1024
 MAX_SCRIPT_LINES = 5000
 MAX_WORK = 4 * 1024 * 1024  # Characters that one launch may read from scripts and build from their variables.
 MAX_FILE, MAX_WRITES = 32 << 20, 64 << 20
+MAX_EXPANSION = 1 << 20  # Characters that the variables of one text may fill in.
+MAX_VARIABLE = 32767  # Windows takes no longer ones into the environment.
 MAX_SCRIPT_STARTS = 8  # On one line.
 MAX_TOKENS = 2048  # Of one expression.
 MAX_NESTING = 16
@@ -145,13 +147,21 @@ class World:
 
     def expand(self, text):
         """Fill in variables of the environment. A shell passes on what it made of them."""
-        names = re.findall(r"%([^%]+)%", text) if self.shells else ()
-        if not any(shell.variable(name) is not MISSING for name in names for shell in self.shells):
+        found = {}
+        for name in set(re.findall(r"%([^%]+)%", text)) if self.shells else ():
+            passed = next((value for shell in reversed(self.shells) if (value := shell.variable(name)) is not MISSING), MISSING)
+            if passed is not MISSING:
+                found[name] = f"%{name}%" if passed is None else passed
+        if not found:
             return self.expand_default(text)
+        room = MAX_EXPANSION
 
         def value(match):
-            passed = next((found for shell in reversed(self.shells) if (found := shell.variable(match[1])) is not MISSING), MISSING)
-            return self.expand_default(match[0]) if passed is MISSING else match[0] if passed is None else passed
+            nonlocal room
+            result = found.get(match[1])
+            result = self.expand_default(match[0]) if result is None else result
+            room -= len(result)
+            return result if self.within(room >= 0) else match[0]
 
         return re.sub(r"%([^%]+)%", value, text)
 
@@ -275,13 +285,15 @@ class World:
             self.readonly = readonly
 
     @contextmanager
-    def forecasting(self, scheduled):
+    def forecasting(self, scheduled, later=True):
         if not scheduled or not self.active:
             yield
             return
         shells = self.shells
         with self.shadow_files():
-            self.active, self.shells = False, ()  # Windows starts these later, with an environment of its own.
+            self.active = False
+            if later:
+                self.shells = ()  # Windows starts these with an environment of its own.
             try:
                 yield
             finally:
@@ -1013,9 +1025,9 @@ class Shell:
         self.functions = {}
         self.steps = MAX_SCRIPT_LINES
         self.level = 0  # How many shells this one runs inside.
-        # What this cmd.exe waits for, the reader of it when that is another shell, how that ended, and whether CALL runs it.
-        self.waits_for, self.returned, self.ended, self.called = None, None, None, False
         self.waits_for = self.returned = None  # The batch file or cmd.exe that this shell runs now, and the shell that read it.
+        self.ended, self.called = None, False  # How this shell came to its end, and whether CALL runs what it starts now.
+        self.left = False  # Whether another batch file has taken the place of this one. None is a maybe.
         self.output = None  # Output for a file or pipe.
 
     @staticmethod
@@ -1028,7 +1040,7 @@ class Shell:
         """What the script made of a variable of the environment. None is a value that cannot be told."""
         name = name.casefold()
         value = self.names.get("$env:" + name, self.names.get(name, MISSING))
-        if value is MISSING or isinstance(value, str) and not re.search(r"%[^%]+%|\$unknown", value):
+        if value is MISSING or isinstance(value, str) and len(value) <= MAX_VARIABLE and not re.search(r"%[^%]+%|\$unknown", value):
             return value
         return None
 

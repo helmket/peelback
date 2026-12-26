@@ -410,6 +410,7 @@ class Launch:
     child_pid: int = 0
     disk_captured: bool = False
     uncertain: bool = False
+    later: bool = False  # Whether Windows would start it later, which run no longer says once the launch is uncertain.
     registration: tuple = field(default=(), repr=False)
     how: str = ""
 

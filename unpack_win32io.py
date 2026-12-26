@@ -196,6 +196,7 @@ class Win32IO:
         self.script_actions = {}  # What scripts ask for besides starts, as (kind, text), with whether that is doubtful.
         self.changes = {}  # What the sample ended, stopped or deleted, as (words, what it was).
         self.script_bytes = {}  # Programs and code that scripts only hold in memory, by where they go.
+        self.script_ends = {}  # How a batch file came to its end, by its launch, with what its caller held before.
         self.launch_count = 0
         self.sleeps = 0
         self.last_error = 0
@@ -769,20 +770,27 @@ class Win32IO:
                         if ntpath.basename(item["path"]).casefold() == ntpath.basename(target).casefold()]
                 return [(item, f'"{item["path"]}"', "started", calls, not resolved or world.state(item["path"]) is not True)
                         for item in found if world.state(item["path"]) is not False]
-            elif ntpath.basename(split_command_line(part)[0]).casefold().removesuffix(".exe") in ("regsvr32", "rundll32"):
+            program = split_command_line(part)[0]
+            if ntpath.basename(program).casefold().removesuffix(".exe") in ("regsvr32", "rundll32"):
                 return ()
+            # A shell tries every extension of PATHEXT in one folder before it goes on to the next.
+            if folder is not None and not ntpath.splitext(program)[1] and (found := on_path(part, folder)):
+                return found
             return [(item, *match, calls, world.state(item["path"]) is not True) for item in (self.own_file, *self.disk.values())
                     if world.state(item["path"]) is not False and not self.path_removed(item["path"])
                     and (match := started_as(part, item["path"], folder, allow_relative=folder is None))] or on_path(part, folder)
 
         def on_path(part, folder):
             """The program of a command that names no folder, or no extension, where Windows finds it by itself."""
-            first = re.match(r'(?:powershell )?("[^"]+"|[^\s"]+)', part)
-            name = first[1].strip('"') if first else ""
+            first = re.match(r'(powershell )?(?:& ?)?("[^"]+"|[^\s"]+)', part)
+            name = first[2].strip('"') if first else ""
             place, name = ntpath.split(name.replace("/", "\\"))
             if not name or re.search(r"[:*?]", name) or not place and _stem(name) in SHELLS | RUNNERS | WINDOWS_TOOLS:
                 return []
-            names = [name] if ntpath.splitext(name)[1] else [name + extension for extension in PATH_EXTENSIONS]
+            names = [name]
+            if not ntpath.splitext(name)[1]:
+                listed = [ending for ending in world.expand("%PATHEXT%").casefold().split(";", 32)[:32] if re.fullmatch(r"\.\w+", ending)]
+                names = [name + ending for ending in ([".ps1"] if first[1] else []) + (listed or list(PATH_EXTENSIONS))]
             for entry in (place,) if place else (folder or "", *world.expand("%PATH%")[:8191].split(";", 32)[:32]):
                 root = shell_path(entry.strip(' "'), folder)
                 for path in (ntpath.join(root, name) for name in names) if root else ():
@@ -949,8 +957,10 @@ class Win32IO:
                         for item, args, _, calls, unsure in found:
                             yield item, args, kind, as_service, calls, uncertain or unsure or child_dir is None, child_dir, registration
 
-        def script_runs(item, line, uncertain, folder, run, registration):
+        def script_runs(item, line, uncertain, folder, run, registration, begin):
             cuts = world.cuts
+            caller = world.waiting_for(ntpath.basename(item["path"]))
+            state = caller and (caller.names.copy(), caller.delayed)
             powershell = item["path"].casefold().endswith(".ps1")
             text = bytes(item["data"][:MAX_SCRIPT]).replace(b"\0", b"").decode("latin-1")
             steps = script_contexts(item["path"], item["data"], world, line, folder, uncertain)
@@ -967,6 +977,8 @@ class Win32IO:
                         yield from actions_for(part, child_dir, conditional, child_dir, script=text, parent_registration=registration)
                 if world.cuts != cuts:
                     not_followed(f"{ntpath.basename(item['path'])} was not read to its end", folder, registration)
+            if caller and caller.returned and len(self.script_ends) < MAX_SCRIPT_STEPS:
+                self.script_ends[begin] = state, caller.returned
 
         def shortcut_runs(command, folder, doubtful, registration):
             for part, uncertain, current in command_contexts(command, world, folder, doubtful=doubtful):
@@ -1012,7 +1024,7 @@ class Win32IO:
 
             found = command_runs()
         steps = [(iter(found), run, service, (), registration)]
-        snapshots = {}
+        snapshots, begun = {}, set()
         while steps:
             found, run, service, sources, parent_registration = steps[-1]
             match = next(found, None)
@@ -1083,7 +1095,7 @@ class Win32IO:
             launch = Launch(item["path"], line, target_dir or "", kind, service or as_service,
                             order=self.launch_count, empty_files=empty, dll_calls=calls, mapped_dll=mapped_dll, context=snapshot, changes=changes,
                             program_digest=program_digest, files=files, named_changes=named_changes,
-                            tick=self.clock(), sleeps=self.sleeps, child_pid=child_pid, disk_captured=True, uncertain=doubtful,
+                            tick=self.clock(), sleeps=self.sleeps, child_pid=child_pid, disk_captured=True, uncertain=doubtful, later=scheduled,
                             registration=registration, how=source)
             if not doubtful and kind == "started" and len(self.restarts) < MAX_RESTARTS and self.is_sample(item["data"]):
                 self.restarts[launch] = bytes(item["data"])
@@ -1095,26 +1107,34 @@ class Win32IO:
                     launches.remove(prior)
                     self.scheduled_sources.pop(prior.order, None)
                     self.launch_state_bytes -= len(prior.context)
-            if launch in launches:
-                continue
+            repeated = launch in launches
             same = [way for way in launches if way.registration == registration]
-            if len(same) >= MAX_WAYS:
-                later = next((way for way in reversed(same) if RUN_RANK[way.run] < RUN_RANK[kind]), None)
-                if not later:
-                    continue
+            if not repeated and len(same) >= MAX_WAYS and (
+                    later := next((way for way in reversed(same) if RUN_RANK[way.run] < RUN_RANK[kind]), None)):
                 launches.remove(later)
+                same.remove(later)
                 self.scheduled_sources.pop(later.order, None)
                 self.launch_state_bytes -= len(later.context)
-            launches.append(launch)
-            if scheduled and sources:
-                self.scheduled_sources[launch.order] = sources
-            self.launch_state_bytes += len(snapshot)
-            self.launch_count += 1
-            if runnable and not (calls or mapped_dll) and item["path"].casefold().endswith(SCRIPTS):
+            if not repeated and len(same) < MAX_WAYS:
+                launches.append(launch)
+                if scheduled and sources:
+                    self.scheduled_sources[launch.order] = sources
+                self.launch_state_bytes += len(snapshot)
+                self.launch_count += 1
+            script = runnable and not (calls or mapped_dll) and item["path"].casefold().endswith(SCRIPTS)
+            begin = replace(launch, how="")
+            if script and (repeated or begin in begun):
+                # The same script in the same state does the same again, and its caller goes on as it did then.
+                caller = world.waiting_for(ntpath.basename(item["path"]))
+                state, reader = self.script_ends.get(begin, (None, None))
+                if caller and reader and state == (caller.names, caller.delayed):
+                    caller.returned = reader
+            elif script:
+                begun.add(begin)
                 if self.script_steps:
                     following = "scheduled" if scheduled else launch.run
                     sources = (*sources, (launch.path, program_digest))
-                    steps.append((script_runs(item, line, doubtful, target_dir, following, registration), following, False, sources, registration))
+                    steps.append((script_runs(item, line, doubtful, target_dir, following, registration, begin), following, False, sources, registration))
                 else:
                     world.within(False)
                     not_followed(f"{ntpath.basename(item['path'])} was not read to its end", target_dir, registration)
@@ -1129,6 +1149,8 @@ class Win32IO:
                 if state is False:
                     self._remember_file(item)
                     self.remove_path(key)
+                    if "known" in item:
+                        self.note_change("Deleted a file", item["path"])
                     if len(self.deleted_files) < MAX_SNAPSHOT_FILES and deleted_bytes + len(item["data"]) <= MAX_DISK:
                         self.deleted_files.append(item)
                         deleted_bytes += len(item["data"])

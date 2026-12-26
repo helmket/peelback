@@ -751,6 +751,20 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual(box.api_SetFileInformationByHandle((handle, 4, delete, 1)), 1)
                 self.assertEqual(box.behavior()["changes"][0], {"what": "Moved its own file", "detail": f"{old} to {new}"})
 
+    def test_files_that_were_there_before_are_reported_when_they_go(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                names = [f"C:\\Work\\{name}.txt" for name in ("notes", "old", "new", "own")]
+                for name in names[:2]:
+                    box.win32.disk[name.casefold()] = {"path": name, "data": bytearray(b"text"), "known": b"text"}
+                self.assertEqual(box._move_file(names[0], names[2]), 1)
+                self.assertEqual(box.behavior().get("files_written"), None)
+                self.assertTrue(box.api_DeleteFile((self.text(box, names[2]),), True))
+                self.assertTrue(box.win32.write(box.win32.open_created(names[3], 0x40000000, 2), b"x"))
+                box.win32.note_started(f"cmd /c del {names[1]} & del {names[3]}")
+                self.assertEqual([tuple(change.values()) for change in box.behavior()["changes"]], [
+                    ("Moved a file", f"{names[0]} to {names[2]}"), ("Deleted a file", names[2]), ("Deleted a file", names[1])])
+
     def test_a_launch_lives_as_long_as_the_run_value_or_service_that_causes_it(self):
         for wide, box in _boxes():
             with self.subTest(wide=wide):

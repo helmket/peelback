@@ -402,7 +402,7 @@ def loader_signs(data, pe, imports):
     found = []
     if "WriteProcessMemory" in names and names & INJECTION_STARTS:
         found.append("Imports the calls that start code in another process")
-    for type_id, name, blob in resource_items(data, pe):
+    for type_id, name, _, blob in resource_items(data, pe):
         if custom_resource(type_id) and _encoded_blob(blob, 6.8):
             found.append(f"Resource {name} has high entropy and its format was not recognized")
             break
@@ -1002,7 +1002,7 @@ MAX_RESOURCE_TOTAL = 4 * MAX_RESOURCE_BYTES
 
 
 def resource_items(data, pe, left_out=None):
-    """Yield (type, name, bytes) for every resource. Predefined types and names are integers.
+    """Yield (type, name, language, bytes) for every resource. Predefined types and names are integers.
 
     left_out collects what a limit kept from being read.
     """
@@ -1035,7 +1035,7 @@ def resource_items(data, pe, left_out=None):
 
     for type_id, is_dir, types in read_dir(0):
         for name, named_dir, languages in read_dir(types) if is_dir else ():
-            for _, deeper, entry in read_dir(languages) if named_dir else ():
+            for language, deeper, entry in read_dir(languages) if named_dir else ():
                 if deeper or res_base + entry + 16 > len(data):
                     continue
                 rva, size = struct.unpack_from("<II", data, res_base + entry)
@@ -1048,7 +1048,7 @@ def resource_items(data, pe, left_out=None):
                     left_out.add(f"Resources after the first {MAX_RESOURCE_TOTAL >> 20} MiB were not read.")
                 else:
                     total += size
-                    yield type_id, name, data[offset:offset + size]
+                    yield type_id, name, language, data[offset:offset + size]
 
 
 def custom_resource(type_id):
@@ -1063,7 +1063,7 @@ def parse_pe_resources(data, pe, stage=None, limit=MAX_RESOURCE_BYTES, save=None
     rcdata_bytes = 0
     left_out = set()
 
-    for type_id, item_id, blob in resource_items(data, pe, left_out):
+    for type_id, item_id, _, blob in resource_items(data, pe, left_out):
         if type_id == 24 and manifest_info is None:
             text = blob.decode("utf-8-sig", "ignore")
             if "\x00" in text[:64]:

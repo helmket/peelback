@@ -57,7 +57,15 @@ class FollowedBatchTests(unittest.TestCase):
                 ("call two.bat\nif errorlevel 3 (a.exe) else b.exe", "exit /b 3", "a"), ("call two.bat || a.exe", "exit /b 1", "a"),
                 ("cmd /c exit 3\nif errorlevel 3 (a.exe) else b.exe", "", "a"), ("call two.bat\nd.exe", "cd sub", "d"),
                 ("setlocal\ncd sub\nendlocal\na.exe\nd.exe", "", "a"), ("call two.bat\na.exe", "setlocal\ncd sub\nset X=1", "a"),
-                ("missing.bat\na.exe", "", "a"), ('call "%~f0" x\nif "%1"=="x" (a.exe & exit /b)\nb.exe', "", "ab"),
+                ("missing.bat\na.exe", "", "a"), ("echo x | two.bat\na.exe", "exit 1", "a"), ("two.bat | more\na.exe", "", "a"),
+                ("(call two.bat) | more\nif defined X (a.exe) else b.exe", "set X=a", "b"), ("two.bat & a.exe\nb.exe", "", "a"),
+                ("if 1==1 (\ntwo.bat\na.exe\n)\nb.exe", "", "a"), ("for %%i in (a b) do two.bat %%i\nc.exe", "%1.exe", "ab"),
+                ("two.bat & exit /b & a.exe", "", ""), ("two.bat & a.exe", "exit", ""), ("two.bat & goto x\n:x\na.exe", "", ""),
+                ("if %RANDOM%==3 (two.bat & a.exe)\nb.exe", "", "a?b?"), ("pause | more\na.exe", "", "a?"),
+                ("call :part & a.exe\nb.exe\nexit /b\n:part\ntwo.bat\nc.exe", "", "ab"), ('if "%1"=="x" (a.exe & exit /b)\ncall "%~f0" x\nb.exe', "", "ab"),
+                ("call two.bat\ncall two.bat\nif errorlevel 3 (a.exe) else b.exe", "exit /b 3", "a"),
+                ("for %%i in (1 2 3 4 5 6) do call two.bat %%i\nb.exe", "if %1==6 a.exe", "ab"),
+                ("call two.bat x\nb.exe", "if %1==xxxxxxxxx (a.exe) else call %0 %1x", "ab"),
                 ("if %RANDOM%==3 call two.bat\nif defined X (a.exe) else b.exe", "set X=a", "a?b?")):
             with self.subTest(first=first, second=second):
                 files = {**{f"{name}.exe": program for name in "abc"}, "sub\\d.exe": program, "go.bat": first, "two.bat": second}

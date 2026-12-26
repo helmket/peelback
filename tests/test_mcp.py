@@ -29,13 +29,14 @@ def make_zip(extra=None, mismatch=None, final_path="data.bin"):
               "still_packed": True, "packer_candidates": [{"family": "FSG"}],
               "final_result_note": "A better program was not kept.",
               "warnings": ["x" * 19994 + "🙂" + "é" * 1000 + "\udce9"],
-              "backends": [{"behavior": {"commands": ["sample command"]}, "restarts": ["a.exe -x"]}]}
+              "actions": [{"what": "Started a program", "detail": "sample command"}, {"what": "Printed text", "detail": "Hi\x1b"}]}
     report_bytes = json.dumps(report).encode()
     files = {"report.json": report_bytes, "summary.md": b"summary\n", "data.bin": sample, "rebuilt.exe": b"MZrebuilt",
              "utf8.txt": "aé🙂中Z".encode(), "le.txt": b"\xff\xfe" + "aé🙂中Z".encode("utf-16le"),
              "be.txt": b"\xfe\xff" + "aé🙂中Z".encode("utf-16be"),
              "pe/3/report.json": json.dumps({
-                 "status": "decoded", "nested": True, "about": {"text": ["This is a 32-bit Windows desktop program."]},
+                 "status": "decoded", "nested": True, "actions": [
+                     {"what": "Started a program", "detail": detail} for detail in ("sample command", "b.exe")], "about": {"text": ["This is a 32-bit Windows desktop program."]},
                  "capabilities": [{"area": "Registry", "abilities": [{"can": "read the registry", "functions": ["RegOpenKeyA"]}]},
                                   {"area": "Program basics", "abilities": []}]}).encode()}
     artifacts = [{"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
@@ -186,7 +187,7 @@ class MCPTests(unittest.TestCase):
         folder = Path(summary["folder"])
         self.assertEqual(folder.parent, Path(self.temp.name).resolve() / ".peelback" / "results")
         self.assertEqual(summary["packers"], ["FSG"])
-        self.assertEqual((summary["behavior"]["commands"], summary["behavior"]["restarts"]), (["sample command"], ["a.exe -x"]))
+        self.assertEqual(summary["behavior"], {"Started a program": ["sample command", "b.exe"], "Printed text": ["Hi"]})
         self.assertEqual((summary["about"], summary["can"]), (["This is a 32-bit Windows desktop program."], ["read the registry"]))
         self.assertEqual(summary["final_result_note"], "A better program was not kept.")
         self.assertTrue(summary["final"]["loader_started"])

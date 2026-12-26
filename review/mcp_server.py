@@ -311,15 +311,12 @@ def _summary(folder, stage, files, mismatches):
         packers.update((item["family"], None) for item in doc.get("packer_candidates", ()) if item.get("family"))
         if doc.get("format") == "upx":
             packers["UPX"] = None
-        for backend in doc.get("backends", ()):
-            seen.setdefault("restarts", []).extend(backend.get("restarts") or ())
-            for key, entries in (backend.get("behavior") or {}).items():
-                if key in ("changes", "commands", "files_written", "processes", "registry_written", "starts_not_followed"):
-                    seen.setdefault(key, []).extend(entries)
+        for action in doc.get("actions") or ():
+            seen.setdefault(action["what"], {})[clean_text(action["detail"])[:1000]] = None
     _add_list(result, "packers", list(packers))
     behavior = {}
-    for key, entries in seen.items():
-        _add_list(behavior, key, entries)
+    for what, details in seen.items():  # In the words of the results page.
+        _add_list(behavior, what, list(details))
     if behavior:
         result["behavior"] = behavior
     _add_list(result, "warnings", [clean_text(item[:500]) + ("..." if len(item) > 500 else "") for item in warnings])

@@ -2296,8 +2296,9 @@ class Runner:
         parts = re.split(r"(%[\w()]+%)", value)
         if len(value) > 1 << 16:
             return UNKNOWN
-        parts[1::2] = map(self.variable, parts[1::2])
-        return "".join(parts)
+        values = {name: self.variable(name) for name in set(parts[1::2])}
+        parts[1::2] = map(values.get, parts[1::2])
+        return "".join(parts) if self.shell.world.within(sum(map(len, parts)) <= MAX_TEXT) else UNKNOWN
 
     def variable(self, reference):
         """The value of %name%, or the reference itself when it has none that the model knows."""
@@ -2575,6 +2576,10 @@ class Runner:
                 asked.clear()
             if request not in asked and len(asked) < 16:
                 asked.append(request)
+        elif name == "abort":
+            self.put(owner.props, "request", None)
+            if not self.doubt:
+                owner.props.pop("asked", None)
         elif name == "send":
             request = owner.props.get("request")
             certain = isinstance(request, tuple)
@@ -2994,11 +2999,13 @@ def run_script(extension, text, shell, jobs=()):
         # Every job is a script of its own. The host runs the first one, or those that its command line names.
         found = list(islice(wsf_jobs(text), 32))
         chosen = [job for name in jobs for job in found if job[0].casefold() == name] if jobs else found[:1]
+        before = shell.names.copy(), shell.cwd
         for _, scripts, resources, objects in chosen:
             parts = [one for kind, code, source, _ in scripts for one in part(kind, code, source, True)]
             yield from _run_parts(shell, parts, resources, {}, objects)
         for _, scripts, resources, objects in () if jobs else found[1:]:
-            with shell.world.forecasting(True):
+            shell.names, shell.cwd = before[0].copy(), before[1]
+            with shell.world.forecasting(True, later=False):
                 parts = [one for kind, code, source, _ in scripts for one in part(kind, code, source, False)]
                 yield from _run_parts(shell, parts, resources, {}, objects)
     elif extension in PAGE_KINDS:

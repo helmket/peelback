@@ -188,7 +188,7 @@ class WindowsScriptHostTests(unittest.TestCase):
         source = ('var u = "https://exam" + "ple.invalid/a";\nvar x = new ActiveXObject("MSXML2.XMLHTTP.6.0");\n'
                   'x.open("GET", u, false);\nx.send();\nif (x.status == 200) {\n x.open("POST", "https://example.invalid/b"); x.send(1) }\n'
                   'if (x.status == 201) { x.open("GET", "https://example.invalid/c") } else { x.open("GET", "https://example.invalid/d") }\n'
-                  'x.send();\nx.open("GET", "https://example.invalid/never");')
+                  'x.send();\nx.open("GET", "https://example.invalid/never"); x.abort(); x.send();')
         list(script_contexts("C:\\T\\go.js", source.encode(), world, "", "C:\\T"))
         self.assertEqual(world.observations, [("download-url", "https://example.invalid/a", False),
                                               ("request-url", "https://example.invalid/b", True),
@@ -311,6 +311,8 @@ class FollowedScriptHostTests(unittest.TestCase):
                 ("powershell [Environment]::SetEnvironmentVariable('PATH','C:\\More'); cmd /c other /e",
                  {("started", rf'"{other}" /e', False)}),
                 ("powershell Set-Item env:PATH C:\\More; cmd /c other /i", {("started", rf'"{other}" /i', False)}),
+                ("powershell Set-Item -Path Env:PATH C:\\More; cmd /c other /j", {("started", rf'"{other}" /j', False)}),
+                ("powershell Set-Item Env:PATH C:\\More -WhatIf; cmd /c helper /k", {("started", rf'"{helper}" /k', False)}),
                 ("powershell -File go.ps1", {("started", rf'"{other}" /p', False)}),
                 ("wscript go.vbs", {("started", rf'"{other}" /v', False)})):
             with self.subTest(command=command):
@@ -328,6 +330,33 @@ class FollowedScriptHostTests(unittest.TestCase):
                 launches, _, _ = followed(command, {"one.exe": program, "two.exe": program, "go.wsf": wsf,
                                                     "go.vbs": f'{SHELL}.Run "one.exe"'})
                 self.assertEqual({way for way in launches if ".exe" in way[1]}, expected)
+
+        jobs = "".join(f'<job id="{name}"><script language="VBScript">Set e = {SHELL}.Environment("Process")\n'
+                       f'{SHELL}.Run e("MODE") & ".exe"\ne("MODE") = "{name}"</script></job>' for name in ("one", "two", "three"))
+        launches, _, _ = followed("cmd /c set MODE=here&cscript go.wsf", {
+            **{f"{name}.exe": program for name in ("here", "one", "two")}, "go.wsf": f"<package>{jobs}</package>"})
+        self.assertEqual({way for way in launches if ".exe" in way[1]}, started(r'"C:\Work\here.exe"') | {(None, r'"C:\Work\here.exe"', True)})
+
+    def test_a_shell_goes_by_the_order_of_pathext(self):
+        program = bytes(pe_fixture())
+        files = {"tool.com": program, "tool.exe": program, "tool.cmd": "helper.exe", "helper.exe": program, "only.bat": "helper.exe",
+                 r"C:\Tools\only.com": program}
+        for command, expected in (
+                ("cmd /c tool", "tool.com"), ("cmd /c tool.exe", "tool.exe"), ("cmd /c .\\tool", "tool.com"),
+                ("cmd /c set PATHEXT=.CMD;.EXE&tool", "helper.exe"), ("cmd /c only", "helper.exe"),
+                ("powershell .\\tool", "tool.com"), ("powershell $env:PATHEXT='.EXE;.COM'; & .\\tool", "tool.exe")):
+            with self.subTest(command=command):
+                launches, _, _ = followed(command, files)
+                self.assertEqual({way for way in launches if way[1].endswith(('.exe"', '.com"'))}, started(rf'"C:\Work\{expected}"'))
+
+    def test_the_environment_that_a_script_grows_stays_within_bounds(self):
+        source = (f'Set w = {SHELL}\nw.Environment("Process")("A") = String(4000000, "x")\n'
+                  'w.Run w.ExpandEnvironmentStrings(String(20000, "%A%")), 0\nw.Run "a.exe"')
+        begun = time.monotonic()
+        launches, _, _ = followed("wscript go.vbs", {"go.vbs": source.replace('String(20000, "%A%")', 'Replace(String(20000, "z"), "z", "%A%")'),
+                                                     "a.exe": bytes(pe_fixture())})
+        self.assertIn(("started", r'"C:\Work\a.exe"', False), launches)
+        self.assertLess(time.monotonic() - begun, 3)
 
     def test_a_shortcut_that_a_script_saves_into_startup_is_a_start(self):
         launches, _, _ = followed(r"wscript C:\Work\go.vbs", {"a.exe": bytes(pe_fixture()), "go.vbs":

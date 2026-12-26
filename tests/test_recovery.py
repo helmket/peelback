@@ -534,6 +534,37 @@ class LayerTests(unittest.TestCase):
         damaged = self.walker((None, "decoded", {"format": "zip"}), (0, "invalid", {}))
         self.assertIsNone(damaged.final_result())
 
+    def test_what_a_reopened_program_did_goes_to_the_file_it_came_from(self):
+        """The layer of an unpacked program that holds nothing more is dropped, but not what the emulator saw there."""
+        seen = [{"what": "Started a program", "detail": detail} for detail in ("a.exe", "b.exe")]
+
+        def recover(data, name, opts, output, clock, *, found, reopened, **_):
+            if not reopened:
+                found.append(Payload("rebuilt.exe", REPACKED, PROGRAM + b"inner", "started", None, None))
+            return {"format": "pe", "input": {"name": str(name)}, "status": "inspected", "warnings": [], "layers": [],
+                    "actions": seen[:1] if not reopened else seen}
+
+        opts = SimpleNamespace(recursive=True, max_output=16, max_depth=6, time_limit=60, libarchive=None)
+        with tempfile.TemporaryDirectory() as folder, patch.object(unpack, "recover_pe", side_effect=recover):
+            stage = Path(folder)
+            (stage / "layers").mkdir()
+            walker = LayerWalker(stage, opts, None)
+            entry = walker.visit(PROGRAM, "a.exe", None, 0)
+            room = walker.output_left
+            report = json.loads((stage / entry["pe_report"]).read_text(encoding="utf-8"))
+            used = sum(path.stat().st_size for path in stage.rglob("*") if path.is_file())
+        self.assertEqual((len(walker.layers), report["actions"]), (1, seen))
+        self.assertLessEqual(room, LayerWalker(None, opts, None).output_left - used)
+
+    def test_a_layer_that_may_be_set_to_run_later_says_so(self):
+        walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}))
+        way = Launch("C:\\a.exe", "a.exe", run=None, uncertain=True, later=True, how="Scheduled task")
+        with patch.object(walker, "analyze_pe"), tempfile.TemporaryDirectory() as folder:
+            walker.stage = Path(folder)
+            (walker.stage / "layers").mkdir()
+            entry = walker.visit(PROGRAM, "a.exe", 0, 1, start=Start(PROGRAM, way, {}))
+        self.assertEqual([(item["run"], item["uncertain"]) for item in entry["launches"]], [("scheduled", True)])
+
     def test_reusing_a_result_at_the_launch_context_limit_is_reported(self):
         with tempfile.TemporaryDirectory() as folder:
             walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}))

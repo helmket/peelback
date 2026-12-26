@@ -245,13 +245,14 @@ class BatchFiles:
         return self.batch(decoded, self.doubtful)
 
     def _batch_frame(self, parts, labels, doubtful, depth, position=0):
-        previous, self.scope_base = self.scope_base, len(self.scopes)
+        previous = self.scope_base, self.left
+        self.scope_base, self.left = len(self.scopes), False
         try:
             return (yield from self._batch_list(parts, labels, doubtful, depth, position))
         finally:
             while len(self.scopes) > self.scope_base:
                 self.scope(*self.scopes.pop())
-            self.scope_base = previous
+            self.scope_base, self.left = previous
 
     def _batch_for(self, rest, doubtful, depth, parts, labels):
         loop = re.fullmatch(r"(.*?)\s+%{1,2}([a-z])\s+in\s*\((.*?)\)\s+do\s+(.+)", " " + rest, re.I | re.S)
@@ -384,6 +385,12 @@ class BatchFiles:
         jumps, before_jump, meet = set(), doubtful, None
         expanded, end, pipe = {}, 0, None
         while position < len(parts) and self.step(parts[position][1]):
+            if root is None and position >= end and self.left is not False:
+                if self.left:
+                    return ":eof"
+                self.left = False
+                jumps.add(":eof")
+                doubtful, meet = True, len(parts)
             if meet is not None and position >= meet:
                 doubtful, meet = before_jump, None
             before, part = parts[position]
@@ -403,7 +410,10 @@ class BatchFiles:
                 continue
             guard = doubtful or gated and (self.ok is None or self.ok == "assumed" and before == "||")
             outgoing = position < len(parts) and parts[position][0] == "|"
+            piped = outgoing or before == "|"
             outer = self.output
+            if piped:
+                own = self.batch_state()
             if outgoing:
                 self.output = _Output(min(MAX_FILE, max(0, self.world.work)))
             try:
@@ -418,6 +428,12 @@ class BatchFiles:
                 pipe = self.output.data if outgoing else None
             finally:
                 self.output = outer
+                if piped:
+                    self.batch_state(own)
+            if piped and flow != "?:eof":  # Only a program that may never end keeps the other cmd.exe waiting.
+                flow = None
+            if flow and self.left and not flow.endswith(":exit"):
+                flow = ":eof"  # The labels are those of a file that cmd.exe has left.
             if flow:
                 if guard or flow.startswith("?"):
                     label = flow.lstrip("?")
@@ -731,9 +747,19 @@ class BatchFiles:
                 return "?:exit" if doubtful else other.ended
         elif found is not False and tool or called and not program.casefold().endswith(".exe"):
             self.names_known = False
-        # Without CALL, cmd.exe does not come back to the file that started the other one.
+        # Without CALL, cmd.exe does not come back to the file that started the other one. It still runs what it has
+        # read of that file by then, which is the rest of the line or block.
         if self.path and not called and tool and found is not False:
-            return "?:eof" if doubtful or found is None else ":eof"
+            self.left = self.left or (None if doubtful or found is None else True)
+
+    def batch_state(self, state=None):
+        """What each side of a pipe has for itself, as a cmd.exe of its own runs it. Given a state, go back to that."""
+        if state is None:
+            self.world.spend(len(self.names))
+            return (self.names.copy(), self.names_known, self.cwd, list(self.locations), self.delayed, list(self.scopes),
+                    self.left)
+        self.names, self.names_known, self.cwd, self.locations, self.delayed, self.scopes, self.left = state
+        return state
 
     def batch_inherit(self, other, doubtful=False):
         """Go on with what another batch file in the same cmd.exe left, or with what it may have left."""
