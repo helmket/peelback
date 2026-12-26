@@ -1284,11 +1284,24 @@ class DroppedFiles(Pipes):
             context = json.loads(self.start.launch.context)
             for name, item in context.get("objects", {}).items():
                 if item["kind"] == "mutex":
-                    item.update(owner="parent" if item.pop("owned", False) else None, depth=0)
+                    owned = item.pop("owned", False)
+                    item.update(owner="parent" if owned else None, depth=item.get("depth", int(owned)))
+                elif item["kind"] == "timer" and item.get("due") is not None:
+                    item["due"] += self.win32.clock()
+                # A parent handle keeps this name alive between opens in the child.
+                item["inherited"] = True
                 self.named_objects[name] = item
-            for name, data in context.get("mappings", {}).items():
-                self.named_maps[name] = {"data": bytearray.fromhex(data), "pos": 0, "writes": True,
-                                         "kind": "section", "mapping": True, "image": False, "size": len(data) // 2, "name": name}
+            for name, state in context.get("mappings", {}).items():
+                if isinstance(state, str):
+                    state = {"data": state, "size": len(state) // 2, "image": False, "path": "", "mutable": True}
+                data = bytes.fromhex(state["data"])
+                file = self.win32.disk.get(state.get("backing"), {})
+                if isinstance(file.get("data"), bytearray) and file["data"] == data and state["mutable"]:
+                    data = file["data"]
+                elif state["mutable"]:
+                    data = bytearray(data)
+                self.named_maps[name] = {"data": data, "kind": "section", "mapping": True, "size": state["size"],
+                                         "image": state["image"], "path": state["path"], "name": name, "inherited": True}
         self.launch_environment = dict(self.environment)
         self.launch_registry = {key: dict(values) for key, values in self.registry.items()}
         self.launch_objects = self._object_state()
@@ -1296,7 +1309,7 @@ class DroppedFiles(Pipes):
         self.win32.launch_state = self._launch_state
         self._init_pipes()
 
-    def _launch_state(self, environment, registry_only=False):
+    def _launch_state(self, environment, registry_only=False, *, inherited=False):
         """Save only changes to the guest defaults and identify changes made by this process."""
         def delta(before, after):
             return {key: after.get(key) for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
@@ -1317,8 +1330,10 @@ class DroppedFiles(Pipes):
                               for name, (kind, value) in sorted(values.items())]
             return saved
 
-        explicit = environment is not None and not registry_only
-        values = self.ENVIRONMENT if registry_only else environment if explicit else self.environment
+        if getattr(self, "section_pages", None):
+            self.sync_sections()
+        explicit = environment is not None and not registry_only and not inherited
+        values = self.ENVIRONMENT if registry_only else self.environment if environment is None else environment
         objects = {} if registry_only else self._object_state()
         mappings = {} if registry_only else self._mapping_state()
         changed_env = {} if registry_only else {key: (self.launch_environment.get(key), value) for key, value in
@@ -1347,21 +1362,27 @@ class DroppedFiles(Pipes):
     def _object_state(self):
         saved = {}
         for name, item in self.named_objects.items():
-            if item["kind"] == "mutex":
+            state = {field: value for field, value in item.items() if field != "inherited"}
+            if state["kind"] == "mutex":
                 abandoned = self._mutex_abandoned(item)
-                saved[name] = {"kind": "mutex", "owned": item.get("owner") is not None and not abandoned, "abandoned": abandoned}
-            else:
-                saved[name] = {"kind": "event", "manual": item["manual"], "signaled": item["signaled"]}
+                state.update(owned=state.pop("owner") is not None and not abandoned, abandoned=abandoned)
+            elif state["kind"] == "timer":
+                state.pop("timer", None)
+                # A separate emulator starts with its own clock.
+                if state.get("due") is not None:
+                    state["due"] -= self.win32.clock()
+            saved[name] = state
         return saved
 
     def _mapping_state(self):
         saved, total = {}, 0
+        backing = {id(item["data"]): path for path, item in self.win32.disk.items()} if self.named_maps else {}
         for name, item in self.named_maps.items():
             data = item["data"]
-            if item["image"] or total + len(data) > MAX_MAPPING_STATE:
+            if total + len(data) > MAX_MAPPING_STATE:
                 continue
-            self._sync_file(data)
-            saved[name] = data.hex()
+            saved[name] = {"data": data.hex(), "size": item["size"], "image": item["image"], "path": item["path"],
+                           "mutable": isinstance(data, bytearray), "backing": backing.get(id(data))}
             total += len(data)
         return saved
 
@@ -1567,6 +1588,8 @@ class DroppedFiles(Pipes):
 
     def api_CreateFileMapping(self, a, wide):
         name = self._text(a[5], wide, 260) if len(a) > 5 and a[5] else ""
+        if name in self.named_objects:
+            return self.win32.fail(6)
         if name in self.named_maps:
             handle = self._mapping_handle(self.named_maps[name])
             self.win32.last_error = 183
@@ -1633,13 +1656,17 @@ class DroppedFiles(Pipes):
 
     def _close_mapping(self, mapping):
         name = mapping.get("name")
-        if (name and self.named_maps.get(name) is mapping and not any(item is mapping for item in self.win32.files.values())
+        if (name and not mapping.get("inherited") and self.named_maps.get(name) is mapping
+                and not any(item is mapping for item in self.win32.files.values())
                 and not any(view[0] is mapping for view in self.views.values())
                 and not any(view["mapping"] is mapping for child in self.children.values() for view in child.shared.values())):
             del self.named_maps[name]
 
     def api_OpenFileMapping(self, a, wide):
-        mapping = self.named_maps.get(self._text(a[2], wide, 260)) if a[2] else None
+        name = self._text(a[2], wide, 260) if a[2] else ""
+        if name in self.named_objects:
+            return self.win32.fail(6)
+        mapping = self.named_maps.get(name)
         return self._mapping_handle(mapping) if mapping is not None else self.win32.fail(2)
 
     def api_MapViewOfFile(self, a, place=0):
@@ -1922,6 +1949,8 @@ class DroppedFiles(Pipes):
         if self.win32.removed_program(split_command_line(command)[0]):
             return 2
         file, _ = self.win32.resolve_process(command)
+        if file is not None:
+            self._sync_file(file["data"])
         if self.win32.bad_executable(file):
             return 11
         self._launch(command)
@@ -1935,6 +1964,8 @@ class DroppedFiles(Pipes):
             return self.win32.fail(2)
         command = f'"{file}" {parameters}' if " " in file and file[0] != '"' else f"{file} {parameters}"
         known, _ = self.win32.resolve_process(f'"{application}"', cwd=folder, fallback=self._system_process_file)
+        if known is not None:
+            self._sync_file(known["data"])
         if self.win32.bad_executable(known):
             return self.win32.fail(193)
         if process_out and known:
@@ -2152,6 +2183,7 @@ class ChildProcesses:
         if file is None:
             self.win32.fail(2)
             return 0, 0, None
+        self._sync_file(file["data"])
         if self.win32.bad_executable(file):
             self.win32.fail(193)
             return 0, 0, None
@@ -2171,9 +2203,13 @@ class ChildProcesses:
         child = Child(name, pid, image, base, entry, self.PEB, self.PTR)
         child.path = file["path"]
         if suspended:
-            context = self._launch_state(environment) if self.suspended_state_bytes < MAX_SUSPENDED_STATE else ("", "", "")
-            self.suspended_state_bytes += len(context[0])
-            child.launch = command, application, self.win32.full_path(cwd) if cwd else self.win32.cwd, context
+            inherited = environment is None
+            environment = dict(self.environment) if inherited else environment
+            size = sum(len(name) + len(value) for name, value in environment.items())
+            if self.suspended_state_bytes + size > MAX_SUSPENDED_STATE:
+                environment, size = None, 0
+            self.suspended_state_bytes += size
+            child.launch = command, application, self.win32.full_path(cwd) if cwd else self.win32.cwd, environment, inherited, size
         child.first_thread.update(suspend_count=int(suspended), started=not suspended)
         return (*self._add_child(child), child)
 
@@ -2288,7 +2324,7 @@ class ChildProcesses:
         if child.exit_code is not None:
             return self.win32.fail(5)
         if child.launch:
-            self.suspended_state_bytes -= len(child.launch[3][0])
+            self.suspended_state_bytes -= child.launch[-1]
             child.launch = None
         child.exit_code = code
         return 1
@@ -2528,12 +2564,14 @@ class ChildProcesses:
         if thread.pop("entry_pending", False) or first_run:
             self._child_start(child, thread["entry"], "resumed")
         if thread is child.first_thread and child.launch:
-            command, application, cwd, context = child.launch
-            self.suspended_state_bytes -= len(context[0])
+            command, application, cwd, environment, inherited, size = child.launch
+            self.suspended_state_bytes -= size
             child.launch = None
             self._note_command(with_program(application, command))
             if not child.written and not child.shared:  # Otherwise the process runs what the sample wrote into it.
-                self.win32.note_started(command, application=application, cwd=cwd, context=context, child_pid=child.pid)
+                context = self._launch_state(environment, inherited=inherited)
+                self.win32.note_started(command, application=application, cwd=cwd, environment=environment,
+                                        context=context, child_pid=child.pid)
         return 1
 
     def _suspend_child_thread(self, thread):
@@ -2591,6 +2629,8 @@ class ChildProcesses:
             return 0xC0000008
         size = struct.unpack("<Q", self.mu.mem_read(a[3], 8))[0] if a[3] else 0
         name = self._section_name(a[2])
+        if name in self.named_objects:
+            return 0xC0000024  # STATUS_OBJECT_TYPE_MISMATCH
         if name and name in self.named_maps:
             return 0xC0000035
         item = self._new_section(file, size, bool(a[5] & SEC_IMAGE), name)

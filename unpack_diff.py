@@ -144,8 +144,8 @@ def diff_reports(old_path, new_path):
         "new_imphash": new_rep.get("imphash"),
         "fingerprints": _set_diff(old_rep.get("fingerprints") or (), new_rep.get("fingerprints") or ()),
         "capabilities": _set_diff(
-            (c["tag"] for c in old_rep.get("capabilities") or ()),
-            (c["tag"] for c in new_rep.get("capabilities") or ()),
+            *([item["can"] for area in rep.get("capabilities") or () for item in area.get("abilities", ())]
+              for rep in (old_rep, new_rep)),
         ),
         "exports": _set_diff(
             (e["name"] for e in ((old_rep.get("exports") or {}).get("exports") or ())),
@@ -208,7 +208,7 @@ def render_diff_markdown(diff):
             lines.append(f"- `-` `{item}`")
 
     emit_list("Fingerprints", diff["fingerprints"])
-    emit_list("Behavioral Capabilities", diff["capabilities"])
+    emit_list("What the program can do", diff["capabilities"])
     emit_list("PE Exports", diff.get("exports"))
     emit_list("Crypto Constants (FindCrypt)", diff.get("crypto_constants"))
     emit_list("TLS Callbacks", diff.get("tls_callbacks"))

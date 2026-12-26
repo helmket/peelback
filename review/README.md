@@ -6,19 +6,26 @@ Start Peelback from the repository root with `docker compose up -d --build`, the
 
 Drop an executable or archive onto the page, then choose **Unpack** beside its name in **Files**. Only that file goes to the local server. Peelback sends the file to a fresh worker, checks the output and opens **Results**.
 
-Choose **View report** to see what Peelback recovered, what’s missing and whether Windows has loaded the rebuilt file in a test. It also lists what the file did in the emulator: programs it started, files and registry values it wrote, and other processes it changed. **Ran again as** means that Peelback ran the file once more with that command line, because it started itself or because the loader starts it in more than one way. **View JSON** shows the full report. Use the **File** menu in the preview to read logs and text files or inspect binary files in hex. You can also choose **Preview** beside a file in **Files**.
+The panels below the result describe the program that came out:
+
+- **About** says what kind of program it is, who claims to have made it, and which web addresses its text contains. A file can claim any name.
+- **What it did in the emulator** lists programs it started, files and registry values it wrote, other processes it changed and text it printed. **Ran again as** means that Peelback ran the file once more with that command line, because it started itself or because the loader starts it in more than one way.
+- **What it can do** counts the Windows functions the program links to, by purpose. Open a row to see their names. Many harmless programs link to the same functions.
+- **What the file is made of** compares the file you gave with the program inside. A packed file is mostly compressed or encrypted data.
+
+**Checks and details** has the rebuild checks, the file hashes, the warnings and the raw report. Use the **File** menu in the preview to read text files or inspect binary files in hex. You can also choose **Preview** beside a file in **Files**.
 
 **Save unpacked program** appears when Peelback found a program inside another layer, such as a loader or a second packer. It saves the innermost program. **Layers** lists every step on the way there, with the file, its own report and the place it was found. A file that is missing or no longer matches the report has no save button there.
 
 **Possibly still packed** means that Peelback saw signs of packing but could not get past them. The message names the sign, and **Technical details** shows where the emulator stopped.
 
-**No packing found** means that the file looks ordinary and unpacked nothing when Peelback ran it in the emulator. The message says so when the file could not be run, as with .NET programs, and when the program crashed, ended with an error or was still running at the time limit. **Technical details** shows the text it printed. **Program found inside** means that the file stores another program, and that Peelback did not see it start.
+**No packing found** means that the file looks ordinary and unpacked nothing when Peelback ran it in the emulator. The message says so when the file could not be run, as with .NET programs, and when the program crashed, ended with an error or was still running at the time limit. **Program found inside** means that the file stores another program, and that Peelback did not see it start.
 
 **Save rebuilt file** downloads a reconstruction that matches the report. If the rebuild is incomplete, **Save partial executable** saves it with `.partial` in its name. It may lack code or library links.
 
 When there’s no rebuild, **Save memory image** saves a captured image if one exists. Otherwise, a single executable with missing sections can offer **Save section map**. The map stores available bytes at each section’s relative address, with zeros in the gaps. **Preview sections** shows which bytes came from the input and which Peelback recovered. The map cannot run. Older reports without a map need a new run with the original input.
 
-**Download all (.zip)** saves the full output folder as a ZIP, including the report, integrity index and any recovered files. **Files** also lets you save individual outputs. A matching hash confirms that the download matches the report.
+**Download all (.zip)** saves the recovered files with the report, a readable summary and the integrity index. **Files** also lets you save individual outputs. It hides the report files until you choose **Show report files**. A matching hash confirms that the download matches the report.
 
 ## What the worker can access
 
@@ -36,7 +43,7 @@ Choose or drop the whole output folder to preserve relative paths. A name that i
 - **Results** checks sizes and hashes, including individual slices of consolidated files. The integrity index covers every file recorded at the end of a run. Older reports may lack hashes for logs or external inputs. A count check only compares the number of recorded events.
 - **Compare** checks bytes at the same position in two files, shows the first and last differing offsets, counts trailing bytes and can save the comparison and both file hashes as JSON.
 - **Network** searches saved events by API, method or destination. Expand an event to see all stored fields, including headers and payloads. Simulated events describe offline API calls. **Export counts only** omits all event content.
-- **Session** shows recorded versions, compares library versions across runs and lists script fingerprints when indexes are present. Open a run's `session.json` to see the inputs, settings, external requirements and command template. Drop the whole output folder to verify the files and inspect `scripts.zip` using **Unpack**.
+- **Session** shows recorded versions and compares library versions across runs. For a run from the command line, open its `session.json` to see the inputs, settings, external requirements and command template.
 
 ## Evidence score
 

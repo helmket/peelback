@@ -34,7 +34,10 @@ def make_zip(extra=None, mismatch=None, final_path="data.bin"):
     files = {"report.json": report_bytes, "summary.md": b"summary\n", "data.bin": sample, "rebuilt.exe": b"MZrebuilt",
              "utf8.txt": "aé🙂中Z".encode(), "le.txt": b"\xff\xfe" + "aé🙂中Z".encode("utf-16le"),
              "be.txt": b"\xfe\xff" + "aé🙂中Z".encode("utf-16be"),
-             "pe/3/report.json": b'{"status":"decoded","nested":true}'}
+             "pe/3/report.json": json.dumps({
+                 "status": "decoded", "nested": True, "about": {"text": ["This is a 32-bit Windows desktop program."]},
+                 "capabilities": [{"area": "Registry", "abilities": [{"can": "read the registry", "functions": ["RegOpenKeyA"]}]},
+                                  {"area": "Program basics", "abilities": []}]}).encode()}
     artifacts = [{"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
                  for name, data in files.items()]
     if mismatch:
@@ -184,6 +187,7 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(folder.parent, Path(self.temp.name).resolve() / ".peelback" / "results")
         self.assertEqual(summary["packers"], ["FSG"])
         self.assertEqual((summary["behavior"]["commands"], summary["behavior"]["restarts"]), (["sample command"], ["a.exe -x"]))
+        self.assertEqual((summary["about"], summary["can"]), (["This is a 32-bit Windows desktop program."], ["read the registry"]))
         self.assertEqual(summary["final_result_note"], "A better program was not kept.")
         self.assertTrue(summary["final"]["loader_started"])
         self.assertTrue(summary["still_packed"])
@@ -223,11 +227,15 @@ class MCPTests(unittest.TestCase):
     def test_each_string_is_one_hit(self):
         cases = [(b"", "utf-16le", ["Hello"]), (b"", "utf-16be", ["Hello"]), (b"\0\0", "utf-16le", ["Hello", "World"]),
                  (b"\x0b", "utf-16le", ["Hello"]), (b"", "utf-16le", ["Café ouvert"]), (b"\xfe\xff", "utf-16be", ["Hello"]),
-                 (b"\xfe\xff", "utf-16be", ["中文測試"])]
+                 (b"\xfe\xff", "utf-16be", ["中文測試"]), (b"\x01\xfe\xff", "utf-16be", ["Café ouvert"]),
+                 (b"\x01\x02\x03", "utf-16le", [r"C:\Temp\é.exe"]), (b"ABCD\0", "utf-16le", ["Žluťoučký"]),
+                 (b"", "utf-16le", ["中文測試"]), (b"", "utf-16be", ["Hello🙂世界"])]
         for prefix, encoding, words in cases:
             with self.subTest(prefix=prefix, encoding=encoding, words=words):
                 data = prefix + "".join(word + "\0" for word in words).encode(encoding)
                 expected = [(data.index(word.encode(encoding)), word, encoding) for word in words]
+                if prefix == b"ABCD\0":
+                    expected.insert(0, (0, "ABCD", "ascii"))
                 self.assertEqual([(hit["offset"], hit["text"], hit["encoding"]) for hit in _strings(data, 0)], expected)
 
     def test_path_rejections(self):

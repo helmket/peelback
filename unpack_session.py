@@ -1,11 +1,10 @@
-"""Peelback run provenance. Saved sources and paths are never executed on replay."""
+"""Peelback run provenance. Saved paths are never opened on replay."""
 
 from hashlib import sha256
 import importlib
 import json
 from pathlib import Path
 import sys
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from unpack_formats import FormatError
 import unpack_integrity as integrity
@@ -89,8 +88,7 @@ def external_inputs(opts):
 
 
 def sources():
-    # Archive only project sources, never a sample, local configuration or an
-    # arbitrary script found next to the user's input.
+    # Only project sources, never a sample, local configuration or an arbitrary script found next to the user's input.
     names = (*sorted(path.name for path in ROOT.glob("unpack*.py")), "requirements.txt", "data/winapi-x86.json.gz",
              "rules/anti_debug_crypto.yar", "rules/byovd.yar", "rules/packers.yar")
     return {name: (ROOT / name).read_bytes() for name in names}
@@ -147,17 +145,13 @@ def command_template(mode, settings, external):
 def publish(stage, opts, settings, mode, inputs, replay):
     """Snapshot and verify the staged tree before exposing the destination."""
     check_inputs(replay, mode, inputs)
-    files = sources()
-    hashes = fingerprints(files)
+    hashes = fingerprints(sources())
     environment = {"peelback": VERSION, **integrity.versions()}
-    with ZipFile(stage / "scripts.zip", "x") as archive:
-        for name, data in files.items():
-            archive.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
-    session = {"schema": SCHEMA, "mode": mode, "inputs": inputs, "options": options(opts),
-               "external": external_inputs(opts), "versions": environment,
-               "archive": "scripts.zip", "sources": hashes}
-    session["command_template"] = command_template(mode, session["options"], session["external"])
-    (stage / "session.json").write_text(json.dumps(session, indent=2) + "\n", encoding="utf-8")
+    if not opts.results_only:
+        session = {"schema": SCHEMA, "mode": mode, "inputs": inputs, "options": options(opts),
+                   "external": external_inputs(opts), "versions": environment, "sources": hashes}
+        session["command_template"] = command_template(mode, session["options"], session["external"])
+        (stage / "session.json").write_text(json.dumps(session, indent=2) + "\n", encoding="utf-8")
     integrity.write_index(stage, settings, hashes, environment)
     result = integrity.verify(stage)
     if result["errors"]:

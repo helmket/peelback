@@ -128,7 +128,7 @@ class CliTest(unittest.TestCase):
         data = original + b"OLD_CONFIG"
         mapped = original[:0x200].ljust(0x1000, b"\0") + original[0x200:].ljust(0x1000, b"\0")
         opts = SimpleNamespace(backend=["unicorn"], no_backends=False, unpack_only=True, vmpunpack_output=None,
-                               dump=None, sys32=None, backend_timeout=5, xor_key=[], yara=None)
+                               dump=None, sys32=None, backend_timeout=5, xor_key=[], yara=None, results_only=False)
         with patch("unpack.unpack_child.run_unicorn", return_value=(mapped, original, 0x1000, [], {
                 "source_overlay": b"NEW_CONFIG", "oep_reason": "fixture"})):
             report = recover_pe(data, self.source, opts, Output(self.root, 1 << 20, 100), EmulationTime(5, False))
@@ -183,8 +183,8 @@ class CliTest(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as stream:
                 for name, data in ordered:
                     stream.writestr(name, data)
-            walker = LayerWalker(self.root, SimpleNamespace(max_output=1, time_limit=10, recursive=True,
-                                                            max_depth=2, libarchive=None), None)
+            walker = LayerWalker(self.root / f"out-{index}", SimpleNamespace(max_output=1, time_limit=10, recursive=True,
+                                                                             max_depth=2, libarchive=None), None)
             with patch.object(walker, "analyze_pe") as analyze:
                 walker.visit(archive.read_bytes(), archive.name)
             start = analyze.call_args.args[-1]
@@ -219,8 +219,8 @@ class CliTest(unittest.TestCase):
             zip_file.writestr("readme.txt", b"later and small")
         output, report = self.run_unpack(archive, "over", "--recursive", "--max-output", "1")
         saved = [layer["name"] for layer in report["layers"][1:]]
-        self.assertEqual(saved, ["notes.txt", "helper.exe", "readme.txt"])
-        self.assertEqual(report["final_result"]["layer"], 2)
+        self.assertEqual(saved, ["helper.exe", "notes.txt", "readme.txt"])
+        self.assertEqual(report["final_result"]["layer"], 1)
         self.assertIn("left out", report["final_result_note"])
         # A program goes before other files when not both fit.
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zip_file:
@@ -274,6 +274,8 @@ class CliTest(unittest.TestCase):
             ({"rebuilt_pe": rebuilt}, "where the original program starts"),
             ({"final_result": {"layer": 1, "path": "a", "not_emulated": True, "depth_limit": True}}, "nesting limit"),
             ({"final_result": {"layer": 1, "path": "a", "not_emulated": True}}, "time limit"),
+            ({"final_result": {"layer": 1, "path": "a", "status": "extracted",
+                               "reason": "The unpacked program did not fit in the output limit"}}, "rebuild did not fit"),
         ]
         for extra, words in cases:
             with self.subTest(extra=extra):
@@ -291,6 +293,25 @@ class CliTest(unittest.TestCase):
         self.assertEqual(final["status"], "partial")
         self.assertTrue(final["not_emulated"])
         self.assertEqual((output / final["path"]).read_bytes(), program)
+
+    def test_exhausted_probe_budget_reports_static_analysis(self):
+        from unpack import MAX_PROBING
+
+        program = bytes(pe_fixture())
+        opts = SimpleNamespace(max_output=8, time_limit=60, recursive=True, max_depth=4, libarchive=None,
+                               backend=[], no_backends=False, unpack_only=True, vmpunpack_output=None,
+                               dump=None, sys32=None, backend_timeout=5, xor_key=[], yara=None, results_only=False)
+        walker = LayerWalker(self.root, opts, None)
+        walker.clock.probed(MAX_PROBING)
+        archive = self.root / "probe.zip"
+        with zipfile.ZipFile(archive, "w") as stream:
+            stream.writestr("tool.exe", program)
+        with patch("unpack.unpack_child.run_unicorn") as emulate:
+            walker.visit(archive.read_bytes(), archive.name)
+        emulate.assert_not_called()
+        final = walker.final_result()
+        self.assertEqual((final["status"], final.get("not_emulated")), ("partial", True))
+        self.assertIn("emulation time limit", render_summary_markdown(walker.report()))
 
     def test_archive_stops_at_the_output_limit(self):
         archive = self.root / "large.zip"
@@ -311,6 +332,27 @@ class CliTest(unittest.TestCase):
         output, report = self.run_unpack(archive, "many", "--recursive")
         self.assertEqual((report["status"], len(report["layers"])), ("partial", 256))
         self.assertEqual((output / report["final_result"]["path"]).read_bytes(), program)
+
+    def test_nested_archive_cannot_take_its_sibling_program_slot(self):
+        docs = self.root / "docs.zip"
+        with zipfile.ZipFile(docs, "w") as archive:
+            for index in range(254):
+                archive.writestr(f"{index}.txt", str(index))
+        program = bytes(pe_fixture())
+        source = self.root / "outer.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.write(docs, "docs.zip")
+            archive.writestr("tool.exe", program)
+        output, report = self.run_unpack(source, "nested limit", "--recursive", "--no-backends")
+        self.assertEqual(len(report["layers"]), 256)
+        self.assertEqual((output / report["final_result"]["path"]).read_bytes(), program)
+
+    def test_archive_program_name_keeps_its_extension(self):
+        archive = self.root / "names.zip"
+        with zipfile.ZipFile(archive, "w") as stream:
+            stream.writestr("a" * 99 + ".exe", pe_fixture())
+        _, report = self.run_unpack(archive, "long name", "--recursive", "--no-backends")
+        self.assertEqual(Path(report["final_result"]["path"]).suffix, ".exe")
 
     def test_automatic_hex_decoding(self):
         payload = gzip.compress(b"hex wrapped payload").hex().encode("ascii")
@@ -380,6 +422,26 @@ class CliTest(unittest.TestCase):
         out2, rep2 = self.run_unpack(pe_with_asar, "pe_asar_out", "--no-backends")
         self.assertEqual(rep2["wrappers"]["asar"]["extracted_count"], 1)
         self.assertEqual((out2 / "wrappers" / "asar" / "app" / "main.js").read_bytes(), payload)
+
+    def test_wrappers_skip_overflow_and_keep_programs_first(self):
+        for size, program_size in ((920_000, 1024), (600_000, 400_000)):
+            asset = bytes(size)
+            program = bytes(pe_fixture(b".tool")).ljust(program_size, b"\0")
+            names = {"asset.bin": {"size": len(asset), "offset": "0"},
+                     "notes.txt": {"size": 1, "offset": str(size)},
+                     "tool.exe": {"size": len(program), "offset": str(size + 1)},
+                     "later.txt": {"size": 1, "offset": str(size + 1 + len(program))}}
+            files = list(zip(map(str.encode, names), (asset, b"n", program, b"l")))
+            for kind, blob in (("asar", asar({"files": names}, b"".join(data for _, data in files))),
+                               ("pyinstaller", pyinstaller(files))):
+                with self.subTest(kind=kind, size=size):
+                    self.source.write_bytes(pe_fixture() + blob)
+                    out, report = self.run_unpack(self.source, f"{kind}-{size}", "--no-backends", "--max-output", 1)
+                    self.assertEqual(report["status"], "partial")
+                    wrapper = report["wrappers"][kind]
+                    self.assertTrue(wrapper["limit_reached"])
+                    self.assertEqual({item["name"]: (out / "wrappers" / kind / item["path"]).read_bytes()
+                                      for item in wrapper["items"]}, {"notes.txt": b"n", "tool.exe": program, "later.txt": b"l"})
 
     def test_pyinstaller_overlay_extraction(self):
         script = b"print('from pyinstaller')\n"
@@ -1168,7 +1230,8 @@ class CliTest(unittest.TestCase):
         self.assertEqual((out / child_layer["path"]).read_bytes(), bytes(child))
         ch = json.loads((out / child_layer["pe_report"]).read_text(encoding="utf-8"))
         self.assertEqual([e["name"] for e in ch["exports"]["exports"]], ["ChildRun"])
-        self.assertIn("Process Injection", [c["tag"] for c in ch["capabilities"]])
+        self.assertIn("write into other programs or run code inside them",
+                      [ability["can"] for area in ch["capabilities"] for ability in area["abilities"]])
         ida_txt = (out / "annotations" / "apply_ida.py").read_text(encoding="utf-8")
         self.assertIn("[FindCrypt] AES-Sbox", ida_txt)
         self.assertIn("Export #1: InitHook", ida_txt)
@@ -1242,10 +1305,12 @@ class CliTest(unittest.TestCase):
         self.assertIn("kernel32.dll", report["imports"])
         self.assertIn("Imports the calls that start code in another process", report["loader_signs"])
         self.assertNotIn("still_packed", report)
-        tags = {c["tag"] for c in report["capabilities"]}
-        self.assertIn("Process Injection", tags)
-        self.assertIn("Kernel / Driver Loading", tags)
-        self.assertIn("Anti-Debug / Anti-VM", tags)
+        self.assertLessEqual({"write into other programs or run code inside them", "talk to device drivers"},
+                             {ability["can"] for area in report["capabilities"] for ability in area["abilities"]})
+        self.assertIn("It asks for administrator rights when it starts.", report["about"]["text"])
+        summary = (out / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("- **Other programs and services**", summary)
+        self.assertIn("## What the file is made of", summary)
         self.assertEqual(report["resources"]["manifest"]["uac_level"], "requireAdministrator")
         self.assertEqual(report["resources"]["rcdata"][0]["format"], "zip")
         self.assertTrue((out / report["resources"]["rcdata"][0]["path"]).is_file())

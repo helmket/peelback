@@ -16,6 +16,7 @@ from unpack_start import RUN_RANK, WRITTEN_TO
 
 HOST_DEADLINE = ContextVar("host_deadline", default=None)
 HOST_CHUNK = 64 * 1024
+MAX_UNCHECKED_READ = 1024 * 1024
 
 
 class HostDeadline(TimeoutError):
@@ -26,6 +27,30 @@ def check_deadline(deadline=None):
     deadline = HOST_DEADLINE.get() if deadline is None else deadline
     if deadline is not None and time.monotonic() >= deadline:
         raise HostDeadline("Time limit reached inside a Windows API")
+
+
+def new_guest(mode):
+    """An empty emulator. Its mem_read checks a large range first, because Unicorn sets memory aside before it looks.
+
+    A program can pass any length to a function. On Linux, a made-up one would take gigabytes and end the worker.
+    """
+    from unicorn import Uc, UcError, unicorn_const
+
+    mu = Uc(unicorn_const.UC_ARCH_X86, mode)
+    read = mu.mem_read
+
+    def mem_read(address, size):
+        if size > MAX_UNCHECKED_READ:
+            end = address
+            for first, last, _ in sorted(mu.mem_regions()):
+                if first <= end <= last:
+                    end = last + 1
+            if end < address + size:
+                raise UcError(unicorn_const.UC_ERR_READ_UNMAPPED)
+        return read(address, size)
+
+    mu.mem_read = mem_read
+    return mu
 
 
 def guest_chunks(mu, address, size):

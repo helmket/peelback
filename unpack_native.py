@@ -223,8 +223,7 @@ class NativeCalls:
     # Events, timers and other things to wait for
 
     def nt_ResetEvent(self, a):
-        self._set_event(a[0], False)
-        return 0
+        return self._nt_event(a[0], False)
 
     nt_ClearEvent = nt_ResetEvent
 
@@ -247,10 +246,16 @@ class NativeCalls:
         return 0 if self.api_ReleaseMutex(a) else NOT_OWNED if self.win32.last_error == 288 else INVALID_HANDLE
 
     def nt_CreateSemaphore(self, a):
-        return self._create_named(a[0], a[2], "semaphore", count=a[3] & DWORD)
+        count, maximum = a[3] & DWORD, a[4] & DWORD
+        if not 0 < maximum <= 0x7FFFFFFF or count > maximum:
+            return INVALID_PARAMETER
+        return self._create_named(a[0], a[2], "semaphore", count=count, maximum=maximum)
 
     def nt_ReleaseSemaphore(self, a):
-        return 0 if self.api_ReleaseSemaphore(a) else INVALID_HANDLE
+        if self.api_ReleaseSemaphore(a):
+            return 0
+        # Win32 names these errors for the same three reasons.
+        return {87: INVALID_PARAMETER, 298: 0xC0000047}.get(self.win32.last_error, INVALID_HANDLE)
 
     def nt_CreateTimer(self, a):
         return self._create_named(a[0], a[2], "timer", manual=not a[3] & DWORD, signaled=False)
@@ -290,7 +295,10 @@ class NativeCalls:
     # Files and sections
 
     def nt_OpenSection(self, a):
-        mapping = self.named_maps.get(self._section_name(a[2]))
+        name = self._section_name(a[2])
+        if name in self.named_objects:
+            return TYPE_MISMATCH
+        mapping = self.named_maps.get(name)
         if mapping is not None:
             self._wp(a[0], self._mapping_handle(mapping))
             return 0

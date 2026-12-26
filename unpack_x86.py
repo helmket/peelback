@@ -26,7 +26,7 @@ from unpack_oep import EntryWatch, LARGE_DLLS, LARGE_IMAGE, PROLOGUE_X86, STARTU
 from unpack_resources import Resources
 from unpack_system import WindowsBasics
 from unpack_triage import start_calls
-from unpack_unicorn_ext import BackendLog, _align_up, _parse_import_dlls_32, _read_cstr, _read_wstr, clear_pending_exception
+from unpack_unicorn_ext import BackendLog, _align_up, _parse_import_dlls_32, _read_cstr, _read_wstr, clear_pending_exception, new_guest
 from unpack_waits import BREAKPOINT_CODE, BREAKPOINT_EXPORTS
 from unpack_wincrypt import CryptoApi
 
@@ -264,7 +264,7 @@ class Sandbox32(NativeCalls, Desktop, WindowsBasics, EntryWatch, CRuntime, Syste
         self.SP = x86_const.UC_X86_REG_ESP
         self.data, self.pe, self.start, self.filename = data, pe, start, start.name
         self.environment, _ = start.windows_state(self.ENVIRONMENT, REGISTRY)
-        self.mu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_32)
+        self.mu = new_guest(unicorn.UC_MODE_32)
         self.base = pe.image_base & DWORD
         self.size = _align_up(pe.image_size)
         if self.size > 128 * 1024 * 1024 or self.base + self.size > HIGHEST or self.base < 0x10000 or self.base & 0xFFFF:

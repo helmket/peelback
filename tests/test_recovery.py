@@ -24,7 +24,7 @@ import unpack_child
 import unpack_unicorn
 from unpack import PE, REPACKED, EmulationTime, LayerWalker, Output, Payload
 from unpack_carve import (changes_since_loading, find_pes, image_identity, is_itself, load_image, loaded_from, pe_at,
-                          repeats_loaded_image, restore_signatures, same_program, wrap_image)
+                          repeats_loaded_image, restore_signatures, runs_the_same, same_program, wrap_image)
 from unpack_decode import find_encoded, find_packed, lznt1, xpress, xpress_huffman
 from unpack_dotnet import inspect_dotnet
 from unpack_formats import FormatError
@@ -123,6 +123,8 @@ class CarvingTests(unittest.TestCase):
                     self.assertEqual(is_itself(rebuilt, "loaded image in memory", program), data_only)
                     self.assertEqual(loaded_from(program, wrapped), data_only)
                     self.assertFalse(same_program(program, rebuilt))
+                    # Where only the emulator can have changed the bytes, a program may also have written over its spare code.
+                    self.assertEqual(runs_the_same(program, rebuilt), rva != 0x1001)
 
     def test_files_and_loaded_images_are_told_apart(self):
         for wide in (False, True):
@@ -532,6 +534,17 @@ class LayerTests(unittest.TestCase):
         damaged = self.walker((None, "decoded", {"format": "zip"}), (0, "invalid", {}))
         self.assertIsNone(damaged.final_result())
 
+    def test_reusing_a_result_at_the_launch_context_limit_is_reported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}))
+            walker.stage = Path(folder)
+            with patch.object(walker, "analyze_pe") as analyze, patch.object(unpack, "MAX_STARTS", 1):
+                first = walker.visit(PROGRAM, "first.exe", 0, 1, start=Start.first(PROGRAM, "first.exe"))
+                second = walker.visit(PROGRAM, "second.exe", 0, 1, start=Start.first(PROGRAM, "second.exe"))
+        analyze.assert_called_once()
+        self.assertEqual(second["duplicate_of"], first["id"])
+        self.assertIn("launch-context limit", second["reason"])
+
     def test_final_result_is_what_the_loader_started(self):
         loader = (None, "payload-extracted", {})
         decoy, program = (0, "inspected", {"run": "released"}), (0, "inspected", {"run": "started"})
@@ -619,7 +632,7 @@ class EmulatedLayerTests(unittest.TestCase):
     def report(self, data, emulate, max_output=50):
         options = SimpleNamespace(max_output=max_output, time_limit=60, recursive=True, max_depth=8, backend=[], no_backends=False,
                                   unpack_only=True, vmpunpack_output=None, dump=None, dump_layout="file", backend_timeout=5,
-                                  sys32=None, xor_key=[], yara=None, libarchive=None, upx=None, decode_xor=None)
+                                  sys32=None, xor_key=[], yara=None, libarchive=None, upx=None, decode_xor=None, results_only=False)
         def run(pe, start, folder, *rest):
             return emulate(start.data, pe, start.name, folder, *rest)
         with tempfile.TemporaryDirectory() as folder, patch("unpack_child.run_unicorn", run), \
@@ -671,6 +684,13 @@ class EmulatedLayerTests(unittest.TestCase):
         report = self.report(self.PACKED, emulate)
         self.assertEqual(len(runs), 1)
         self.assertEqual(report["final_result"]["sha256"], sha256(PROGRAM).hexdigest())
+
+        runs.clear()
+        with patch.object(unpack, "MAX_PROBING", 0):
+            report = self.report(self.PACKED, emulate)
+        self.assertFalse(runs)
+        self.assertEqual(report["final_result"]["sha256"], sha256(clean).hexdigest())
+        self.assertTrue(report["final_result"]["not_emulated"])
 
     def test_the_report_says_when_a_limit_left_out_the_started_program(self):
         large = PROGRAM + noise(2 << 20)
@@ -888,6 +908,98 @@ class GuestTextTests(unittest.TestCase):
 
 class EmulatorTests(unittest.TestCase):
     @unittest.skipIf(unpack_unicorn.unicorn_problem(), "requires Unicorn")
+    def test_a_child_opens_the_named_objects_at_launch(self):
+        from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
+        from unpack_x86 import Sandbox32
+
+        for wide in (False, True):
+            data = build_pe([(b".text", 0x1000, b"\xc3", CODE)], wide)
+            pe = PE.parse(data)
+
+            def emulator(start):
+                if wide:
+                    return unpack_unicorn._Sandbox(Uc(UC_ARCH_X86, UC_MODE_64), data, pe, start)
+                return Sandbox32(data, pe, start, unpack_unicorn.BASE_DLL_EXPORTS)
+
+            def names(box):
+                addresses = [box._heap(32) for _ in range(4)]
+                for address, name in zip(addresses, ("event", "mutex", "semaphore", "timer")):
+                    box._store_text(address, name, True)
+                return addresses
+
+            parent = emulator(Start.first(data, "parent.exe"))
+            event, mutex, semaphore, timer = names(parent)
+            parent.api_CreateEvent((0, 1, 1, event), True)
+            lock = parent.api_CreateMutex((0, 1, mutex), True)
+            parent._consume(lock, parent._this_thread())
+            sem = parent.api_CreateSemaphore((0, 2, 3, semaphore), True)
+            parent._advance(parent.tick + 80)
+            time_handle = parent.api_CreateWaitableTimer((0, 0, timer), True)
+            due = parent._heap(8)
+            parent.mu.mem_write(due, struct.pack("<q", -50 * 10000))
+            parent.api_SetWaitableTimer((time_handle, due, 30, 0x1234, 0))
+            path = parent.win32.full_path("child.exe")
+            parent.win32.write(parent.win32.open_created(path, 0x40000000, 2), data)
+            with self.subTest(wide=wide):
+                self.assertIsNotNone(parent._start_child("child.exe", "", False)[2])
+                launch, = parent.win32.disk[path.casefold()]["launches"]
+                parent.api_ReleaseSemaphore((sem, 1, 0))
+                child = emulator(Start(data, launch))
+                event, mutex, semaphore, timer = names(child)
+                self.assertEqual(child.api_OpenEvent((0, 0, timer), True), 0)
+                self.assertEqual(child.win32.last_error, 6)
+                handle = child.api_OpenEvent((0, 0, event), True)
+                self.assertTrue(child._signaled(handle))
+                self.assertTrue(child.objects[handle]["manual"])
+                event_handle = handle
+                handle = child.api_OpenMutex((0, 0, mutex), True)
+                self.assertFalse(child._signaled(handle, child._this_thread()))
+                self.assertEqual(child.objects[handle]["depth"], 2)
+                handle = child.api_OpenSemaphore((0, 0, semaphore), True)
+                self.assertEqual(child.objects[handle]["count"], 2)
+                self.assertFalse(child.api_ReleaseSemaphore((handle, 2, 0)))
+                self.assertEqual(child.win32.last_error, 298)
+                self.assertEqual(child.nt_CancelWaitCompletionPacket((handle, 0)), 0xC0000024)
+                self.assertFalse(child.api_SetEvent((handle,)))
+                self.assertEqual(child.win32.last_error, 6)
+                self.assertTrue(child.api_ReleaseSemaphore((handle, 1, 0)))
+                self.assertEqual(child.api_SignalObjectAndWait((handle, event_handle, 0, 0)), 0xFFFFFFFF)
+                self.assertEqual(child.win32.last_error, 298)
+                child.api_CloseHandle((handle,))
+                self.assertTrue(child.api_OpenSemaphore((0, 0, semaphore), True))
+                handle = child.api_OpenWaitableTimer((0, 0, timer), True)
+                self.assertEqual(child.objects[handle]["due"], child.tick + 50)
+                self.assertFalse(child._signaled(handle))
+                child._advance(child.tick + 50)
+                self.assertTrue(child._signaled(handle))
+                child._consume(handle)
+                self.assertEqual(child.objects[handle]["due"], child.tick + 30)
+                self.assertFalse(child.timer_calls)
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "requires Unicorn")
+    def test_a_resumed_child_keeps_its_environment_and_sees_the_current_objects(self):
+        from unpack_x86 import Sandbox32
+
+        data = build_pe([(b".text", 0x1000, b"\xc3", CODE)])
+        box = Sandbox32(data, PE.parse(data), Start.first(data, "parent.exe"), {})
+        file = box.win32.open_created("child.exe", 0x40000000, 2)
+        box.win32.write(file, data)
+        box.environment["TOKEN"] = "before"
+        _, thread, child = box._start_child("child.exe", "", True)
+        self.assertIsNotNone(child)
+        box.environment["TOKEN"] = "after"
+        box.registry["software\\fixture"] = {"": (3, b"after")}
+        box._open_object("ready", "event", manual=True, signaled=True)
+        self.assertEqual(box.api_ResumeThread((thread,)), 1)
+        launch, = box.win32.created("child.exe")["launches"]
+        self.assertTrue(json.loads(launch.context)["objects"]["ready"]["signaled"])
+        self.assertNotIn("replace_environment", json.loads(launch.context))
+        environment, registry = Start(data, launch).windows_state(box.ENVIRONMENT, {})
+        self.assertEqual(environment["TOKEN"], "before")
+        self.assertEqual(registry["software\\fixture"], {"": (3, b"after")})
+        self.assertEqual(box.suspended_state_bytes, 0)
+
+    @unittest.skipIf(unpack_unicorn.unicorn_problem(), "requires Unicorn")
     def test_helper_in_first_code_section_is_not_an_entry_point(self):
         for wide in (False, True):
             call = b"\xe8" + struct.pack("<i", 0x1000 - 0x3005) + b"\xc3"
@@ -1066,7 +1178,6 @@ class EmulatorTests(unittest.TestCase):
                     data, PE.parse(data), Start.first(data, "a.exe"), Path(folder))
                 self.assertEqual((image[0x1000], oep, details["oep_reason"], details["ended"]), (0x90, None, None, "crash"))
                 self.assertIsNotNone(rebuilt)
-                self.assertIn("oep_rva=none", (Path(folder) / "unpacked.meta").read_text())
 
     @unittest.skipIf(unpack_unicorn.unicorn_problem(), "unicorn package not installed")
     def test_an_exception_without_a_stack_is_a_guest_crash(self):
@@ -1159,7 +1270,6 @@ class EmulatorTests(unittest.TestCase):
             atomic_write(path / "unpacked.bin", load(data))
             atomic_write(path / "rebuilt.exe", PROGRAM)
             atomic_write(path / "dumped/orphan.bin", b"payload")
-            atomic_write(path / "unpacked.meta", b"metadata")
             atomic_write(path / "backend.log", b"log")
             (path / ATOMIC_DIR).mkdir()
             (path / ATOMIC_DIR / "partial").write_bytes(b"partial")
@@ -1172,8 +1282,8 @@ class EmulatorTests(unittest.TestCase):
             self.assertEqual((rebuilt, oep), (PROGRAM, pe.entry_rva))
             self.assertIn("exit code 1", details["emulator_error"])
             warnings = []
-            unpack.fit_emulator_output(path, [], artifacts, len(image) + 50, 3, warnings)
-            self.assertEqual({item["name"] for item in artifacts}, {"unpacked.bin", "unpacked.meta", "backend.log"})
+            unpack.fit_emulator_output(path, [], artifacts, len(image) + 50, 2, warnings)
+            self.assertEqual({item["name"] for item in artifacts}, {"unpacked.bin", "backend.log"})
             self.assertEqual({item.relative_to(path).as_posix() for item in path.rglob("*") if item.is_file()},
                              {item["name"] for item in artifacts})
             self.assertIn("dumped/orphan.bin", warnings[0])
@@ -1401,6 +1511,7 @@ class EmulatorTests(unittest.TestCase):
             self.assertTrue(item["started"])
             self.assertEqual((path / item["path"]).read_bytes(), payload)
 
+    @unittest.skipUnless(unpack_child.METHOD == "fork", "the patched emulator only reaches a forked process")
     def test_the_report_of_several_runs_holds_the_network_record_of_all(self):
         start = Start.first(PROGRAM, "a.exe")
         start.others = (Start(PROGRAM, Launch(start.program, "second")),)

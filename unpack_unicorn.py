@@ -1356,8 +1356,8 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         raise FormatError("Unicorn backend expects an x86 or x64 PE")
 
     from unicorn import (
-        Uc, UcError, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE, UC_HOOK_INSN,
-        UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_MEM_WRITE_PROT, UC_MEM_WRITE_UNMAPPED, UC_MEM_FETCH_PROT,
+        UcError, UC_MODE_64, UC_HOOK_CODE, UC_HOOK_INSN, UC_HOOK_INTR,
+        UC_HOOK_MEM_INVALID, UC_MEM_WRITE_PROT, UC_MEM_WRITE_UNMAPPED, UC_MEM_FETCH_PROT,
         UC_MEM_FETCH_UNMAPPED,
         UC_ERR_INSN_INVALID, UC_QUERY_TIMEOUT,
     )
@@ -1368,7 +1368,7 @@ def run_unicorn_unpack(data, pe, start, destination, timeout=60, sys32_dir=None)
         UC_X86_REG_EFLAGS, UC_X86_REG_GS_BASE, UC_X86_INS_CPUID, UC_X86_INS_SYSCALL,
     )
 
-    mu = Uc(UC_ARCH_X86, UC_MODE_64)
+    mu = unpack_unicorn_ext.new_guest(UC_MODE_64)
     env = _Sandbox(mu, data, pe, start, sys32_dir=sys32_dir)
 
     in_veh = [False]

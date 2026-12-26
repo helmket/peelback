@@ -186,6 +186,8 @@ class Waits:
 
     def _open_object(self, name, kind, **fields):
         """A handle to the object of this name, which is made when there are fields for a new one."""
+        if name in getattr(self, "named_maps", ()):
+            return self.win32.fail(6)
         item = self.named_objects.get(name)
         if item is None and not fields:
             return self.win32.fail(2)
@@ -220,8 +222,9 @@ class Waits:
     def _close_named_object(self, handle):
         item = self.objects.pop(handle, None)
         if item is not None and not any(other is item for other in self.objects.values()):
-            for name in [name for name, other in self.named_objects.items() if other is item]:
-                del self.named_objects[name]
+            if not item.get("inherited"):
+                for name in [name for name, other in self.named_objects.items() if other is item]:
+                    del self.named_objects[name]
             self.timer_calls.pop(item.get("timer"), None)
         return item is not None
 
@@ -258,7 +261,10 @@ class Waits:
         return 1
 
     def api_CreateSemaphore(self, a, wide):
-        return self._named_object(a[3], wide, "semaphore", count=a[1] & DWORD)
+        count, maximum = a[1] & DWORD, a[2] & DWORD
+        if not 0 < maximum <= 0x7FFFFFFF or count > maximum:
+            return self.win32.fail(87)
+        return self._named_object(a[3], wide, "semaphore", count=count, maximum=maximum)
 
     api_CreateSemaphoreEx = api_CreateSemaphore
 
@@ -269,26 +275,36 @@ class Waits:
         item = self.objects.get(a[0], {})
         if item.get("kind") != "semaphore":
             return self.win32.fail(6)
+        count = a[1] & DWORD
+        if not 0 < count <= 0x7FFFFFFF:
+            return self.win32.fail(87)
+        if item["count"] + count > item.get("maximum", 0x7FFFFFFF):
+            return self.win32.fail(298)  # ERROR_TOO_MANY_POSTS
         if a[2]:
             self._w32(a[2], item["count"])
-        item["count"] += a[1] & DWORD
+        item["count"] += count
         return 1
 
     def _set_event(self, handle, signaled):
         item = self.objects.get(handle, {})
-        if item.get("kind") == "event":
-            item["signaled"] = signaled
+        if item.get("kind") != "event":
+            return 0
+        item["signaled"] = signaled
         return 1
 
     def api_SetEvent(self, a):
-        return self._set_event(a[0], True)
+        return self._set_event(a[0], True) or self.win32.fail(6)
 
     def api_ResetEvent(self, a):
-        return self._set_event(a[0], False)
+        return self._set_event(a[0], False) or self.win32.fail(6)
+
+    def _nt_event(self, handle, signaled):
+        if self._set_event(handle, signaled):
+            return 0
+        return 0xC0000024 if handle in self.objects or handle in self.win32.files else 0xC0000008
 
     def nt_SetEvent(self, a):
-        self._set_event(a[0], True)
-        return 0
+        return self._nt_event(a[0], True)
 
     def api_DuplicateHandle(self, a):
         source = a[1] & DWORD
@@ -365,6 +381,8 @@ class Waits:
 
     def nt_CancelWaitCompletionPacket(self, a):
         packet = self.objects.get(a[0], {})
+        if packet.get("kind") != "packet":
+            return 0xC0000024 if packet or a[0] in self.win32.files else 0xC0000008
         waiting, packet["port"] = packet.get("port"), None
         return 0 if waiting else STATUS_CANCELLED
 
@@ -522,10 +540,15 @@ class Waits:
     def api_SignalObjectAndWait(self, a):
         kind = self.objects.get(a[0], {}).get("kind")
         if kind == "semaphore":
-            self.api_ReleaseSemaphore((a[0], 1, 0))
-        elif kind == "mutex" and not self.api_ReleaseMutex(a):
+            signaled = self.api_ReleaseSemaphore((a[0], 1, 0))
+        elif kind == "mutex":
+            signaled = self.api_ReleaseMutex(a)
+        elif kind == "event":
+            signaled = self._set_event(a[0], True)
+        else:
+            signaled = self.win32.fail(6)
+        if not signaled:
             return DWORD
-        self._set_event(a[0], True)
         return self._wait([a[1]], False, a[2], alertable=a[3])
 
     def api_WaitOnAddress(self, a):
@@ -549,7 +572,10 @@ class Waits:
         return self._wait(self._handles(a[0], a[1]), not a[2] & DWORD, self._interval(a[4]), alertable=a[3])
 
     def nt_SignalAndWaitForSingleObject(self, a):
-        return self.api_SignalObjectAndWait((a[0], a[1], self._interval(a[3]), a[2]))
+        result = self.api_SignalObjectAndWait((a[0], a[1], self._interval(a[3]), a[2]))
+        if result == DWORD:
+            return {288: 0xC0000046, 298: 0xC0000047}.get(self.win32.last_error, 0xC0000008)
+        return result
 
     def nt_TestAlert(self, a):
         return self._run_apcs(0) if self._this_thread()["apcs"] else 0

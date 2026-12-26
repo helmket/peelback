@@ -456,7 +456,7 @@ function reviewEngine() {
       const released = list(doc.layers).length > 1 || output;
       messages.push(released ? 'The emulator stopped early with an error, so more may be hidden.' :
         'The emulator stopped early with an error, so the check could not be finished. Something may be hidden in this file.');
-      if (stopped && behaviorFacts(doc).length) messages.push('View report lists what the program did before that.');
+      if (stopped && list(doc.actions).length) messages.push('What the program did before that is listed below.');
     }
     if (doc.rebuild_incomplete) messages.push('The emulator did not finish rebuilding the program.');
     const omittedOverlay = (output?.[0] === 'Innermost program' ? final : doc.rebuilt_pe)?.appended_omitted;
@@ -512,27 +512,55 @@ function reviewEngine() {
     });
   }
 
-  // What the emulated code did, as [label, text] pairs.
-  function behaviorFacts(doc) {
-    const facts = [];
-    for (const backend of list(doc.backends)) {
-      const seen = backend?.behavior ?? {};
-      for (const command of list(seen.commands)) facts.push(['Start command',String(command)]);
-      for (const command of list(seen.starts_not_followed)) facts.push(['Script start not followed',String(command)]);
-      for (const command of list(backend?.restarts)) facts.push(['Ran again as',String(command)]);
-      for (const process of list(seen.processes)) {
-        if (process?.memory_written) facts.push(['Wrote into another process',String(process.name)]);
-      }
-      for (const file of list(seen.files_written)) facts.push(['Wrote a file',String(file?.path)]);
-      for (const value of list(seen.registry_written)) {
-        facts.push(['Set a registry value',[value?.key,value?.name].filter(Boolean).join('\\') + ' = ' + value?.value]);
-      }
-      const checks = list(backend?.anti_checks);
-      // Ordinary programs make some of these calls too, so this does not say what they were for.
-      if (checks.length) facts.push(['Made checks that can reveal analysis',checks.join(', ')]);
-    }
-    return facts;
+  // The report on the program that a result is about: the innermost one where Peelback analyzed it.
+  function programReport(row, rows) {
+    const doc = row.doc, final = doc?.final_result;
+    const path = localPath(list(doc?.layers)[final?.analysis_layer ?? final?.layer]?.pe_report);
+    const inner = path && rows.get(row.path.slice(0,row.path.lastIndexOf('/') + 1) + path);
+    return isReport(inner?.doc) ? inner : row;
   }
+
+  // What each program did in the emulator, grouped by kind: the input first, then the programs inside it.
+  function actionLists(row, rows) {
+    const folder = row.path.slice(0,row.path.lastIndexOf('/') + 1);
+    const docs = new Set([row.doc,...list(row.doc.layers).map(layer => rows.get(folder + localPath(layer?.pe_report))?.doc)]);
+    const seen = new Set();
+    return [...docs].map(doc => {
+      const groups = new Map();
+      for (const action of list(doc?.actions)) {
+        if (typeof action?.what !== 'string') continue;
+        groups.set(action.what,[...(groups.get(action.what) ?? []),String(action.detail ?? '')]);
+      }
+      return {name:String(doc?.input?.name ?? 'Unnamed'), groups:[...groups]};
+    }).filter(item => {
+      const key = JSON.stringify(item);  // An unpacked program that was opened again repeats itself.
+      return item.groups.length && !seen.has(key) && seen.add(key);
+    });
+  }
+
+  // The areas of Windows that a program links to, apart from the basics that every program needs.
+  function abilityRows(doc) {
+    const areas = list(doc?.capabilities).filter(a => typeof a?.area === 'string' && validSize(a.count) && a.count > 0);
+    const shown = areas.filter(a => a.area !== 'Program basics');
+    const most = Math.max(1,...shown.map(a => a.count));
+    return {basics:areas.find(a => a.area === 'Program basics')?.count ?? 0, rows:shown.map(a => ({area:a.area, count:a.count,
+      share:a.count / most, can:list(a.abilities).map(item => String(item?.can)), functions:list(a.functions).map(String)}))};
+  }
+
+  // What the packed file and the unpacked program are made of, side by side.
+  function makeup(row, program) {
+    const inner = program.doc.rebuilt_pe;
+    const files = [[row.doc,row.doc.contents,'File as given'],
+      inner?.contents ? [inner,inner.contents,'Unpacked program'] :
+        [program.doc,program !== row && program.doc.contents,'Program inside']];
+    return files.map(([doc,parts,label]) => {
+      const kinds = list(parts).filter(part => typeof part?.kind === 'string' && validSize(part.size) && part.size > 0);
+      return {label, size:doc?.input?.size ?? doc?.size, total:kinds.reduce((n,part) => n + part.size,0), kinds};
+    }).filter(file => file.total);
+  }
+
+  // Reports, records and working copies of the run, next to the files that Peelback found.
+  const workingFile = path => /(^|\/)((report|integrity|network|session)\.json|summary\.md|scripts\.zip|backend\.log|unpacked\.(meta|bin)|(annotations|sections)\/.*)$/.test(path);
 
   function hexLines(bytes, offset = 0, columns = 8) {
     const lines = [];
@@ -790,6 +818,6 @@ function reviewEngine() {
   }
 
   return {version, sha256, isReport, isLog, isSession, isRun, inspect, group, assess, extract,
-    compare, session, restore, describeResult, layerRows, behaviorFacts, hexLines, logSummary, localPath, safePath, list, references};
+    compare, session, restore, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();

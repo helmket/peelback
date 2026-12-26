@@ -97,7 +97,7 @@ function download(name, obj) {
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
-const defaults = () => ({tab:'Files', filesFilter:'', eventFilter:'', grouped:true});
+const defaults = () => ({tab:'Files', filesFilter:'', eventFilter:'', grouped:true, working:false});
 let rows = new Map(), results = [], settings = defaults(), comparison, archive, sessionId;
 let busy = false, cancelled = false, activeRequest;
 
@@ -256,7 +256,7 @@ function openSession(data) {
   const prefs = defaults();
   for (const key of [...Object.keys(prefs), 'report', 'left', 'right']) {
     const value = data.settings?.[key];
-    if (typeof value === (key === 'grouped' ? 'boolean' : 'string')) prefs[key] = value;
+    if (typeof value === (['grouped','working'].includes(key) ? 'boolean' : 'string')) prefs[key] = value;
   }
   archive = data;
   settings = prefs;
@@ -312,7 +312,7 @@ async function add(items, run) {
     settings.report = run.report;
     settings.tab = 'Reports';
     settings.filesFilter = '';
-    settings.grouped = false;
+    settings.grouped = true;
   }
   const fresh = !rows.size;
   rows = next;
@@ -405,27 +405,56 @@ function unpackLocal(row) {
   });
 }
 
+// What a report calls each file, by path.
+function fileLabels() {
+  const labels = new Map();
+  for (const {path} of results) {
+    const folder = path.slice(0,path.lastIndexOf('/') + 1), doc = rows.get(path).doc;
+    if (doc.format === 'integrity-v1') continue;
+    for (const {kind,path:file} of engine.references(doc)) labels.set(folder + file,CHECKED[kind] ?? kind);
+    for (const run of engine.list(doc.backends)) {
+      for (const found of engine.list(run?.dumped_payloads)) {
+        if (found?.path && found.origin) labels.set(folder + 'backends/' + run.backend + '/' + found.path,found.origin);
+      }
+    }
+    for (const layer of engine.list(doc.layers)) {
+      if (!layer?.path || !layer.origin) continue;
+      labels.set(folder + layer.path,layer.path.endsWith('/' + layer.name) ? layer.origin : layer.name + ', ' + layer.origin);
+    }
+  }
+  return labels;
+}
+const isFound = row => !results.length || !engine.workingFile(row.path);
+function shownFiles() {
+  const found = all().filter(isFound);
+  return settings.working || !found.length ? all() : found;
+}
 function filesView() {
-  const groups = settings.grouped ? engine.group(all()) : all().map(f => [f]);
+  const listed = shownFiles(), working = rows.size - all().filter(isFound).length;
+  const groups = settings.grouped ? engine.group(listed) : listed.map(f => [f]);
+  const labels = fileLabels();
+  const shownCopy = group => group.find(r => labels.has(r.path)) ?? group[0];
   const {input, content} = searchable('filesFilter','Search names or SHA-256', query => {
     const filtered = groups.filter(group =>
       group.some(r => r.path.toLowerCase().includes(query) || r.sha256?.includes(query)));
     if (!filtered.length) return text('No matching files');
     const folderOf = path => path.slice(0, path.lastIndexOf('/') + 1);
     return table(['File','Size','Copies','SHA-256'], filtered, (group, i) => {
-      const r = group[0];
+      const r = shownCopy(group);
       const cut = r.path.lastIndexOf('/') + 1;
       const name = el('div','file-name');
       // Name the folder only where it changes, so sorted output reads like a tree.
-      if (cut && (i === 0 || folderOf(filtered[i - 1][0].path) !== folderOf(r.path))) {
+      if (cut && !(labels.has(r.path) && !settings.working) &&
+          (i === 0 || folderOf(shownCopy(filtered[i - 1]).path) !== folderOf(r.path))) {
         name.append(el('small','folder',...breakable(r.path.slice(0,cut))));
       }
       name.append(el('strong','',...breakable(r.path.slice(cut))));
+      if (labels.has(r.path)) name.append(el('small','found',labels.get(r.path)));
       if (r.error) name.append(text(r.error));
       const actions = el('div','actions file-actions');
       if (unpackEndpoint && r.file && !r.doc && r.sha256 &&
           (!r.extracted || /\.(exe|dll|sys)$/i.test(r.path))) {
-        actions.append(button('Unpack', () => unpackLocal(r), 'primary unpack'));
+        actions.append(button('Unpack', () => unpackLocal(r), r.extracted ? 'unpack' : 'primary unpack'));
       } else if (r.file && r.sha256 && (r.archive || /\.(zip|gz|tgz)$/i.test(r.path))) {
         if (r.archive) name.append(text(r.archive.kind));
         actions.append(button('Unpack', () => extractArchive(r),'link'));
@@ -443,89 +472,15 @@ function filesView() {
       return [name, size(r.size), copies, hash(r.sha256)];
     }, 'files');
   });
-  return panel(line(title('Files'), input, button(settings.grouped ? 'Show all paths' : 'Group duplicates',
-    () => { settings.grouped = !settings.grouped; render(); })), content);
+  const toggle = (key, on, off) => button(settings[key] ? on : off,() => { settings[key] = !settings[key]; render(); });
+  return panel(line(title('Files'), input, el('div','actions',toggle('grouped','Show all paths','Group duplicates'),
+    working && working < rows.size ? toggle('working','Hide report files','Show report files (' + working + ')') : '')), content);
 }
 // Compilers, frameworks and packers. The other fingerprints describe section sizes.
-const builtWith = doc => engine.list(doc.fingerprints).filter(f => !/entropy|raw-size|overlay|protect|themida/i.test(f));
-function reportOverview(row, item) {
-  const doc = row.doc;
-  const {heading, messages} = engine.describeResult(doc,item);
-  const report = el('div','',el('h3','',heading),text(messages.join(' ')));
-  const facts = el('dl');
-  function fact(label, value) {
-    if (value != null && value !== '') facts.append(el('dt','',label),el('dd','',String(value)));
-  }
-  fact('Original file',doc.input?.name);
-  fact('Format',doc.format === 'pe' ? 'Windows executable or library' : doc.format);
-  fact('Input size',Number.isFinite(doc.input?.size) ? size(doc.input.size) : null);
-  fact('Possible packer',engine.list(doc.packer_candidates).map(c => c?.family).filter(Boolean).join(', '));
-  fact('Rebuilt file',doc.rebuilt_pe?.path);
-  fact('Section map',doc.section_map?.path);
-  fact('Recovered sections',engine.list(doc.recovered_sections).map(s => s?.section).filter(Boolean).join(', '));
-  fact('Missing sections',engine.list(doc.sections_without_file_data).map(s => s?.section || 'Unnamed').join(', '));
-  fact('Sections still zero at the original entry',engine.list(doc.zero_filled_sections)
-    .map(s => s?.section || 'Unnamed').join(', '));
-  if (doc.network) fact('Recorded network events', doc.network.event_count);
-  fact('Built with',builtWith(doc).join(', '));
-  if (doc.exports?.dll_name && doc.exports.dll_name !== doc.input?.name) fact('Internal name',doc.exports.dll_name);
-  if (doc.exports?.exports?.length) fact('Exported functions',fmt(doc.exports.exports.length));
-  if (doc.imports && typeof doc.imports === 'object') {
-    const dlls = Object.keys(doc.imports);
-    if (dlls.length) fact('Imported libraries',fmt(dlls.length));
-  }
-  report.append(facts);
-  const behavior = engine.behaviorFacts(doc);
-  if (behavior.length) {
-    const seen = el('dl');
-    for (const [label,value] of behavior) seen.append(el('dt','',label),el('dd','',value));
-    report.append(el('h3','','What it did in the emulator'),
-      text('Peelback ran the unpacking code without Windows or a network. Nothing here happened on your computer.'),seen);
-  }
-  const capabilities = engine.list(doc.capabilities).filter(c => c?.tag);
-  if (capabilities.length) {
-    report.append(el('h3','','What the imports allow'),
-      text('Imported functions show what the program can call. They don’t prove it uses them.'));
-    const capabilityFacts = el('dl');
-    for (const c of capabilities) {
-      capabilityFacts.append(el('dt','',c.tag),el('dd','',engine.list(c.apis).map(a => String(a).split('!').pop()).join(', ')));
-    }
-    report.append(capabilityFacts);
-  }
-  const hosts = [...new Set(engine.list(doc.iocs?.urls).map(u => {
-    try { return new URL(u).host; } catch { return null; }
-  }).filter(Boolean))];
-  if (hosts.length) {
-    report.append(el('h3','','Web addresses in the file'),
-      text(hosts.slice(0,24).join(', ') + (hosts.length > 24 ? ' and ' + (hosts.length - 24) + ' more.' : '.')),
-      text('The full list is under iocs in the JSON.'));
-  }
-  if (item.score != null) {
-    const quality = doc.reconstruction_quality || {};
-    report.append(el('h3','','Will the file run?'));
-    report.append(text(quality.normal_windows_loading_verified === true ?
-      'The report confirms that Windows loaded this file. That test does not check every feature.' :
-      'There’s no record of Windows loading this file. The file checks only compare its contents with the report.'));
-    if (quality.imports?.complete == null) report.append(text('The report doesn’t say whether the file has all the Windows library links it needs.'));
-    if (quality.image_base?.relocation_round_trip_verified !== true) report.append(text('The report doesn’t show whether the file can load at a different memory address.'));
-  }
-  if (item.total) {
-    report.append(el('h3','','File checks'),text(item.matched + ' of ' + item.total +
-      (item.total === 1 ? ' hash matched.' : ' hashes matched.') + ' Expand the file checks in Results to see each file.'));
-  }
-  const warnings = engine.list(item.warnings ?? doc.warnings);
-  if (warnings.length) {
-    report.append(el('h3','','Warnings'));
-    for (const warning of warnings) report.append(text(String(warning)));
-  }
-  return report;
-}
-
+const builtWith = doc => engine.list(doc.fingerprints).filter(f => !/entropy|no file bytes|section names|raw-size|overlay|protect|themida/i.test(f));
 function previewFile(row, folder = '') {
   const dialog = $('preview');
   const body = $('previewBody');
-  const reader = $('reportReader');
-  const format = $('previewFormat');
   const options = all().filter(r => (r.file || r.doc) && r.path.startsWith(folder));
   const picker = dropdown('File', options.map(r => r.path), row.path,
     path => show(rows.get(path)), path => path.slice(folder.length));
@@ -563,23 +518,9 @@ function previewFile(row, folder = '') {
     const binary = !json && !/\.(txt|md|csv|log|ini|py|js|xml|html?|yara?|asm|yaml|yml|toml|jsonl|css|c|h)$/i.test(current.path);
     const pageSize = binary ? 4096 : 128 * 1024;
     const pages = Math.max(1,Math.ceil(file.size / pageSize));
-    const mode = binary ? 'Hex view' : json ? 'JSON' : 'Text';
-    const item = results.find(r => r.path === current.path);
-    $('previewTitle').textContent = item ? 'Report preview' : 'File preview';
-    format.hidden = !item;
-    reader.replaceChildren();
-    if (item) reader.append(reportOverview(current,item));
-    reader.scrollTop = 0;
     body.classList.toggle('hex',binary);
-    function display(overview) {
-      reader.hidden = !overview;
-      body.hidden = overview;
-      $('previewInfo').textContent = (overview ? 'Overview' : mode) + ', ' + size(file.size);
-      $('paging').hidden = overview || pages < 2;
-      format.textContent = overview ? 'View JSON' : 'Back to overview';
-    }
-    display(!!item);
-    format.onclick = () => display(reader.hidden);
+    $('previewInfo').textContent = (binary ? 'Hex view' : json ? 'JSON' : 'Text') + ', ' + size(file.size);
+    $('paging').hidden = pages < 2;
     async function read(page) {
       const start = page * pageSize;
       if ($('paging').contains(document.activeElement)) body.focus({preventScroll:true});
@@ -629,8 +570,6 @@ function previewFile(row, folder = '') {
     revision++;
     narrow.onchange = null;
     body.replaceChildren();
-    reader.replaceChildren();
-    format.onclick = null;
     $('previewPicker').replaceChildren();
     $('previous').onclick = $('next').onclick = dialog.onclose = null;
   };
@@ -654,11 +593,9 @@ function reportsView() {
   }
   const names = [...new Set(engine.list(doc.packer_candidates).map(c => c?.family).filter(Boolean))];
   if (names.length) header.append(text('Possible packer' + (names.length > 1 ? 's' : '') + ': ' + names.join(', ')));
-  const built = builtWith(doc);
-  if (built.length && doc.format === 'pe') header.append(text('Built with ' + built.join(', ')));
   const result = verifiedPath && rows.get(folder + verifiedPath);
   const name = String(doc.input?.name || 'output');
-  const actions = el('div','actions output',button('View report', () => previewFile(row,folder),'primary'));
+  const actions = el('div','actions output');
   if (result?.file) {
     const stem = name.replace(programName,'');
     const suffix = extension ?? programName.exec(result.file.name)?.[0] ?? '.exe';
@@ -674,16 +611,18 @@ function reportsView() {
       filename = stem + (partial ? '.partial' : '.rebuilt') + suffix;
     }
     header.append(el('div','result-file',el('strong','',filename),el('span','',size(result.size))));
-    actions.append(button(saveLabel, () => download(filename,result.file)));
+    actions.append(button(saveLabel, () => download(filename,result.file),'primary'));
     if (outputKind === 'Section map') {
       actions.append(button('Preview sections', () => previewFile(result,folder),'link'));
     }
   }
   if (row.bundle) actions.append(button('Download all (.zip)', () => download(name+'.results.zip',row.bundle),'link'));
-  header.append(actions);
-  const output = el('div','',header);
+  if (actions.childElementCount) header.append(actions);
+  const checked = panel(title('Checks and details'));
+  const output = el('div','',header,...programPanels(row));
   const layers = engine.layerRows(doc,item.checks,item.stopped);
   if (layers.length) output.append(layersPanel(layers,folder));
+  output.append(checked);
   if (item.checks) {
     // The rebuild checks must describe the file on offer, which can be a program further inside.
     const own = outputKind === 'Innermost program' && engine.list(doc.layers)[doc.final_result.analysis_layer ?? doc.final_result.layer];
@@ -700,7 +639,7 @@ function reportsView() {
         el('summary','',rebuild.score + ' of 5 rebuild checks confirmed'),
         text('This counts checks with supporting evidence. It does not measure how much code was recovered.'),checks);
       for (const note of rebuild.limitations) evidence.append(text(note));
-      header.append(evidence);
+      checked.append(evidence);
     }
     if (item.checks.length) {
       const failed = item.checks.filter(c => !['Match','Count only'].includes(c.state)).length;
@@ -714,10 +653,10 @@ function reportsView() {
           return [CHECKED[c.kind] ?? c.kind, el('div','',path,c.range ? text('Checked ' + size(c.range[1])) : ''),tag(c.state)];
         }));
       verification.open = failed > 0;
-      header.append(verification);
+      checked.append(verification);
     }
   } else {
-    header.append(details('Saved checks',engine.list(archive?.assessments).find(a => a?.path === item.path) ?? []));
+    checked.append(details('Saved checks',engine.list(archive?.assessments).find(a => a?.path === item.path) ?? []));
   }
   const technical = el('details','breakdown',el('summary','','Technical details'),
     text('Format: ' + (doc.format ?? 'unknown') + '. Status: ' + (doc.status ?? 'unknown') + '.'));
@@ -728,17 +667,15 @@ function reportsView() {
     if (backend?.import_source) technical.append(text('Imports taken from: ' + backend.import_source));
     const faults = Object.keys(backend?.model_errors ?? {});
     if (faults.length) technical.append(text('Windows functions the emulator failed on: ' + faults.join(', ')));
-    const printed = engine.list(backend?.behavior?.printed);
-    if (printed.length) technical.append(details('What the program printed',printed));
   }
   for (const [key,label] of [['packer_candidates','Packer signatures'],['extraction','Extraction'],
-    ['versions','Recorded versions'],['settings','Recorded settings'],['script_sha256','Script fingerprints'],
+    ['versions','Recorded versions'],['settings','Recorded settings'],
     ['sections_without_file_data','Missing sections'],['zero_filled_sections','Zero-filled sections']]) {
     if (doc[key] && (!Array.isArray(doc[key]) || doc[key].length)) technical.append(details(label,doc[key]));
   }
   const warnings = engine.list(item.warnings ?? doc.warnings);
-  if (warnings.length) header.append(details('Warnings (' + warnings.length + ')',warnings));
-  header.append(technical);
+  if (warnings.length) checked.append(details('Warnings (' + warnings.length + ')',warnings));
+  checked.append(technical,button('View raw report', () => previewFile(row,folder),'link'));
   if (results.length > 1) {
     const common = results.every(r => r.path.startsWith(folder)) ? folder : '';
     const selector = dropdown('Open another report',results.map(r => r.path),item.path,
@@ -751,6 +688,102 @@ function reportsView() {
     output.append(selector);
   }
   return output;
+}
+
+// What the program on offer is, did and can do, in the words of its own report.
+function programPanels(row) {
+  const program = engine.programReport(row,rows);
+  const doc = program.doc;
+  const panels = [];
+  if (Array.isArray(doc.about?.text)) {
+    const name = doc.input?.name;
+    const about = panel(title('About ' + (!name || /^(rebuilt|unpacked)\.\w+$/.test(name) ? 'the unpacked program' : name)),
+      text(doc.about.text.join(' ')));
+    const facts = el('dl','facts');
+    const fact = (label, value) => { if (value) facts.append(el('dt','',label),el('dd','',value)); };
+    const hosts = [...new Set(engine.list(doc.iocs?.urls).map(url => {
+      try { return new URL(url).host; } catch { return null; }
+    }).filter(Boolean))];
+    fact('Date in the file',doc.about.built);
+    fact('Copyright',doc.about.version_info?.LegalCopyright);
+    fact('Built with',builtWith(doc).join(', '));
+    fact('Functions it offers to others',doc.exports?.exports?.length ? fmt(doc.exports.exports.length) : '');
+    fact('Web addresses in its text',hosts.slice(0,12).join(', ') + (hosts.length > 12 ? ' and ' + (hosts.length - 12) + ' more' : ''));
+    fact('Registry paths in its text',engine.list(doc.iocs?.registry).slice(0,6).join(', '));
+    if (facts.childElementCount) about.append(facts);
+    panels.push(about);
+  }
+  const lists = engine.actionLists(row,rows);
+  const emulated = engine.list(doc.backends).some(b => b?.backend === 'unicorn' && b.arch && !b.emulator_error);
+  if (lists.length || (emulated && doc.about)) {
+    const did = panel(title('What it did in the emulator'),text(lists.length ?
+      'Peelback ran the code without Windows and without a network. Nothing here happened on your computer.' :
+      'Peelback ran the code without Windows and without a network. It wrote no files, changed no settings, ' +
+      'started no programs and contacted nobody before the run ended.'));
+    for (const {name,groups} of lists.slice(0,12)) {
+      if (lists.length > 1 || name !== doc.input?.name) did.append(el('h3','',name));
+      const facts = el('dl','facts');
+      for (const [what,items] of groups) {
+        facts.append(el('dt','',what),...items.slice(0,40).map(item => what === 'Printed text' ?
+          el('dd','printed',item.replace(/^\s*\n|\s+$/g,'')) : el('dd','',item)));
+        if (items.length > 40) facts.append(el('dd','',fmt(items.length - 40) + ' more in the raw report'));
+      }
+      did.append(facts);
+    }
+    panels.push(did);
+  }
+  const {rows:areas, basics} = engine.abilityRows(doc);
+  if (areas.length) panels.push(abilitiesPanel(areas,basics,doc));
+  const files = doc.about ? engine.makeup(row,program) : [];
+  if (files.length) panels.push(makeupPanel(files));
+  return panels;
+}
+
+function abilitiesPanel(areas, basics, doc) {
+  const chart = el('div','abilities');
+  for (const {area,count,share,can,functions} of areas) {
+    const bar = el('span','fill');
+    bar.style.width = 100 * share + '%';
+    const words = can.join(', ');
+    const row = el('details','ability',el('summary','',el('span','area',area),el('span','track',bar),
+      el('span','count',fmt(count)),words ? el('span','can',words[0].toUpperCase() + words.slice(1)) : ''),
+      text(functions.join(', ') + (count > functions.length ? ' and ' + fmt(count - functions.length) + ' more' : '')));
+    row.title = area + ': ' + fmt(count) + (count === 1 ? ' function' : ' functions');
+    chart.append(row);
+  }
+  return panel(title('What it can do'),text('The bars count the Windows functions the program links to, by purpose. ' +
+    'That shows what it is able to do, and does not prove that it does it. Open a row to see the functions.' +
+    (doc.still_packed ? ' This file still looks packed, so the list may cover only the code of the packer.' : '')),chart,
+    basics ? text(fmt(basics) + ' more functions do basic jobs such as memory, text and timing.') : '');
+}
+
+const PARTS = ['Program code','Compressed or encrypted','Data','Icons, texts and other resources','Appended after the program'];
+const percent = share => share > 0 && share < .01 ? 'under 1%' : Math.round(100 * share) + '%';
+function makeupPanel(files) {
+  const chart = el('div','makeup');
+  for (const file of files) {
+    const bar = el('div','stack');
+    for (const {kind,size:bytes} of file.kinds) {
+      const part = el('span','part-' + PARTS.indexOf(kind));
+      part.style.flexGrow = bytes;
+      part.title = kind + ': ' + size(bytes) + ', ' + percent(bytes / file.total);
+      bar.append(part);
+    }
+    chart.append(el('p','',el('strong','',file.label),Number.isFinite(file.size) ? ' ' + size(file.size) : ''),bar);
+  }
+  const used = PARTS.filter(kind => files.some(file => file.kinds.some(part => part.kind === kind)));
+  const share = kind => (files[0].kinds.find(part => part.kind === kind)?.size ?? 0) / files[0].total;
+  return panel(title('What the file is made of'),text(share(PARTS[1]) > .5 ?
+    'Most of this file is compressed or encrypted, which is how packed programs look from outside.' :
+    share(PARTS[4]) > .5 ? 'Most of this file is data stored after the program itself.' :
+    used.includes(PARTS[1]) ? 'Compressed or encrypted parts can hide code. Pictures and archives look the same.' :
+    'No large part of this file is compressed or encrypted.'),chart,
+    table(['Part',...files.map(file => file.label)],used,kind => [
+      el('span','key',el('span','swatch part-' + PARTS.indexOf(kind)),kind),
+      ...files.map(file => {
+        const part = file.kinds.find(item => item.kind === kind);
+        return part ? size(part.size) + ' (' + percent(part.size / file.total) + ')' : 'None';
+      })],'parts'));
 }
 
 function layersPanel(layers, folder) {
@@ -847,7 +880,7 @@ function sessionView() {
   if (!indexes.length) versions.append(text('Add an integrity.json index to view the recorded environment.'));
   for (const row of indexes) {
     versions.append(el('h3','',row.path), table(['Component','Version'],Object.entries(row.doc.versions || {}),
-      ([name,version]) => [name,version ?? 'Not installed']), details('Script fingerprints',row.doc.script_sha256));
+      ([name,version]) => [name,version ?? 'Not installed']));
   }
   if (indexes.length > 1) {
     const names = new Set(indexes.flatMap(r => Object.keys(r.doc.versions || {})));
@@ -859,7 +892,7 @@ function sessionView() {
       details('Inputs',doc.inputs), details('Analysis settings',doc.options),
       details('Command template',doc.command_template),
       details('External requirements',doc.external), details('Recorded environment',doc.versions),
-      text('Use --replay with the original inputs and a new output folder. The source archive is scripts.zip.')));
+      text('Use --replay with the original inputs and a new output folder.')));
   return el('div','',recovered,...runs,el('div','grid',env,versions));
 }
 
@@ -868,18 +901,18 @@ function render(filesChanged = false) {
   $('workspace').hidden = $('save').hidden = !rows.size;
   $('save').disabled = !rows.size || !!archive;
   if (!rows.size) return;
-  const groups = engine.group(all());
-  const duplicates = rows.size - groups.length;
+  const listed = shownFiles(), groups = engine.group(listed);
+  const duplicates = listed.length - groups.length;
   const uniqueSize = size(groups.reduce((n,g) => n + g[0].size,0));
   $('mode').textContent = archive ? 'Saved snapshot, ' + all().filter(r => !r.file).length + ' files detached' :
     '';
   $('mode').parentElement.hidden = !archive && settings.tab !== 'Files';
-  $('stats').textContent = fmt(rows.size) + (rows.size === 1 ? ' file' : ' files') + ', ' + uniqueSize +
+  $('stats').textContent = fmt(listed.length) + (listed.length === 1 ? ' file' : ' files') + ', ' + uniqueSize +
     (duplicates ? ' excluding ' + fmt(duplicates) + (duplicates === 1 ? ' duplicate' : ' duplicates') : '');
   const views = new Map([['Files', filesView],['Reports',reportsView],['Compare',compareView],
     ['Network',networkView],['Session',sessionView]]);
   if (!views.has(settings.tab)) settings.tab = 'Files';
-  const counts = {Files:rows.size, Network:logs().reduce((n,r)=>n+r.doc.events.length,0)};
+  const counts = {Files:listed.length, Network:logs().reduce((n,r)=>n+r.doc.events.length,0)};
   $('nav').replaceChildren(...[...views.keys()].map(name => {
     const b = button(name === 'Reports' ? 'Results' : name, () => {
       settings.tab = name;

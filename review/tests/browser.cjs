@@ -46,23 +46,41 @@ function serve() {
       json('report.json',{format:'pe', input:{name:'source.exe'},
         rebuilt_pe:{path:'record.bin',size:record.length,sha256:hash(record)},
         recovered_sections:[{path:'record.bin',section:'data',file_offset:5,size:4,sha256:hash(record.slice(5))}],
+        about:{text:['This is a 32-bit Windows desktop program.'],built:'2020-01-02',version_info:{LegalCopyright:'Example'}},
+        actions:[{what:'Wrote a file',detail:'C:\\a.txt (5 bytes)'},{what:'Printed text',detail:'\n  hello\n'}],
+        contents:[{kind:'Compressed or encrypted',size:90},{kind:'Data',size:10}],
+        capabilities:[{area:'Registry',count:4,abilities:[{can:'read the registry'}],functions:['RegOpenKeyA','RegCloseKey']},
+          {area:'Network',count:1,abilities:[],functions:['connect']},{area:'Program basics',count:9,abilities:[],functions:[]}],
         reconstruction_quality:{imports:{complete:false}}}),
       json('network.json',{mode:'offline',events:[{api:'read',sequence:1,payload:{text_utf8:'ok'}}]})
     ]);
     await page.getByText('2 of 5 rebuild checks confirmed').waitFor();
     await page.getByText('2 of 2 hashes matched').waitFor();
-    const viewReport = page.getByRole('button',{name:'View report',exact:true});
+    await page.getByRole('heading',{name:'About source.exe'}).waitFor();
+    assert.equal(await page.locator('.facts .printed').innerText(),'  hello');
+    const width = name => page.locator('.ability').filter({hasText:name}).locator('.fill').evaluate(bar =>
+      bar.getBoundingClientRect().width / bar.parentElement.getBoundingClientRect().width);
+    assert.ok(Math.abs(await width('Registry') - 1) < .01 && Math.abs(await width('Network') - .25) < .01);
+    await page.getByText('9 more functions do basic jobs').waitFor();
+    assert.ok(await page.getByText('RegOpenKeyA, RegCloseKey').isHidden());
+    await page.locator('.ability summary').first().click();
+    await page.getByText('RegOpenKeyA, RegCloseKey').waitFor();
+    const [large,small] = await page.locator('.stack span').evaluateAll(parts => parts.map(p => p.getBoundingClientRect().width));
+    assert.ok(large > 8.5 * small && large < 9.5 * small);
+    await page.getByRole('cell',{name:'90 B (90%)'}).waitFor();
+    const viewReport = page.getByRole('button',{name:'View raw report',exact:true});
     await viewReport.click();
-    await page.locator('#reportReader').getByText('Will the file run?').waitFor();
-    await page.getByRole('button',{name:'View JSON'}).click();
     await page.locator('#previewBody').filter({hasText:'rebuilt_pe'}).waitFor();
-    await page.getByRole('button',{name:'Back to overview'}).click();
-    await page.locator('#reportReader').waitFor();
     await page.locator('#previewPicker select').selectOption('record.bin');
     await page.locator('#previewBody').filter({hasText:'74 65 73 74'}).waitFor();
     await page.keyboard.press('Escape');
     await page.locator('#preview').waitFor({state:'hidden'});
     assert.ok(await viewReport.evaluate(button => document.activeElement === button));
+    await page.locator('nav button').filter({hasText:'Files'}).click();
+    assert.equal(await page.locator('.files').getByText('report.json',{exact:true}).count(),0);
+    await page.getByRole('button',{name:'Show report files (2)'}).click();
+    await page.locator('.files').getByText('report.json',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Hide report files'}).click();
     await page.locator('nav button').filter({hasText:'Compare'}).click();
     await page.getByText('Compare files',{exact:true}).click();
     await page.getByText('Identical files').waitFor();

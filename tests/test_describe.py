@@ -1,0 +1,85 @@
+import struct
+import unittest
+
+from unpack import PE
+from unpack_describe import about, actions, capabilities, contents, plain_name
+
+from tests.test_recovery import CODE, DATA, build_pe
+
+
+class DescribeTests(unittest.TestCase):
+    def test_functions_are_sorted_by_purpose(self):
+        found = capabilities({
+            "KERNEL32.dll": ["CreateFileW", "DeleteFileA", "GetCurrentProcess", "HeapAlloc"], "ADVAPI32.dll": ["RegSetValueExA"],
+            "WS2_32.dll": ["Ordinal#4", "Ordinal#115"], "ntdll.dll": ["NtWriteVirtualMemory"], "msvcrt.dll": ["fopen", "system"], "own.dll": ["Ordinal#7"]})
+        self.assertEqual(found[-1]["area"], "Program basics")
+        areas = {area["area"]: area for area in found}
+        self.assertEqual({name: [item["can"] for item in area["abilities"]] for name, area in areas.items() if area["abilities"]}, {
+            "Files and folders": ["read and write files", "delete files"], "Registry": ["change the registry"],
+            "Network": ["connect to other computers"],
+            "Other programs and services": ["write into other programs or run code inside them"]})
+        self.assertEqual(areas["Files and folders"]["functions"], ["CreateFileW", "DeleteFileA"])
+        self.assertEqual(sum(area["count"] for area in found), 11)
+        self.assertEqual(capabilities({}), [])
+
+    def test_an_ability_can_need_several_functions(self):
+        def can(*names):
+            return [item["can"] for area in capabilities({"kernel32.dll": list(names)}) for item in area["abilities"]]
+
+        self.assertEqual(can("TerminateProcess"), [])  # Every program that Visual C++ builds has it.
+        self.assertEqual(can("TerminateProcess", "OpenProcess"), ["end other programs"])
+        self.assertEqual(can("IsDebuggerPresent"), [])
+
+    def test_names_lose_only_what_marks_a_variant(self):
+        self.assertEqual([plain_name(name) for name in ("CreateFileW", "NtCreateFile", "ZwClose", "RegOpenKeyExA", "GetDC", "NtlmHash")],
+                         ["createfile", "createfile", "close", "regopenkeyex", "getdc", "ntlmhash"])
+
+    def test_contents_go_by_flags_and_entropy(self):
+        def section(name, size, entropy, executable):
+            return {"section": name, "raw_size": size, "entropy": entropy, "executable": executable}
+
+        stats = [section(".text", 10, 6.1, True), section("UPX1", 20, 7.9, True), section(".rsrc", 5, 4, False),
+                 section(".data", 3, 1, False), section(".rdata", 4, 5, False), section(".bss", 0, 0, False)]
+        self.assertEqual(contents(stats, 9), [
+            {"kind": "Program code", "size": 10}, {"kind": "Compressed or encrypted", "size": 20}, {"kind": "Data", "size": 7},
+            {"kind": "Icons, texts and other resources", "size": 5}, {"kind": "Appended after the program", "size": 9}])
+
+    def test_a_program_is_introduced_without_guessing(self):
+        for wide in (False, True):
+            data = bytearray(build_pe([(b".text", 0x1000, b"\xc3", CODE), (b".data", 0x2000, b"x", DATA)], wide))
+            nt = struct.unpack_from("<I", data, 0x3C)[0]
+            for stamp, built in ((0, None), (1_700_000_000, "2023-11-14"), (0xFFFFFFFF, None)):
+                struct.pack_into("<I", data, nt + 8, stamp)
+                found = about(data, PE.parse(bytes(data)))
+                self.assertEqual((found["bits"], found.get("built")), (64 if wide else 32, built))
+                self.assertEqual(len(found["text"]), 1)
+            struct.pack_into("<H", data, nt + 22, struct.unpack_from("<H", data, nt + 22)[0] | 0x2000)
+            self.assertIn("does not start by itself", about(data, PE.parse(bytes(data)))["text"][0])
+            named = about(data, PE.parse(bytes(data)), "Example Ltd", True)["text"]
+            self.assertEqual(named[1:], ["Its signature names Example Ltd. Peelback does not check whether the signature is valid.",
+                                         "It asks for administrator rights when it starts."])
+
+    def test_actions_name_what_the_emulator_saw(self):
+        report = {"backends": [{"backend": "vmpunpack"}, {
+            "restarts": ["a.exe -x"],
+            "anti_checks": ["IsDebuggerPresent", "RegOpenKey(HKLM\\HARDWARE\\ACPI\\DSDT\\VBOX__)", "INT 2D", "EnumWindows"],
+            "behavior": {
+                "commands": ["cmd /c x", "cmd /c x"], "starts_not_followed": ["s.Run a"],
+                "processes": [{"name": "explorer.exe", "memory_written": True, "code_started": True},
+                              {"name": "child.exe", "memory_written": False}, {"name": "c.exe", "memory_written": True}],
+                "files_written": [{"path": "C:\\a", "size": 1200}],
+                "registry_written": [{"key": "HKCU\\Run", "name": "x", "value": "a.exe"}], "printed": ["one", "two"]}}],
+            "network": {"destinations": ["example.test:80"]}}
+        self.assertEqual([(item["what"], item["detail"]) for item in actions(report)], [
+            ("Started a program", "cmd /c x"), ("Tried to start something that Peelback could not follow", "s.Run a"),
+            ("Ran again as", "a.exe -x"), ("Ran code inside another program", "explorer.exe"), ("Wrote into another program", "c.exe"),
+            ("Wrote a file", "C:\\a (1,200 bytes)"), ("Changed the registry", "HKCU\\Run\\x = a.exe"),
+            ("Made checks that can reveal a debugger", "IsDebuggerPresent, INT 2D"),
+            ("Made checks that can reveal a virtual machine", "RegOpenKey(HKLM\\HARDWARE\\ACPI\\DSDT\\VBOX__)"),
+            ("Made other checks that can reveal analysis", "EnumWindows"), ("Printed text", "one\ntwo"),
+            ("Tried to reach", "example.test:80")])
+        self.assertEqual(actions({}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

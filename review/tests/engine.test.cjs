@@ -363,10 +363,10 @@ test('a program that was not emulated for lack of time is not called incomplete'
 test('a run that an emulator error ended is not reported as clean or complete', async () => {
   const backends = [{backend:'unicorn',status:'failed',error:"KeyError: 'whole'",emulator_error:"KeyError: 'whole'",
     behavior:{files_written:[{path:'C:\\a.exe'}]}}];
-  const doc = {format:'pe',status:'inspected',backends};
+  const doc = {format:'pe',status:'inspected',backends,actions:[{what:'Wrote a file',detail:'C:\\a.exe'}]};
   const say = () => engine.describeResult(doc,{checks:[]});
   assert.equal(say().heading,'Check not finished');
-  assert.match(say().messages.join(' '),/could not be finished.*what the program did/);
+  assert.match(say().messages.join(' '),/could not be finished.*What the program did before that is listed below/);
   doc.layers = [{id:0,parent:null},{id:1,parent:0,run:'released',path:'layers/a.exe'}];
   assert.match(say().messages.join(' '),/stopped early with an error, so more may be hidden/);
   delete doc.backends;
@@ -423,14 +423,48 @@ test('a reservation about the final result is shown with it', () => {
   assert.deepEqual(engine.references({network:{path:'network.json',retained:false}}),[]);
 });
 
-test('behavior from the emulator is listed and malformed records are ignored', () => {
-  const facts = engine.behaviorFacts({backends:[null,{backend:'vmpunpack'},{anti_checks:['IsDebuggerPresent'],restarts:['a.exe -x'],behavior:{
-    commands:['cmd /c x'],starts_not_followed:['s.Run a'],processes:[{name:'explorer.exe',memory_written:true},{name:'child.exe'}],files_written:[{path:'C:\\a'}],
-    registry_written:[{key:'HKCU\\Run',name:'x',value:'a.exe'}]}}]});
-  assert.deepEqual(facts,[['Start command','cmd /c x'],['Script start not followed','s.Run a'],['Ran again as','a.exe -x'],['Wrote into another process','explorer.exe'],['Wrote a file','C:\\a'],
-    ['Set a registry value','HKCU\\Run\\x = a.exe'],
-    ['Made checks that can reveal analysis','IsDebuggerPresent']]);
-  assert.deepEqual(engine.behaviorFacts({backends:'bad'}),[]);
+test('the report of the innermost program describes it, and every program keeps its own actions', () => {
+  const started = {what:'Started a program',detail:'svc.exe'};
+  const outer = {format:'pe',input:{name:'loader.exe',size:10},actions:[started,{what:'Started a program',detail:'b.exe'},null,{what:1}],
+    contents:[{kind:'Data',size:8},{kind:'Program code',size:0},{kind:3,size:4}],final_result:{layer:1},
+    layers:[{id:0},{id:1,pe_report:'pe/0001/report.json'},{id:2,pe_report:'pe/0002/report.json'},{id:3,pe_report:'pe/0003/report.json'}]};
+  const inner = {format:'pe',input:{name:'rebuilt.exe',size:20},actions:[started],contents:[{kind:'Program code',size:20}]};
+  const quiet = {format:'pe',input:{name:'quiet.dll',size:5}};
+  const rows = new Map([['run/report.json',outer],['run/pe/0001/report.json',inner],['run/pe/0002/report.json',structuredClone(inner)],
+    ['run/pe/0003/report.json',quiet]].map(([path,doc]) => [path,{path,doc}]));
+  const row = rows.get('run/report.json');
+  const program = engine.programReport(row,rows);
+  assert.equal(program.doc,inner);
+  assert.deepEqual(engine.actionLists(row,rows),[{name:'loader.exe',groups:[['Started a program',['svc.exe','b.exe']]]},
+    {name:'rebuilt.exe',groups:[['Started a program',['svc.exe']]]}]);
+  assert.deepEqual(engine.makeup(row,program),[{label:'File as given',size:10,total:8,kinds:[{kind:'Data',size:8}]},
+    {label:'Program inside',size:20,total:20,kinds:[{kind:'Program code',size:20}]}]);
+  inner.rebuilt_pe = {size:30,contents:[{kind:'Data',size:30}]};
+  assert.deepEqual(engine.makeup(row,program).map(file => [file.label,file.size]),[['File as given',10],['Unpacked program',30]]);
+  for (const bad of [{},{layers:'bad',actions:'bad',contents:7,final_result:{layer:9}}]) {
+    const broken = {path:'report.json',doc:{format:'pe',...bad}};
+    assert.equal(engine.programReport(broken,new Map()),broken);
+    assert.deepEqual(engine.actionLists(broken,new Map()),[]);
+    assert.deepEqual(engine.makeup(broken,broken),[]);
+  }
+});
+
+test('abilities are sized against the largest area, and basics are only counted', () => {
+  const {rows,basics} = engine.abilityRows({capabilities:[{area:'Registry',count:4,abilities:[{can:'read the registry'}],functions:['RegOpenKeyA']},
+    {area:'Network',count:1},{area:'Program basics',count:50},{area:'Broken',count:'5'},null]});
+  assert.equal(basics,50);
+  assert.deepEqual(rows,[{area:'Registry',count:4,share:1,can:['read the registry'],functions:['RegOpenKeyA']},
+    {area:'Network',count:1,share:.25,can:[],functions:[]}]);
+  assert.deepEqual(engine.abilityRows({capabilities:'bad'}),{rows:[],basics:0});
+});
+
+test('files that only document a run are told apart from what was found', () => {
+  for (const path of ['a/report.json','a/pe/0001/report.json','a/summary.md','a/backends/unicorn/unpacked.bin','a/sections/x.text','session.json']) {
+    assert.ok(engine.workingFile(path),path);
+  }
+  for (const path of ['a.exe','a/images/rebuilt.exe','a/layers/0001-report.json.exe','a/resources/manifest.xml']) {
+    assert.ok(!engine.workingFile(path),path);
+  }
 });
 
 test('a run that the emulator did not finish does not say that nothing was started', () => {

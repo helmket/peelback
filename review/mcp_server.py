@@ -5,7 +5,7 @@ from contextlib import ExitStack, closing
 import hashlib
 import http.client
 import io
-from itertools import groupby
+from itertools import dropwhile, groupby
 import json
 import os
 from pathlib import Path
@@ -296,12 +296,18 @@ def _summary(folder, stage, files, mismatches):
     if note := report.get("final_result_note"):
         result["final_result_note"] = clean_text(note)[:500]
     warnings, packers, seen = [], {}, {}
+    analyzed = final.get("analysis_layer", final.get("layer", final.get("id")))
+    program = next((item["pe_report"] for item in layers if item["id"] == analyzed and item.get("pe_report")), "report.json")
     nested = (item["pe_report"] for item in layers if item.get("pe_report"))
     for path in dict.fromkeys(("report.json", *nested)):
         if path not in files:
             return _integrity_notice([path])
         doc = report if path == "report.json" else _json(stage, path, files[path])
         warnings.extend(doc.get("warnings") or [])
+        if path == program and doc.get("about"):
+            result["about"] = [clean_text(sentence)[:500] for sentence in doc["about"]["text"]]
+            # What it links to, which does not prove that it does any of it.
+            _add_list(result, "can", [ability["can"] for area in doc.get("capabilities", ()) for ability in area["abilities"]], 40)
         packers.update((item["family"], None) for item in doc.get("packer_candidates", ()) if item.get("family"))
         if doc.get("format") == "upx":
             packers["UPX"] = None
@@ -400,53 +406,68 @@ def list_files(arguments):
 
 
 def _strings(data, offset):
-    """Each string once. UTF-16 text also reads as text one byte later or in the other byte order."""
-    hits = [{"offset": offset + m.start(), "text": m[0].decode("ascii"), "encoding": "ascii"}
-            for m in re.finditer(rb"[ -~]{4,}", data)]
-    runs = [(m.start(), m.end(), m[0].decode(encoding), encoding)
-            for pattern, encoding in ((rb"(?:[ -~]\x00){4,}", "utf-16le"), (rb"(?:\x00[ -~]){4,}", "utf-16be"))
-            for m in re.finditer(pattern, data)]
-    others = []
-    for encoding in ("utf-16le", "utf-16be"):
-        for start in range(min(2, len(data))):
-            end = len(data) - (len(data) - start) % 2
-            position = start
-            for printable, chars in groupby(data[start:end].decode(encoding, "surrogatepass"), str.isprintable):
-                value = "".join(chars)
-                next_position = position + len(value.encode(encoding, "surrogatepass"))
-                previous_word = data[max(0, position - 2):position]
-                # In arbitrary binary data, only believe text outside ASCII that a BOM or a NUL delimits.
-                # Characters that all end in a zero byte are text read in the wrong byte order.
-                if printable and len(value) >= 4 and not value.isascii() and any(ord(c) & 0xFF for c in value) and (
-                        previous_word != BOMS[encoding == "utf-16le"]) and (
-                        previous_word in (*BOMS, b"\0\0")
-                        or data[next_position:next_position + 2] == b"\0\0"):
-                    others.append((position, next_position, value, encoding))
-                position = next_position
+    """Find strings in both UTF-16 byte orders and alignments."""
+    candidates = []
+    ascii_bytes = bytearray(len(data))
+    for match in re.finditer(rb"[ -~]{4,}", data):
+        start, end = match.span()
+        terminated = data[end:end + 1] == b"\0"
+        candidates.append(((3 if terminated else 1, end - start), start, end, match[0].decode("ascii"), "ascii"))
+        stop = end + terminated
+        ascii_bytes[start:stop] = b"\1" * (stop - start)
 
-    def preference(item):
-        # The longest reading. Big-endian is rare on Windows: on a tie, take it only at the start or after its BOM.
-        start, _, value, encoding = item
-        return -len(value), encoding == "utf-16be" and start > 0 and data[start - 2:start] != b"\xfe\xff", start
+    def units(text, position):
+        for char in text:
+            end = position + (4 if ord(char) > 0xffff else 2)
+            yield position, end, char
+            position = end
 
-    taken, places = {}, {}  # The strings by number, and the numbers of those that reach into each 16 bytes.
-    # ASCII runs first. A misreading must not hide one: other text replaces only runs that are a part of it,
-    # and only when it starts where a string can start.
-    for number, item in enumerate(sorted(runs, key=preference) + sorted(others, key=preference)):
-        start, end, value, encoding = item
-        cells = range(start // 16, (end - 1) // 16 + 1)
-        near = {key: taken[key] for cell in cells for key in places.get(cell, ()) if key in taken}
-        same = [other for other in near.values()
-                if 2 * (min(end, other[1]) - max(start, other[0])) > min(end - start, other[1] - other[0])]
-        if all(not value.isascii() and encoding == other[3] and start <= other[0] and other[1] <= end
-               and not (other[0] - start) % 2 and (not start or data[start - 2:start] in (*BOMS, b"\0\0"))
-               for other in same):
-            for key in [key for key, other in near.items() if other in same]:
-                del taken[key]
-            taken[number] = item
-            for cell in cells:
-                places.setdefault(cell, []).append(number)
-    hits += [{"offset": offset + start, "text": value, "encoding": encoding} for start, _, value, encoding in taken.values()]
+    def latin(unit):
+        start, end, char = unit
+        # Common Latin text can begin inside a printable reading of the surrounding binary bytes.
+        return char.isprintable() and not any(ascii_bytes[start:end]) and (
+            ord(char) <= 0x024f or 0x1e00 <= ord(char) <= 0x1eff or unicodedata.category(char) in ("Mn", "Pd", "So"))
+
+    for encoding, bom in zip(("utf-16le", "utf-16be"), BOMS):
+        for alignment in range(min(2, len(data))):
+            end = len(data) - (len(data) - alignment) % 2
+            text = data[alignment:end].decode(encoding, "surrogatepass")
+            for plausible in (latin, lambda unit: unit[2].isprintable()):
+                for printable, run in groupby(units(text, alignment), plausible):
+                    if not printable:
+                        continue
+                    if plausible is latin:
+                        run = dropwhile(lambda unit: unicodedata.category(unit[2]) == "Mn", run)
+                    run = list(run)
+                    if len(run) < 4:
+                        continue
+                    start, end = run[0][0], run[-1][1]
+                    value = "".join(unit[2] for unit in run)
+                    previous = data[max(0, start - 2):start]
+                    leading = start == 0 or previous == b"\0\0"
+                    terminated = data[end:end + 2] == b"\0\0"
+                    trailing = end == len(data) or terminated
+                    ascii_count = sum(ch.isascii() for ch in value)
+                    if previous == bom:
+                        evidence = 4
+                    elif (plausible is latin and (ascii_count >= 4 or leading or terminated)
+                          or leading and terminated and any(ord(ch) & 0xff for ch in value)):
+                        evidence = 2
+                    elif (previous == b"\0\0" or terminated) and any(ord(ch) & 0xff for ch in value):
+                        evidence = 0
+                    else:
+                        continue
+                    score = (evidence, ascii_count, len(value), leading + trailing, encoding == "utf-16le")
+                    candidates.append((score, start, end, value, encoding))
+
+    # Prefer a matching BOM, then NUL-terminated ASCII, then bounded UTF-16 or plausibly aligned Latin.
+    # Resolve competing UTF-16 alignments by ASCII evidence, length, boundaries and finally little-endian.
+    occupied = bytearray(len(data))
+    hits = []
+    for _, start, end, value, encoding in sorted(candidates, key=lambda item: item[0], reverse=True):
+        if not any(occupied[start:end]):
+            hits.append({"offset": offset + start, "text": value, "encoding": encoding})
+            occupied[start:end] = b"\1" * (end - start)
     return sorted(hits, key=lambda item: item["offset"])
 
 
@@ -522,7 +543,8 @@ def status(_arguments):
 
 
 TOOLS = [
-    {"name": "unpack_file", "description": "Unpack one file with the local Peelback service and summarize verified findings.",
+    {"name": "unpack_file", "description": "Unpack one file with the local Peelback service and summarize verified findings: what the program "
+     "claims to be (about), what it did in the emulator (behavior) and what its linked functions allow (can), which is no proof of use.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "Local regular file path."},
        "output_dir": {"type": "string", "description": "Optional empty output folder."}}, "required": ["path"]},
      "annotations": {"readOnlyHint": False}},

@@ -438,6 +438,52 @@ class SystemModelTests(unittest.TestCase):
         self.assertEqual(values["TOKEN"], "first")
         self.assertEqual(keys["software\\fixture"]["token"], (3, b"first"))
 
+    def test_a_child_opens_named_sections_with_their_original_extent_and_backing(self):
+        from unicorn import Uc, UC_ARCH_X86, UC_MODE_64
+        from unpack_loader import SEC_IMAGE
+
+        pe = PE.parse(EXE)
+
+        def emulator(start):
+            return unpack_unicorn._Sandbox(Uc(UC_ARCH_X86, UC_MODE_64), EXE, pe, start)
+
+        parent = emulator(Start.first(EXE, "parent.exe"))
+        file = parent._open_path("shared.bin", 0x40000000, 2)
+        parent.win32.write(parent.win32.files[file], b"A" * 0x2000)
+        name = parent._store_text(parent._heap(32), "shared", True)
+        section = parent.api_CreateFileMapping((file, 0, 4, 0, 0x1000, name), True)
+        view = parent.api_MapViewOfFile((section, 2, 0, 0, 0))
+        parent.mu.mem_write(view, b"B")
+        image = parent._store_text(parent._heap(32), "image", True)
+        exe = parent._open_existing("parent.exe")
+        self.assertTrue(parent.api_CreateFileMapping((exe, 0, SEC_IMAGE | 2, 0, 0, image), True))
+        parent._open_object("event", "event", manual=False, signaled=False)
+        file = parent._open_path("child.exe", 0x40000000, 2)
+        section = parent.api_CreateFileMapping((file, 0, 4, 0, len(EXE), 0), True)
+        view = parent.api_MapViewOfFile((section, 2, 0, 0, 0))
+        parent.mu.mem_write(view, EXE)
+        self.assertIsNotNone(parent._start_child("child.exe", "", False)[2])
+        start, = parent.next_starts()
+        child = emulator(start)
+        name = child._store_text(child._heap(32), "shared", True)
+        section = child.api_OpenFileMapping((2, 0, name), True)
+        saved = child.win32.files[section]
+        self.assertEqual(saved["size"], 0x1000)
+        self.assertIs(saved["data"], child.win32.created("shared.bin")["data"])
+        self.assertEqual(saved["data"][:1], b"B")
+        child.api_CloseHandle((section,))
+        self.assertTrue(child.api_OpenFileMapping((2, 0, name), True))
+        for call, args in ((child.api_OpenEvent, (0, 0, name)), (child.api_CreateEvent, (0, 0, 0, name))):
+            self.assertEqual((call(args, True), child.win32.last_error), (0, 6))
+        name = child._store_text(name, "event", True)
+        self.assertEqual((child.api_OpenFileMapping((2, 0, name), True), child.win32.last_error), (0, 6))
+        self.assertEqual((child.api_CreateFileMapping((child.INVALID_HANDLE, 0, 4, 0, 1, name), True),
+                          child.win32.last_error), (0, 6))
+        name = child._store_text(name, "image", True)
+        section = child.api_OpenFileMapping((4, 0, name), True)
+        saved = child.win32.files[section]
+        self.assertEqual((saved["image"], saved["size"], saved["data"]), (True, pe.image_size, EXE))
+
     def test_overlapped_pipe_read_completes_after_write_or_close(self):
         class PipeHost(Pipes, Waits):
             PTR = 8
@@ -494,6 +540,23 @@ class SystemModelTests(unittest.TestCase):
         return ["".join(sorted({"?" if way.uncertain else way.run for raw in item.get("launches", ())
                                 if (way := io.reported_launch(raw)) is not None}))
                 or ("?" if path.casefold() in unresolved else "") for path, item in zip(paths, originals)]
+
+    def test_lists_of_arguments_are_followed_or_reported(self):
+        a = r"C:\Work\a.exe"
+        for script in (r"Start-Process cmd -ArgumentList @('/c', 'C:\Work\a.exe')",
+                       r"$a = '/c', 'C:\Work\a.exe'; Start-Process cmd -ArgumentList $a",
+                       r"$a = @('/c'); $a += 'C:\Work\a.exe'; & cmd $a",
+                       "$a = '/c', 'a.exe'; & cmd.exe @a",
+                       "saps -Args '/c', 'a.exe' -FilePath cmd"):
+            self.assertEqual(self.followed("go.ps1", script, a), ["started"], script)
+        self.assertEqual(self.followed("go.bat", "powershell Start-Process cmd -ArgumentList @('/c','a.exe')", a), ["started"])
+        for script, unread in (("Start-Process cmd -ArgumentList $x", '$unknown "cmd" $x'),
+                               ("& cmd $x", "$unknown cmd $x"),
+                               ("powershell -File $x", "$unknown powershell -File $x")):
+            self.followed("go.ps1", script, a, not_followed=(unread,))
+        for command in ("cmd /c @path", "cmd /c @fname.@ext", r'cmd /c start \"\" @file'):
+            script = rf'forfiles /p C:\Work /m a.exe /c "{command}"'
+            self.assertEqual(self.followed("go.bat", script, a), ["?"], script)
 
     def test_a_script_starts_what_its_folder_and_variables_name(self):
         here, below = r"C:\Work\a.exe", r"C:\Work\Bin\a.exe"

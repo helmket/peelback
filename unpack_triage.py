@@ -1,5 +1,6 @@
 """Static triage, IOC extraction, BYOVD driver fingerprinting, PE rebuilding, and RE script export."""
 
+from collections import Counter
 import datetime
 from hashlib import md5, sha256
 import functools
@@ -123,63 +124,12 @@ KNOWN_BYOVD_MARKERS = (
     ("zemana", ("zam64.sys", "zamguard64.sys"), "Zemana AntiMalware driver (BYOVD)"),
 )
 
-CAPABILITY_RULES = (
-    ("Process Injection", {
-        "writeprocessmemory", "virtualallocex", "createremotethread", "createremotethreadex",
-        "ntmapviewofsection", "zwmapviewofsection", "ntunmapviewofsection", "queueuserapc",
-        "setthreadcontext", "ntwritevirtualmemory", "zwwritevirtualmemory", "ntcreatethreadex",
-    }),
-    ("Kernel / Driver Loading", {
-        "createservicea", "createservicew", "startservicea", "startservicew",
-        "openscmanagera", "openscmanagerw", "ntloaddriver", "zwloaddriver",
-        "deviceiocontrol", "changeserviceconfiga", "changeserviceconfigw",
-    }),
-    ("Kernel Memory / Hardware I/O", {
-        "mmmapiospace", "mmmapiospaceex", "mmcopyvirtualmemory", "mmcopymemory",
-        "iocreatedevice", "iocreatesymboliclink", "obregistercallbacks",
-        "pssetcreateprocessnotifyroutine", "halgetbusdatabyoffset",
-    }),
-    ("Anti-Debug / Anti-VM", {
-        "isdebuggerpresent", "checkremotedebuggerpresent", "ntqueryinformationprocess",
-        "zwqueryinformationprocess", "ntsetinformationthread", "zwsetinformationthread",
-        "addvectoredexceptionhandler", "getsystemfirmwaretable", "outputdebugstringa",
-        "outputdebugstringw", "ntquerysysteminformation", "zwquerysysteminformation",
-    }),
-    ("Screen / Input Capture", {
-        "bitblt", "getdc", "getdesktopwindow", "getasynckeystate", "setwindowshookexa",
-        "setwindowshookexw", "sendinput", "mouse_event", "keybd_event",
-    }),
-    ("DPAPI / Credential Access", {
-        "cryptunprotectdata", "credenumeratea", "credenumeratew",
-        "lsaretrieveprivatedata", "ncryptdecrypt",
-    }),
-    ("TPM / UEFI Firmware", {
-        "tbsi_context_create", "getfirmwareenvironmentvariablew",
-        "getfirmwareenvironmentvariableexw", "enumsystemfirmwaretables",
-    }),
-    ("Networking / HTTP", {
-        "internetopena", "internetopenw", "internetconnecta", "internetconnectw",
-        "httpopenrequesta", "httpopenrequestw", "winhttpopen", "winhttpconnect",
-        "wsastartup", "connect", "send", "recv", "urldownloadtofilea", "urldownloadtofilew",
-    }),
-    ("Registry Persistence", {
-        "regsetvalueexa", "regsetvalueexw", "regcreatekeyexa", "regcreatekeyexw", "ntsetvaluekey",
-    }),
-    ("Process Enumeration", {
-        "createtoolhelp32snapshot", "process32firstw", "process32nextw",
-        "enumprocesses", "openprocess",
-    }),
-)
-
 
 def shannon_entropy(blob):
     if not blob:
         return 0.0
-    counts = [0] * 256
-    for value in blob:
-        counts[value] += 1
-    total = float(len(blob))
-    return round(-sum((c / total) * math.log2(c / total) for c in counts if c), 3)
+    total = len(blob)
+    return round(-sum((c / total) * math.log2(c / total) for c in Counter(blob).values()), 3)
 
 
 def section_entropies(data, pe):
@@ -1045,23 +995,6 @@ def scan_crypto_constants(regions, max_items=64):
     return found
 
 
-def tag_capabilities(imports):
-    """Map imported Win32/NT/kernel APIs to high-signal behavioral capability tags."""
-    if not imports:
-        return []
-    fn_map = {}
-    for dll, funcs in imports.items():
-        for fn in funcs:
-            name = function_name(dll, fn)
-            fn_map.setdefault(name.lower(), f"{dll}!{name}")
-    found = []
-    for label, api_set in CAPABILITY_RULES:
-        hits = sorted(fn_map[api] for api in api_set if api in fn_map)
-        if hits:
-            found.append({"tag": label, "apis": hits[:12]})
-    return found
-
-
 MAX_RESOURCE_BYTES = 32 * 1024 * 1024
 # A tree can name the same directory again and again, so both what is read and what is copied have a limit.
 MAX_RESOURCE_ENTRIES = 0x8000
@@ -1694,14 +1627,18 @@ def reservations(report):
     elif report.get("error") or "blocked" in (report.get("status"), extraction.get("status")):
         reason = report.get("error") or extraction.get("reason") or (layers[0].get("reason") if layers else None)
         said.append(f"Unpacking stopped: {reason or 'Peelback could not finish this file'}")
-    if final.get("retained") is False:
+    saved = final.get("retained") is not False
+    if not saved:
         said.append("Peelback reached a program inside this file, but it did not fit in the output limit.")
     if final.get("not_emulated"):
-        said.append("The time limit was reached before the innermost program could run in the emulator. It may still be packed.")
+        said.append("An emulation time limit was reached before the innermost program could run. It may still be packed.")
     elif final.get("appended_omitted") or final.get("status") == "partial" and analyzed.get("result"):
         said.append("Peelback reached the program inside this file but could not recover all of it.")
+    elif (final.get("reason") or analyzed.get("reason")) == "The unpacked program did not fit in the output limit":
+        said.append("Peelback analyzed the innermost program, but its rebuild did not fit in the output limit.")
     elif final.get("status") == "extracted":
-        said.append("Peelback saved the innermost program but did not analyze it.")
+        said.append("Peelback saved the innermost program but did not analyze it." if saved else
+                    "Peelback did not analyze the innermost program.")
     elif final.get("status") == "partial":
         said.append("Peelback could not finish analyzing the innermost program. It may be packed.")
     if final.get("still_packed"):
@@ -1715,7 +1652,8 @@ def reservations(report):
     if own.get("run") == "scheduled" and own.get("origin") != "unpacked executable, opened again":
         said.append("The innermost program is set to run later. Peelback did not see it run.")
     elif final and report.get("status") == "payload-extracted" and own.get("run") != "started" and not final.get("uncertain"):
-        said.append("Peelback saved the innermost program but did not see the loader start it.")
+        said.append("Peelback saved the innermost program but did not see the loader start it." if saved else
+                    "Peelback did not see the loader start the innermost program.")
     if final.get("dll"):
         said.append("The innermost program is a DLL, so it runs inside another program and does not start by itself.")
     if report.get("rebuild_omitted"):
@@ -1762,6 +1700,44 @@ def _saved(item):
     return _code(item.get("path"), 500) + (", not saved" if item.get("retained") is False else "")
 
 
+def _describe_program(report, read_report):
+    """What the program on offer is, did and can do. That is the innermost one where its own report is at hand."""
+    final = report.get("final_result") or {}
+    layer = next((layer for layer in report.get("layers") or ()
+                  if layer["id"] == final.get("analysis_layer", final.get("layer")) and layer.get("pe_report")), None)
+    program = read_report(layer["pe_report"]) if layer and read_report else report
+    lines = []
+    if program.get("about"):
+        # Peelback names what it restores itself, and that name says nothing.
+        name = layer["name"] if program is not report else report["input"]["name"]
+        name = "the unpacked program" if re.fullmatch(r"(?:rebuilt|unpacked)\.\w+", name) else _code(name)
+        lines += ["", f"## What {name} is", "",
+                  " ".join(map(_text, program["about"]["text"]))]
+    paths = dict.fromkeys(layer["pe_report"] for layer in report.get("layers") or () if layer.get("pe_report") and read_report)
+    done = [item for item in (report, *map(read_report, paths)) if item.get("actions")]
+    if done:
+        lines += ["", "## What it did in the emulator"]
+        # An unpacked program that was opened again repeats itself.
+        blocks = dict.fromkeys((f"{_code(item['input']['name'])}:", *(
+            f"- {action['what']}: {_code(action['detail'], 500)}" for action in item["actions"][:100])) for item in done)
+        for name, *rows in blocks:
+            lines += ["", name, "", *rows]
+    able = [area for area in program.get("capabilities") or () if area.get("abilities")]
+    if able:
+        lines += ["", "## What it can do", "", "This comes from the Windows functions that the program links to. "
+                  "It does not prove that the program does any of it.", ""]
+        lines += [f"- **{area['area']}** ({area['count']} function{'s' * (area['count'] != 1)}): "
+                  f"{', '.join(item['can'] for item in area['abilities'])}" for area in able]
+    if program.get("contents"):
+        parts = (program.get("rebuilt_pe") or {}).get("contents") or program["contents"]
+        total = sum(part["size"] for part in parts)
+        lines += ["", "## What the file is made of", "", "| Part | Size | Share |", "| --- | --- | --- |"]
+        for part in parts:
+            share = 100 * part["size"] / total
+            lines.append(f"| {part['kind']} | {part['size']:,} bytes | {f'{share:.0f}%' if share >= 1 else 'under 1%'} |")
+    return lines + [""] if lines else lines
+
+
 def render_summary_markdown(report, read_report=None):
     """Build a concise, readable summary.md alongside report.json.
 
@@ -1789,6 +1765,7 @@ def render_summary_markdown(report, read_report=None):
     if report.get("final_result_note"):
         lines.append(f"- **Final program:** {_text(report['final_result_note'])}")
     lines += [f"- **Note:** {_text(sentence)}" for sentence in reservations(report)]
+    lines += _describe_program(report, read_report)
     quality = report.get("reconstruction_quality")
     if quality and "score" in quality:
         lines.extend(["", f"## Reconstruction evidence · {quality['score']} / {quality['maximum']}", ""])
@@ -1803,12 +1780,11 @@ def render_summary_markdown(report, read_report=None):
     for candidate in report.get("packer_candidates", ()):
         clues = ", ".join(map(_code, candidate["sections"] + candidate["markers"]))
         lines.append(f"- **Possible packer** {_text(candidate['family'])} ({candidate['confidence']}) · {clues}")
-    if report.get("network"):
-        network = report["network"]
+    if network := report.get("network"):
+        log = "Request log not saved." if network.get("retained") is False else f"[Request log]({network['path']})"
         lines.append(f"- **Outbound API capture:** {network['event_count']} events, "
                      f"{network['captured_payload_bytes']} payload bytes, "
-                     f"{network['dropped_events']} events dropped at the capture limit. "
-                     f"[Request log]({network['path']})")
+                     f"{network['dropped_events']} events dropped at the capture limit. {log}")
 
     layers = report.get("layers", ())
     by_id = {layer["id"]: layer for layer in layers}
@@ -1893,12 +1869,6 @@ def render_summary_markdown(report, read_report=None):
         if res_info.get("rcdata"):
             rc_desc = ", ".join(f"{_code(r['id'])} ({_text(r['format'])}, {r['size']:,} B)" for r in res_info["rcdata"][:8])
             lines.append(f"- **RT_RCDATA Blobs ({len(res_info['rcdata'])}):** {rc_desc}")
-
-        caps = report.get("capabilities") or []
-        if caps:
-            lines.extend(["", "## Behavioral Capabilities (Imports)", ""])
-            for c in caps:
-                lines.append(f"- **{_text(c['tag'])}:** {', '.join(map(_code, c['apis'][:8]))}")
 
         exp_info = report.get("exports")
         if exp_info and exp_info.get("exports"):
@@ -2014,24 +1984,8 @@ def render_summary_markdown(report, read_report=None):
                     lines.append(f"  - Reconstructed IAT: {b['rebuilt_iat_entries']} entries across {len(b.get('rebuilt_iat_dlls', ()))} DLL(s)")
                 if b.get("dumped_payloads"):
                     lines.append(f"  - Dumped Stage-2 Payloads: {len(b['dumped_payloads'])} file(s)")
-                for command in (b.get("behavior") or {}).get("commands", ()):
-                    lines.append(f"  - Start command {_code(command, 500)}")
-                for command in (b.get("behavior") or {}).get("starts_not_followed", ()):
-                    lines.append(f"  - A script starts something that Peelback could not follow: {_code(command, 500)}")
-                for command in b.get("restarts", ()):
-                    lines.append(f"  - Peelback ran the file again as {_code(command, 500)}")
-                for process in (b.get("behavior") or {}).get("processes", ()):
-                    if process["memory_written"]:
-                        lines.append(f"  - Wrote into the memory of {_code(process['name'])}")
-                for file in (b.get("behavior") or {}).get("files_written", ()):
-                    lines.append(f"  - Wrote {_code(file['path'], 500)} ({file['size']:,} bytes)")
-                for value in (b.get("behavior") or {}).get("registry_written", ()):
-                    place = value["key"] + chr(92) + value["name"]
-                    lines.append(f"  - Set the registry value {_code(place, 500)} to {_code(value['value'])}")
                 if b.get("model_errors"):
                     lines.append("  - Emulator faults in " + ", ".join(map(_code, list(b["model_errors"])[:32])))
-                if b.get("anti_checks"):
-                    lines.append("  - Anti-env checks bypassed: " + ", ".join(map(_code, b["anti_checks"][:12])))
 
     warnings = [*(report.get("warnings") or ()), *inner_warnings]
     if warnings:

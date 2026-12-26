@@ -6,28 +6,79 @@ import re
 import struct
 import zlib
 
-from unpack_formats import (ARCHIVE_FORMATS, CONTAINER_GUIDANCE, MEI_MAGIC, FormatError, Notes, asar_files, detect_format,
+from unpack_formats import (ARCHIVE_FORMATS, CONTAINER_GUIDANCE, FormatError, Notes, asar_files, detect_format,
                             find_archive, is_asar, pyinstaller_cookie)
 
 
 MAX_WRAPPER_FILES = 512
 MAX_WRAPPER_BYTES = 128 * 1024 * 1024
 MAX_MEMBER_PATH = 200
+MAX_PASSED_OVER = 512 * 1024 * 1024
+MIN_PASSED_OVER = 4096
 DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"{port}{number}" for port in ("COM", "LPT") for number in range(1, 10))}
+
+
+def safe_member_name(name, limit, fallback):
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", name.rstrip(". "))
+    if len(name) > limit:
+        suffix = Path(name).suffix
+        if len(suffix) >= limit:
+            suffix = ""
+        name = name[:limit - len(suffix)].rstrip(". ") + suffix
+    return name or fallback
 
 
 def _safe_relpath(raw_name):
     parts = [p for p in re.split(r"[\\/]+", raw_name) if p and p not in (".", "..")]
-    safe = [re.sub(r"[^A-Za-z0-9._-]", "_", p)[:80].rstrip(".") or "item" for p in parts]
+    safe = [safe_member_name(p, 80, "item") for p in parts]
     safe = [f"_{p}" if p.split(".")[0].upper() in DEVICE_NAMES else p for p in safe]
     return Path(*safe) if safe else Path("item.bin")
+
+
+class MemberBudget:
+    """Keep a bounded set of siblings, giving PE candidates first claim on space."""
+
+    def __init__(self, room, count, passed_over=0):
+        self.room, self.count, self.passed_over = room, count, passed_over
+        self.kept = []
+        self.limit = None
+
+    def add(self, blob, item):
+        """Return the limit that cost a member, if any."""
+        size = len(blob)
+        program = blob[:2] == b"MZ"
+        limit = "file" if len(self.kept) >= self.count else "output byte" if size > self.room else None
+        if limit and program:
+            room = self.room + sum(len(other) for is_program, other, _ in self.kept if not is_program) - size
+            slots = self.count - sum(is_program for is_program, _, _ in self.kept) - 1
+            if room >= 0 and slots >= 0:
+                kept = []
+                for entry in self.kept:
+                    is_program, other, _ = entry
+                    if is_program:
+                        kept.append(entry)
+                    elif slots and len(other) <= room:
+                        kept.append(entry)
+                        room -= len(other)
+                        slots -= 1
+                    else:
+                        self.passed_over += max(len(other), MIN_PASSED_OVER)
+                self.kept, self.room = kept, room + size
+        if size <= self.room and len(self.kept) < self.count:
+            self.kept.append((program, blob, item))
+            self.room -= size
+        else:
+            self.passed_over += max(size, MIN_PASSED_OVER)
+        self.limit = self.limit or limit
+        return limit
 
 
 class Members:
     """Saves what a wrapper contains. A member that cannot be saved costs a warning and never the report."""
 
     def __init__(self, label, folder, warnings, limit, files):
-        self.label, self.folder, self.limit, self.files = label, folder, limit, files
+        self.label, self.folder = label, folder
+        self.budget = MemberBudget(limit, files)
         self.items, self.total, self.used, self.limited, self.lost = [], 0, set(), False, False
         self.notes = Notes(label, warnings)
         self.warn = self.notes.append
@@ -49,14 +100,12 @@ class Members:
             path, number = Path(f"{number:04d}-{base}{suffix}"), number + 1
 
     def add(self, name, blob, declared=None, ended=True, **details):
-        """Save one member. False when nothing more fits.
+        limit = self.budget.add(blob, (name, declared, ended, details))
+        if limit:
+            self.leave_out(f"{self.label} {limit} limit reached. Some members were not extracted.")
+        return self.budget.passed_over <= MAX_PASSED_OVER
 
-        A member that is not as long as declared, or whose stream ended early, is kept and marked as incomplete.
-        """
-        if len(self.items) >= self.files:
-            return self.leave_out(f"{self.label} file limit reached. The remaining members were not extracted.")
-        if self.total + len(blob) > self.limit:
-            return self.leave_out(f"{self.label} output byte limit reached. The remaining members were not extracted.")
+    def _save(self, name, blob, declared, ended, details):
         incomplete = not ended or declared is not None and len(blob) != declared
         path = self._place(name, ".incomplete" if incomplete else "")
         try:
@@ -64,14 +113,13 @@ class Members:
             (self.folder / path).write_bytes(blob)
         except OSError as exc:
             self.skip(f"{self.label} member could not be saved: {exc.strerror}")
-            return True
+            return
         self.total += len(blob)
         if incomplete:
             self.warn(f"{self.label} member is incomplete, {len(blob)} bytes were read and {declared} are declared: {name}")
             details["incomplete"] = True
         self.items.append({"name": name, **details, "path": path.as_posix(), "size": len(blob),
                            "sha256": sha256(blob).hexdigest()})
-        return True
 
     def skip(self, text):
         """Note a member that the archive holds and the output does not."""
@@ -81,13 +129,12 @@ class Members:
     def leave_out(self, text):
         self.limited = True
         self.warn(text)
-        return False
 
-    def outside(self, count):
-        if count:
-            self.skip(f"{self.label} members that lie outside the archive were not extracted: {count}")
-
-    def report(self, kind, **details):
+    def report(self, kind, outside, **details):
+        for _, blob, (name, declared, ended, metadata) in self.budget.kept:
+            self._save(name, blob, declared, ended, metadata)
+        if outside:
+            self.skip(f"{self.label} members that lie outside the archive were not extracted: {outside}")
         self.notes.close()
         return {"format": kind, **details, **({"limit_reached": True} if self.limited else {}),
                 **({"members_lost": True} if self.lost else {}),
@@ -100,13 +147,15 @@ def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MA
         raise FormatError("Not a valid ASAR archive")
     members = Members("ASAR", out_dir, warnings, limit, files)
     outside = 0
-    for name, start, size in asar_files(data, external=members.warn):
+    view = memoryview(data)
+    for name, start, size in asar_files(data, external=members.skip):
         if start is None:
             outside += 1
-        elif not members.add(name, data[start:start + size], size):
+        elif size > limit:
+            members.leave_out(f"Skipped ASAR member over output limit: {name}")
+        elif not members.add(name, view[start:start + size], size):
             break
-    members.outside(outside)
-    return members.report("asar")
+    return members.report("asar", outside)
 
 
 def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MAX_WRAPPER_FILES):
@@ -120,7 +169,6 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
     members = Members("PyInstaller", out_dir, warnings, limit, files)
     cur, outside = archive_start + toc_off, 0
     legacy_key = has_pyz = has_pylib = False
-    saving = True
     while cur < toc_end:
         if cur + 18 > toc_end:
             members.skip("PyInstaller table of contents ends before the last entry header.")
@@ -138,15 +186,14 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
         has_pyz |= tcode == ord("z")
         if pylib and tcode in (ord("b"), ord("n")):
             has_pylib |= raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold() == pylib.casefold()
-        if not saving:
+        if members.budget.passed_over > MAX_PASSED_OVER:
             continue
-        remaining = limit - members.total
         if tcode == ord("o"):
             continue
         if tcode == ord("d"):
             members.warn(f"PyInstaller dependency {raw_name} is stored outside this CArchive.")
             continue
-        if ulen > remaining or not cflag and dlen > remaining:
+        if ulen > limit or not cflag and dlen > limit:
             members.leave_out(f"Skipped PyInstaller member over output limit: {raw_name}")
             continue
         raw_blob = memoryview(data)[archive_start + dpos:archive_start + dpos + dlen]
@@ -154,19 +201,18 @@ def extract_pyinstaller(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, f
         if cflag:
             try:
                 dec = zlib.decompressobj()
-                blob = dec.decompress(raw_blob, remaining + 1)
+                blob = dec.decompress(raw_blob, limit + 1)
             except zlib.error:
                 members.skip(f"Skipped corrupt PyInstaller entry {raw_name}")
                 continue
             ended = dec.eof and not dec.unused_data
         else:
             blob = raw_blob
-        saving = members.add(raw_name, blob, ulen, ended, type=chr(tcode) if 32 <= tcode < 127 else f"{tcode:#x}",
-                             compressed=bool(cflag))
-    members.outside(outside)
+        members.add(raw_name, blob, ulen, ended, type=chr(tcode) if 32 <= tcode < 127 else f"{tcode:#x}",
+                    compressed=bool(cflag))
     if legacy_key and has_pyz:
         members.warn("PyInstaller PYZ is encrypted. Use a compatible PyInstaller PYZ extractor with the key.")
-    return members.report("pyinstaller", python_version=pyver, pylib=pylib, archive_offset=archive_start,
+    return members.report("pyinstaller", outside, python_version=pyver, pylib=pylib, archive_offset=archive_start,
                           archive_size=toc_end + cookie_len - archive_start,
                           **({"python_library_in_archive": has_pylib} if pylib else {}),
                           **({"legacy_pyz_key": True} if legacy_key else {}),

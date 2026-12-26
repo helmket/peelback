@@ -2,7 +2,6 @@
 
 from hashlib import sha256
 from pathlib import Path
-import re
 import shutil
 import struct
 import subprocess
@@ -11,6 +10,7 @@ import zlib
 from unpack_carve import pe_at
 from unpack_formats import FormatError, auto_base64
 from unpack_triage import encoded_managed_resource, is_codepage_table
+from unpack_wrappers import safe_member_name
 
 
 MAX_RESOURCE_OUT = 64 * 1024 * 1024
@@ -34,8 +34,7 @@ def _read_index(blob, off, size):
 
 
 def _sanitize_name(name):
-    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", name.replace("\\", "/").rsplit("/", 1)[-1]).strip(".")
-    return cleaned[:100] or "resource.bin"
+    return safe_member_name(name.replace("\\", "/").rsplit("/", 1)[-1].lstrip("."), 100, "resource.bin")
 
 
 def inspect_dotnet(image, pe, stage=None, warnings=None, limit=MAX_RESOURCE_OUT):

@@ -18,9 +18,10 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from review import serve, worker
+from review import mcp_server, serve, worker
 from tests.test_cli import pe_fixture
 from tests.test_executables import bundle
+from unpack_integrity import assess_report
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ["docker", "compose", "--project-directory", str(ROOT)]
@@ -144,37 +145,11 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(report["format"], "pe")
             self.assertEqual(report["backend_mode"], "unpack-only")
             self.assertIn("integrity.json", archive.namelist())
+            # What only helps to repeat or debug a run stays out of the download.
+            for name in archive.namelist():
+                self.assertNotRegex(name, r"session\.json|scripts\.zip|backend\.log|annotations/|unpacked\.meta")
         self.assertEqual(list(self.jobs.rglob("*.*")), [])
         self.assertEqual(list(self.scratch.iterdir()), [])
-
-    def test_an_oversized_backend_log_does_not_cost_the_report(self):
-        log = "backends/unicorn/backend.log"
-        payload = b"released"
-
-        def fake_cli(command, **kwargs):
-            output = Path(command[-1])
-            path = output / log
-            path.parent.mkdir(parents=True)
-            path.write_bytes(bytes(4096))
-            (output / "report.json").write_text("{}")
-            (output / "payload.bin").write_bytes(payload)
-            index = {"artifacts": [{"path": item, "sha256": sha256((output / item).read_bytes()).hexdigest()}
-                                   for item in (log, "report.json", "payload.bin")]}
-            (output / "integrity.json").write_text(json.dumps(index))
-            return type("Finished", (), {"poll": lambda self: 0, "returncode": 0})()
-
-        with patch.object(worker, "LIMIT", 1024), patch.object(worker.subprocess, "Popen", fake_cli):
-            thread, _ = self.start_worker()
-            status, _, data = self.server.request(b"input")
-            thread.join(30)
-        self.assertEqual(status, 200, data[:200])
-        with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            self.assertEqual(archive.read("payload.bin"), payload)
-            self.assertEqual(archive.read("report.json"), b"{}")
-            self.assertNotIn(log, archive.namelist())
-            index = json.loads(archive.read("integrity.json"))
-            self.assertEqual(index["logs_omitted"], [log])
-            self.assertEqual({item["path"] for item in index["artifacts"]}, {"report.json", "payload.bin"})
 
     def test_an_oversized_result_still_returns_a_report(self):
         def described(name, data):
@@ -226,19 +201,79 @@ class QueueTests(unittest.TestCase):
                                   if name != "integrity.json"})
 
     def test_a_final_program_that_fits_is_sent(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(worker, "LIMIT", 1_000_000):
+        cases = ((700_000, 200_000, ["w" * 100] * 1500), (999_000, 690, []))
+        for primary, secondary, warnings in cases:
+            with self.subTest(primary=primary), tempfile.TemporaryDirectory() as folder:
+                output = Path(folder)
+                (output / "final.exe").write_bytes(bytes(primary))
+                (output / "other.bin").write_bytes(bytes(secondary))
+                (output / "report.json").write_text(json.dumps({
+                    "format": "pe", "final_result": {"path": "final.exe"}, "warnings": warnings}))
+                with self.limited_archive(output, 1_000_000) as bundle:
+                    self.assertEqual(sorted(bundle.namelist()), ["final.exe", "integrity.json", "report.json"])
+                    self.assertLessEqual(sum(item.file_size for item in bundle.infolist()), 1_000_000)
+
+    def limited_archive(self, output, limit):
+        files = {path.relative_to(output).as_posix(): path.stat().st_size for path in output.rglob("*") if path.is_file()}
+        target = io.BytesIO()
+        with patch.object(worker, "LIMIT", limit), zipfile.ZipFile(target, "w") as bundle:
+            worker.limited_result(bundle, output, files, "a.exe")
+        return zipfile.ZipFile(target)
+
+    def test_limited_summaries_and_reports_use_only_retained_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
             output = Path(folder)
-            (output / "final.exe").write_bytes(bytes(700_000))
-            (output / "other.bin").write_bytes(bytes(200_000))
+            nested = output / "pe/0001"
+            nested.mkdir(parents=True)
+            for root in (output, nested):
+                payload = bytes(5000)
+                record = {"path": "rebuilt.exe", "sha256": sha256(payload).hexdigest(), "size": len(payload)}
+                (root / record["path"]).write_bytes(payload)
+                report = {"format": "pe", "rebuilt_pe": record, "warnings": [],
+                          "recovered_sections": [{**record, "file_offset": 0, "section": ".text"}]}
+                if root == output:
+                    (root / "network.json").write_bytes(payload)
+                    report["network"] = {**record, "path": "network.json", "event_count": 1,
+                                         "captured_payload_bytes": 0, "dropped_events": 0}
+                    report["layers"] = [{"id": 1, "parent": None, "name": "inner.exe", "format": "pe", "size": 1,
+                                         "status": "partial", "pe_report": "pe/0001/report.json"}]
+                else:
+                    report["reconstruction_quality"] = {"imports": {"complete": True}}
+                assess_report(root.resolve(), report)
+                (root / "report.json").write_text(json.dumps(report))
+                (root / "summary.md").write_text("Stale summary")
+            with self.limited_archive(output, 4500) as bundle:
+                for path, score in (("", 0), ("pe/0001/", 1)):
+                    report = json.loads(bundle.read(path + "report.json"))
+                    quality = report["reconstruction_quality"]
+                    self.assertFalse(report["rebuilt_pe"]["retained"])
+                    self.assertFalse(report["recovered_sections"][0]["retained"])
+                    self.assertFalse(quality["criteria"]["rebuilt_file_matches"])
+                    self.assertFalse(quality["criteria"]["all_sections_match"])
+                    self.assertEqual(quality["score"], score)
+                    self.assertEqual(report["integrity"]["matched"], 0)
+                    summary = bundle.read(path + "summary.md").decode()
+                    self.assertIn(f"{score} / 5", summary)
+                    self.assertIn("`rebuilt.exe`, not saved", summary)
+                summary = bundle.read("summary.md").decode()
+                self.assertIn("Request log not saved.", summary)
+                self.assertNotIn("[Request log]", summary)
+
+    def test_fallback_bundle_retains_input_identity_and_passes_mcp_integrity(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            source = {"name": "a.exe", "size": 5, "sha256": sha256(b"input").hexdigest()}
             (output / "report.json").write_text(json.dumps({
-                "format": "pe", "final_result": {"path": "final.exe"}, "warnings": ["w" * 100] * 1500}))
-            files = {path.name: path.stat().st_size for path in output.iterdir()}
-            target = io.BytesIO()
-            with zipfile.ZipFile(target, "w") as bundle:
-                worker.limited_result(bundle, output, files, "a.exe")
-            with zipfile.ZipFile(target) as bundle:
-                self.assertEqual(sorted(bundle.namelist()), ["final.exe", "integrity.json", "report.json"])
-                self.assertLessEqual(sum(item.file_size for item in bundle.infolist()), 1_000_000)
+                "format": "pe", "input": {**source, "path": "local/input"}, "warnings": ["w" * 600]}))
+            with self.limited_archive(output, 500) as bundle:
+                self.assertEqual(sorted(bundle.namelist()), ["integrity.json", "report.json"])
+                self.assertLessEqual(sum(item.file_size for item in bundle.infolist()), 500)
+                (output / "report.json").write_bytes(bundle.read("report.json"))
+                (output / "integrity.json").write_bytes(bundle.read("integrity.json"))
+            report = json.loads((output / "report.json").read_text())
+            self.assertEqual(report["input"], source)
+            self.assertTrue(report["transport_limited"])
+            self.assertEqual(mcp_server._integrity(output, mcp_server._files(output)), [])
 
     def test_a_path_is_marked_from_the_folder_it_starts_from(self):
         report = {"backends": [{"backend": "unicorn", "dumped_payloads": [{"path": "dumped/a.bin"}],

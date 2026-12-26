@@ -13,7 +13,8 @@ import re
 from subprocess import list2cmdline
 
 from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, MAX_SHELLS, POWERSHELL_RUNS, PS_HERE, PS_REGISTRY, PS_START, PS_TOKEN
-from unpack_start import RUNNERS, SHELLS, _ps_parameters, _ps_quote, _ps_start, _ps_value, _stem, ps_task_options
+from unpack_start import POWERSHELL_VALUES, RUNNERS, SHELLS, ps_task_options
+from unpack_start import _ps_parameters, _ps_quote, _ps_start, _ps_value, _stem
 from unpack_start import cmd_head, shell_path, split_command_line, start_target
 
 MAX_SCRIPT = 256 * 1024
@@ -1803,8 +1804,10 @@ class _Shell:
                                                              else "$unknown" if value is None else str(value))
                                        for key, value in table.items())
                     end, reader.at = name.end(), start + 2
-            elif (token[0] in "'\"$[" or token.startswith(("@'", '@"'))
-                  or token == "(" and not re.match(r"[\w)\]]", before) or arrays and token == "@"
+                elif arrays and isinstance(table, list) and table and all(isinstance(item, str) for item in table):
+                    written, end, reader.at = " ".join(map(_ps_quote, table)), name.end(), start + 2
+            if written is None and (token[0] in "'\"$[" or token.startswith(("@'", '@"'))
+                  or token == "(" and not re.match(r"[\w)\]@]", before) or arrays and token == "@"
                   or token.casefold() == "-join") and (
                     not re.match(r"[\w\\]", before)):
                 reader.depth = 0
@@ -1856,6 +1859,22 @@ class _Shell:
         if method == "shellexecute" and len(values) > 2 and values[2] != "":
             folder = shell_path(values[2], folder) if isinstance(values[2], str) else None
         return command, guard, folder
+
+    def ps_launched(self, statement):
+        """A statement that starts a program, with its lists written out."""
+        text = self.ps_literals(statement, arrays=True).removeprefix("&").removeprefix(". ").lstrip()
+        if text.startswith("'") and (token := PS_TOKEN.match(text)):
+            text = '"' + _ps_value(token[0]) + '"' + text[token.end():]
+        return text
+
+    def ps_started(self, command, line, doubtful, folder):
+        """Follow a command. A launcher whose target stayed an expression is reported as not followed."""
+        told = False
+        for step in self.ps_run(command, doubtful, folder):
+            told = told or step[0].startswith("$")
+            yield step
+        if not told and _unread_target(line):
+            yield _unknown_start(line), True, folder
 
     def ps_run(self, command, doubtful, folder):
         """A program that PowerShell starts, also through the shells that it starts it in."""
@@ -2010,6 +2029,10 @@ class _Shell:
                     old = names.get(key)
                     size = len(old) + len(value) if isinstance(old, str) and isinstance(value, str) else 0
                     value = old + value if size and size <= MAX_SCRIPT and self.world.spend(size) else None
+                    if isinstance(old, list) and self.world.within(len(old) < MAX_MENTIONS):
+                        more = self.ps_assigned(assignment[3])
+                        more = more if isinstance(more, list) else [more]
+                        value = None if None in more else old + more
                 fields = self.owners.get(key, ())
                 for name in fields:
                     if isinstance(names, ChainMap):
@@ -2216,7 +2239,7 @@ class _Shell:
             if file_call := PS_FILE_METHOD.match(part):
                 self.ps_file(file_call, part, guard)
                 continue
-            part = self.ps_literals(part)
+            statement, part = part, self.ps_literals(part)
             previous = "? " + piped.partition(" ")[2] if word in ("where-object", "where", "select-object", "select") and piped else part
             call = self.ps_call(part, guard)
             if call:
@@ -2251,14 +2274,17 @@ class _Shell:
             if not program:
                 continue
             if PS_START.match(part):
+                part = self.ps_launched(statement)
                 target, folder = _ps_start(part)
                 if target and re.match(r"[$@(]", split_command_line(target)[0]):
                     yield _unknown_start(target), True, self.cwd
                     continue
                 if target and _stem(split_command_line(target)[0]) in MODELED_TOOLS:
                     current = shell_path(folder, self.cwd) if folder else self.cwd
-                    yield from self.ps_run(target, guard or current is None, current)
+                    yield from self.ps_started(target, target, guard or current is None, current)
                     continue
+                if target and _unread_target(target):
+                    yield _unknown_start(target), True, self.cwd
             elif re.match(r"[$@(]", program) or PS_UNKNOWN_TARGET.match(part):
                 yield _unknown_start(part), True, self.cwd
                 continue
@@ -2267,7 +2293,11 @@ class _Shell:
                     or _stem(program) in (RUNNERS | SHELLS | {"reg", "certutil"}) - {"call", "sc"}):
                 if piped:
                     self.world.unknown_command(part, self.cwd, piped)
-                yield from self.ps_run(part, guard, self.cwd)
+                if PS_START.match(part):
+                    yield from self.ps_run(part, guard, self.cwd)
+                else:
+                    line = _ps_native(self.ps_launched(statement))
+                    yield from self.ps_started(line, line, guard, self.cwd)
             else:
                 self.world.unknown_command(part, self.cwd, piped)
                 yield "powershell " + part, guard, self.cwd
@@ -2277,6 +2307,69 @@ class _Shell:
                     with self.ps_scope(True), self.world.forecasting(True):
                         yield from self.powershell(body, True, 1)
         return leaving
+
+
+def _launcher(line):
+    """The program of a command that runs what its arguments name, and where those begin. None for another program."""
+    head = re.match(r'\s*(?:"[^"]*"|\S+)', line)
+    return head if head and _stem(head[0].strip()) in RUNNERS | SHELLS else None
+
+
+def _unread_target(line):
+    """Whether what a launcher runs stayed an expression: its first argument that is no option."""
+    head = _launcher(line)
+    if not head:
+        return False
+    rest = POWERSHELL_VALUES.sub("", line[head.end():])
+    target = next((word for word in rest.split() if word[0] not in "/-"), "")
+    return bool(re.match(r"""["']?(?:\$[\w({:]|@[\w({]|\()""", target))
+
+
+def _ps_native(line):
+    """The command line that PowerShell gives a program: each item of a list is an argument, without single quotes."""
+    head = re.match(r'\s*(?:"[^"]*"|\S+)', line)
+    if not head:
+        return line
+
+    def words(match):
+        items = PS_TOKEN.findall(match[0])
+        # The sample gets its own arguments as they are written.
+        if len(items) == 1 and not (items[0].startswith("'") and _launcher(line)):
+            return match[0]
+        return " ".join(f'"{value}"' if (not value or " " in value) and '"' not in value else value
+                        for value in map(_ps_value, items))
+
+    quoted = r"""(?:'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*")"""
+    arguments = rf"""(?<!\S){quoted}(?:\s*,\s*{quoted})*(?!\S)|"(?:\x60.|[^"\x60])*\""""
+    return line[:head.end()] + re.sub(arguments, words, line[head.end():])
+
+
+def _forfiles_runs(command, args, world, cwd):
+    """The command of FORFILES for each file that the model has, with the folder in which it runs."""
+    given = {flag.casefold(): value for flag, value in zip(args, args[1:]) if flag.casefold() in ("/p", "/m")}
+    folder = shell_path(world.expand(given.get("/p", ".")), cwd or None)
+    mask = given.get("/m", "*")
+    variable = r"(?i)@(file|fname|ext|path)\b"
+    paths = None
+    if folder and re.search(variable, command):
+        if any(arg.casefold() == "/s" for arg in args):
+            paths = [path for path, directory in world.tree(folder) if not directory
+                     and (mask in ("*", "*.*") or fnmatchcase(ntpath.basename(path).casefold(), mask.casefold()))]
+        else:
+            paths = world.glob(ntpath.join(folder, mask))
+    if not paths:
+        return ((command, cwd),)  # As it stands, which is reported where it cannot be followed.
+
+    def run(path):
+        path = path.strip('"')
+        name = ntpath.basename(path)
+        stem, extension = ntpath.splitext(name)
+        values = {"file": name, "fname": stem, "ext": extension[1:], "path": path}
+        # FORFILES puts each value in quotes.
+        line = re.sub(variable, lambda match: f'"{values[match[1].casefold()]}"', command)
+        return line.replace('"."', "."), ntpath.dirname(path)  # "name"."ext" is one word to CMD.
+
+    return tuple(map(run, world.limit(paths, MAX_MENTIONS)))
 
 
 def _powershell_code(line):
@@ -2323,7 +2416,9 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         yield _unknown_start(command), True, cwd
         return
     inner, folder = start_target(command)
-    if inner != command and _stem(split_command_line(inner)[0]) in MODELED_TOOLS:
+    # PowerShell's own reader expands the lists and variables that the short way leaves as they are.
+    if inner != command and _stem(split_command_line(inner)[0]) in MODELED_TOOLS and not (
+            POWERSHELL_RUNS.match(command) and _unread_target(inner)):
         current = shell_path(folder, cwd) if folder else cwd
         if current and folder and world.state(current, world.directory(current), directory=True) is not True:
             current = None
@@ -2357,7 +2452,7 @@ def _command_contexts(command, world, cwd, depth, doubtful):
             if target.casefold().endswith(".ps1"):
                 yield "powershell -File " + code, doubtful, cwd
             elif "$" in target or "%" in target:
-                yield "powershell -File " + code, True, cwd
+                yield _unknown_start(command), True, cwd
         elif code == "-":
             yield _unknown_start(command), True, cwd  # The code comes from another program.
         else:
@@ -2380,7 +2475,9 @@ def _command_contexts(command, world, cwd, depth, doubtful):
             target = ""
         if target:
             remote = any(option.startswith("/node:") for option in options)
-            yield from command_contexts(target, world, cwd, depth + 1, doubtful or remote or tool == "forfiles")
+            runs = _forfiles_runs(target, args, world, cwd) if tool == "forfiles" else ((target, cwd),)
+            for line, folder in runs:
+                yield from command_contexts(line, world, folder, depth + 1, doubtful or remote or tool == "forfiles")
         elif created:
             yield _unknown_start(command), True, cwd
         return

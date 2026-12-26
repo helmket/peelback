@@ -511,6 +511,19 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual(box.nt_CreateMutant((out, 0, counted, 1)), 0x40000000)
                 self.assertEqual(box.nt_ReleaseMutant((box._rp(out), 0)), 0)
                 self.assertIsNone(held["owner"])
+                self.assertEqual(box.nt_OpenSection((out, 0, counted)), 0xC0000024)
+                self.assertEqual(box.nt_ResetEvent((box._rp(out), 0)), 0xC0000024)
+
+    def test_a_native_semaphore_keeps_its_maximum(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                out = box._heap(8)
+                self.assertEqual([box.nt_CreateSemaphore((out, 0, 0, *counts)) for counts in ((2, 1), (0, 0), (1, 2))],
+                                 [0xC000000D, 0xC000000D, 0])
+                handle = box._rp(out)
+                self.assertEqual([box.nt_ReleaseSemaphore((handle, count, 0)) for count in (0, 1, 1)], [0xC000000D, 0, 0xC0000047])
+                self.assertEqual(box.objects[handle]["count"], 2)
+                self.assertEqual(box.nt_ReleaseSemaphore((0x7777, 1, 0)), 0xC0000008)
 
     def test_a_wait_goes_on_only_when_an_unknown_signal_could_end_it(self):
         for wide, box in _boxes():

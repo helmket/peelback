@@ -140,7 +140,7 @@ li { margin-block:4px }
 .file-actions { gap:16px }
 .result-file { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin-top:24px }
 .result-file span { color:var(--muted); font-size:14px }
-.outcome .output { margin:12px 0 24px }
+.outcome .output { margin:16px 0 0 }
 .output .link { margin-inline:8px }
 .outcome > details { border-top:1px solid var(--border); margin:0; padding-block:8px }
 .outcome > details:last-child { padding-bottom:0 }
@@ -165,16 +165,49 @@ li { margin-block:4px }
   #previewBody { padding:8px; font-size:12px }
   #paging button { padding-inline:8px }
 }
-#reportReader { flex:1; overflow:auto; overflow-wrap:anywhere; margin-top:12px; border-top:1px solid var(--border); padding-right:8px }
-#reportReader h3 { font-size:19px }
-#reportReader p { margin-bottom:8px; max-width:72ch }
-#reportReader dl { display:grid; grid-template-columns:minmax(140px,1fr) 3fr; gap:8px 16px; padding-block:16px; border-block:1px solid var(--border) }
-#reportReader dt { color:var(--muted) }
-#reportReader dd { margin:0; font-weight:550 }
-@media(max-width:540px) {
-  #reportReader dl { grid-template-columns:1fr; gap:0 }
-  #reportReader dt:not(:first-child) { margin-top:12px }
-  #reportReader dt { font-size:13px }
+.facts { display:grid; grid-template-columns:minmax(140px,1fr) 3fr; gap:8px 16px; margin:16px 0 0; padding-top:16px; border-top:1px solid var(--border) }
+.facts dt { color:var(--muted); grid-column:1 }
+.facts dd { margin:0; grid-column:2; overflow-wrap:anywhere }
+.facts .printed { font:13px/1.6 var(--mono); white-space:pre-wrap; max-height:240px; overflow:auto }
+.panel > p { max-width:72ch }
+.abilities { margin-block:16px }
+.ability { margin:0; border-top:1px solid var(--border) }
+.ability > summary {
+  display:grid; grid-template-columns:minmax(200px,1fr) 2fr 48px; gap:4px 16px; align-items:center;
+  padding-block:12px; color:var(--ink); list-style:none;
+}
+.ability > summary::-webkit-details-marker { display:none }
+.ability > summary:hover { background:#f6f8fc; text-decoration:none }
+.ability > summary:hover .area { text-decoration:underline; text-underline-offset:3px }
+.ability .track { height:16px }
+.ability .fill { display:block; height:100%; min-width:4px; border-radius:0 4px 4px 0; background:#1f5fc4 }
+.ability .count { text-align:right; font-variant-numeric:tabular-nums }
+.ability .can { grid-column:1 / -1; font-weight:400; color:var(--muted); max-width:90ch }
+.ability > p { margin:8px 0 16px; font:13px/1.6 var(--mono); max-width:none }
+.makeup p { margin:16px 0 8px; color:var(--ink) }
+.stack { display:flex; gap:2px; height:24px }
+.stack span { flex:1 1 0; min-width:3px; border-radius:4px }
+.part-0 { background:#1f5fc4 }
+.part-1 { background:#d9591a }
+.part-2 { background:#0b9c86 }
+.part-3 { background:#c48a00 }
+.part-4 { background:#b4467a }
+.key { display:flex; align-items:baseline; gap:8px }
+.swatch { flex:none; width:12px; height:12px; border-radius:2px }
+@media(max-width:720px) {
+  .facts { grid-template-columns:1fr; gap:4px }
+  .facts dt,.facts dd { grid-column:1 }
+  .facts dt:not(:first-child) { margin-top:12px }
+  .ability > summary { grid-template-columns:1fr auto }
+  .ability .area { grid-area:1 / 1 }
+  .ability .count { grid-area:1 / 2 }
+  .ability .track { grid-area:2 / 1 / 3 / -1; height:12px }
+  table.parts { display:table }
+  .parts thead { position:static; width:auto; height:auto; clip-path:none }
+  .parts tbody { display:table-row-group }
+  .parts tr { display:table-row }
+  .parts :is(th,td) { display:table-cell; padding:8px 8px 8px 0; white-space:normal; overflow-wrap:normal; border-bottom:1px solid var(--border) }
+  .parts td::before { display:none }
 }
 .file-name .folder { display:block; font-size:13px; line-height:1.4; color:var(--muted); overflow-wrap:break-word }
 .file-name strong { display:block; font-weight:600; overflow-wrap:break-word }
@@ -201,6 +234,7 @@ th { white-space:nowrap }
   .files td:has(> .single) { display:none }
   .unit { display:inline }
 }
+.scroll:has(> .layers) { max-height:none }
 .layers td:first-child { width:55% }
 .layers td:last-child { white-space:nowrap }
 .layer-name { padding-left:calc(var(--depth) * 20px) }

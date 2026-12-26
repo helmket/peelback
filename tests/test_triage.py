@@ -14,7 +14,7 @@ from unpack import PE, Region, gzip_resources, pe_candidates
 from unpack_carve import load_image, pe_at
 from unpack_decode import MAX_SCAN, Budget, find_encoded
 from unpack_triage import (clean_urls, compute_imphash, encoded_managed_resource, exports_to_run, extract_iocs, fingerprint_pe,
-                           loader_signs, packer_evidence, parse_pe_imports, parse_pe_resources, rich_tool, tag_capabilities)
+                           loader_signs, packer_evidence, parse_pe_imports, parse_pe_resources, rich_tool)
 
 
 class UrlCleanupTests(unittest.TestCase):
@@ -99,7 +99,6 @@ class StaticPartsTests(unittest.TestCase):
         self.assertEqual(imports["kernel32.dll"], ["Sleep"])
         expected = "ws2_32.wsastartup,ws2_32.connect," + "kernel32.sleep," * 3 + "comctl32.ord17"
         self.assertEqual(compute_imphash(imports), hashlib.md5(expected.encode()).hexdigest())
-        self.assertEqual(tag_capabilities(imports)[0]["apis"], ["WS2_32.dll!WSAStartup", "WS2_32.dll!connect"])
 
     def test_the_limit_for_imports_counts_entries_without_a_name(self):
         # 1,024 descriptors that share 8,192 entries without a name.

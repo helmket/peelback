@@ -292,14 +292,6 @@ def recover_run(box, execute, destination, started, deadline=None):
             message = "Unicorn x86 emulation did not reach an OEP or dump a stage-2 payload"
         raise NothingUnpacked(message, details)
 
-    meta = (f"arch={details['arch']}\nbase={box.base:#x}\nsize_of_image={box.size:#x}\nentry_rva={pe.entry_rva:#x}\n"
-            f"oep_rva={'none' if oep_rva is None else hex(oep_rva)}\noep_reason={box.oep_reason}\n"
-            f"elapsed_sec={time.monotonic() - started:.2f}\napi_calls={box.api_calls}\n"
-            f"rebuilt_iat_entries={iat['entries']}\ndumped_payloads={len(dumped)}\n")
-    if wide:
-        meta += (f"veh_dispatches={box.veh_dispatches}\nveh_handlers={','.join(map(hex, handlers))}\n"
-                 f"anti_checks={','.join(box.anti_checks)}\n")
-    attempt(save, "unpacked.meta", meta.encode("ascii", "replace"))
     attempt(save_log)
     details.update(oep_reason=box.oep_reason, rebuilt_iat_entries=iat["entries"], rebuilt_iat_dlls=iat["dlls"],
                    resolved_redirects=iat.get("redirected"), import_source=iat.get("source"), dumped_payloads=dumped)

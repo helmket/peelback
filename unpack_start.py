@@ -118,17 +118,24 @@ def _ps_start(text):
     head = PS_START.match(text)
     if not head:
         return None
-    switches = ("wait", "nonewwindow", "passthru", "usenewenvironment")
+    switches = ("wait", "nonewwindow", "passthru", "usenewenvironment", "loaduserprofile")
     parameters = ("filepath", "argumentlist", "workingdirectory", "verb", "windowstyle", "credential", "environment",
                   "redirectstandardinput", "redirectstandardoutput", "redirectstandarderror")
-    positional, values, enabled, unknown = _ps_parameters(text[head.end():], parameters, switches)
+    aliases = (("args", "argumentlist"), ("path", "filepath"), ("pspath", "filepath"), ("runas", "credential"),
+               ("lup", "loaduserprofile"), ("nnw", "nonewwindow"), ("rse", "redirectstandarderror"),
+               ("rsi", "redirectstandardinput"), ("rso", "redirectstandardoutput"))
+    positional, values, enabled, unknown = _ps_parameters(text[head.end():], parameters, switches, aliases, arrays=True)
     if "whatif" in enabled:
         return "", ""
     if unknown:
         return text, "$unknown"
     target = values.get("filepath") or (positional.pop(0) if positional else "$unknown")
-    args = " ".join(filter(None, (values.get("argumentlist"), *positional)))
-    return f'"{target}"' + (" " + args if args else ""), values.get("workingdirectory", "")
+    folder = values.get("workingdirectory", "")
+    # A list of arguments is joined with spaces. A list where one name belongs cannot be read.
+    args = " ".join(" ".join(value) if isinstance(value, tuple) else value
+                    for value in (values.get("argumentlist"), *positional) if value)
+    target, folder = ("$unknown" if isinstance(value, tuple) else value for value in (target, folder))
+    return f'"{target}"' + (" " + args if args else ""), folder
 
 
 def split_command_line(text):

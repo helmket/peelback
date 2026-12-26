@@ -48,6 +48,32 @@ def _context(rip, rsp):
     return ctx
 
 
+@_skip_without_unicorn
+class GuestMemoryTests(unittest.TestCase):
+    def test_a_made_up_length_never_reaches_the_emulator(self):
+        from unicorn import Uc, UcError, UC_MODE_32, UC_MODE_64
+        from unittest import mock
+        for mode in (UC_MODE_32, UC_MODE_64):
+            sizes = []
+            read = Uc.mem_read
+
+            def counted(mu, address, size, read=read, sizes=sizes):
+                sizes.append(size)
+                return read(mu, address, size)
+
+            with mock.patch.object(Uc, "mem_read", counted):
+                mu = unpack_unicorn.unpack_unicorn_ext.new_guest(mode)
+                mu.mem_map(0x400000, 0x200000)
+                mu.mem_map(0x600000, 0x100000)
+                mu.mem_write(0x5FFFFF, b"ab")
+                self.assertEqual(len(mu.mem_read(0x400000, 0x300000)), 0x300000)
+                self.assertEqual(bytes(mu.mem_read(0x5FFFFF, 2)), b"ab")
+                for size in (0x300001, 0x7FFFFFFF, 0xFFFFFFFE):
+                    with self.assertRaises(UcError):
+                        mu.mem_read(0x400000, size)
+            self.assertEqual(sizes, [0x300000, 2])
+
+
 class X64UnwindTests(unittest.TestCase):
     @_skip_without_unicorn
     def test_unwind_from_body_restores_caller_and_reports_handler(self):

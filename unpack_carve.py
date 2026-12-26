@@ -439,7 +439,14 @@ def changes_since_loading(file, image, *, ignore_bss=False):
     return _file_changes(file, image, allow_drift=True, ignore_bss=ignore_bss)
 
 
-def _file_changes(one, other, *, allow_drift, ignore_bss=False):
+def runs_the_same(program, rebuilt):
+    """Whether a program that was unpacked again only came out with other data, so that a third run would repeat the second."""
+    identity = image_identity(program)
+    return identity is not None and identity == image_identity(rebuilt) and (
+        _file_changes(program, rebuilt, allow_drift=True, mixed=True) is not None)
+
+
+def _file_changes(one, other, *, allow_drift, ignore_bss=False, mixed=False):
     first, second = (_headers(data, 0) for data in (one, other))
     magic, entry = struct.unpack_from("<H14xI", one, first["optional"])
     if (magic, entry) != struct.unpack_from("<H14xI", other, second["optional"]):
@@ -463,7 +470,8 @@ def _file_changes(one, other, *, allow_drift, ignore_bss=False):
         if flags != other_flags:
             return None
         end = min(rva + max(virtual, size, second_size), len(before))
-        drift = allow_drift and _data_can_drift(flags, rva, end, entry)
+        drift = allow_drift and (_data_can_drift(flags, rva, end, entry) or
+                                 mixed and flags & 0x80000000 and not rva <= entry < end)
         if ignore_bss and drift and flags & 0xE0 == 0x80 and not (raw and size):
             continue
         changed = _changed_bytes(before[rva:end], after[rva:end])

@@ -54,11 +54,13 @@ The emulator models a Windows 10 22H2 (build 19045) process for x64 and x86 bina
 
 Peelback analyzes everything it finds inside a file again, up to six levels deep. The results list each layer, where it was found and what came out of it. The innermost program is offered first. A loader can release several programs. Peelback then follows the one the loader started, and says so when it saw none of them start or when a size limit left the more likely one out.
 
+The results start with the program itself: what it says it is, what it did in the emulator, what its Windows functions let it do, and how much of the file is code, data or compressed content. `summary.md` holds the same description as text. A linked function shows what a program can do. It does not prove that the program does it.
+
 Results that reach an original entry point include a rebuilt executable or DLL, with any data that was appended to the packed file. Incomplete runs can still offer a partial executable, a memory image or a section map. The report explains which one you got and why. It also says so when the sections are back but the original entry point was not found.
 
 ## Verification
 
-Each result includes `report.json`, `summary.md` and `integrity.json`, which lists the size and SHA-256 hash of every file. The web app checks downloads against that index. A five-point evidence score shows how much of a rebuild is backed by evidence: a matching rebuilt file, matching sections with none missing, complete imports, a relocation test and a Windows load test. Missing evidence earns zero. The score does not prove that a file runs.
+Each result includes `report.json`, `summary.md` and `integrity.json`, which lists the size and SHA-256 hash of every file. Command line runs add `session.json` for `--replay`, the emulator logs, and scripts that carry the findings into IDA and Ghidra. `--results-only` leaves those out, as the web app does. The web app checks downloads against that index. A five-point evidence score shows how much of a rebuild is backed by evidence: a matching rebuilt file, matching sections with none missing, complete imports, a relocation test and a Windows load test. Missing evidence earns zero. The score does not prove that a file runs.
 
 `packer_candidates` lists each family match with its markers and confidence. These labels are heuristics. `status` and the recovered records describe what was actually extracted.
 
@@ -86,7 +88,7 @@ Other MCP clients can use this JSON entry.
 
 | Tool | Use |
 | --- | --- |
-| `unpack_file` | Upload one file up to 128 MiB, verify the saved files, and return a summary. |
+| `unpack_file` | Upload one file up to 128 MiB, verify the saved files, and return a summary of what the program is, did and can do. |
 | `read_report` | List verified report sections or read one section in pages. Pass `layer` to open a nested report. |
 | `list_files` | List result files with current sizes, SHA-256 hashes and integrity results. |
 | `read_file` | Read a result file as text, hex, or strings. Pages default to 4 KiB. |

@@ -128,60 +128,103 @@ def compact(value):
     return json.dumps(value, separators=(",", ":")).encode()
 
 
-def limited_reports(output, files, kept, nested):
+def limited_reports(output, files, kept, nested, digests=None, fallback=None):
     """The reports for a result with only the kept files, by path, and the size of everything together."""
+    from unpack_integrity import file_digest, references
+
+    digests = digests if digests is not None else {}
     left_out = files.keys() - {*kept, "report.json", "integrity.json"}
     docs = {}
     for relative in ["report.json", *(path for path in kept if path in nested)]:
+        if fallback is not None:
+            docs[relative] = fallback
+            continue
+        base = relative[:relative.rfind("/") + 1]
         report = json.loads((output / relative).read_text(encoding="utf-8"))
-        mark_left_out(report, relative[:relative.rfind("/") + 1], left_out)
+        mark_left_out(report, base, left_out)
+        if "integrity" in report:
+            report["integrity"]["matched"] = sum(1 for _ in references(report))
+        quality = report.get("reconstruction_quality") or {}
+        if criteria := quality.get("criteria"):
+            if (report.get("rebuilt_pe") or {}).get("retained") is False:
+                criteria["rebuilt_file_matches"] = False
+            if any(section.get("retained") is False for section in report.get("recovered_sections", ())):
+                criteria["all_sections_match"] = False
+            quality["score"] = sum(criteria.values())
         if relative == "report.json":
             report["transport_limited"] = True
             report["warnings"] = [f"Worker output limit: {len(left_out)} files were left out.", *(report.get("warnings") or [])]
         docs[relative] = report
     reports = {relative: compact(report) for relative, report in docs.items()}
-    if "summary.md" in kept:
-        reports["summary.md"] = render_summary_markdown(docs["report.json"], docs.get).encode("utf-8", "backslashreplace")
+    for relative, report in docs.items():
+        base = relative[:relative.rfind("/") + 1]
+        summary = base + "summary.md"
+        if summary in kept:
+            reports[summary] = render_summary_markdown(report, lambda path: docs[base + path]).encode(
+                "utf-8", "backslashreplace")
     index = {"format": "integrity-v1", "input": {"name": "Output folder"}, "artifacts": []}
     for relative in sorted({*kept, "report.json"}):
         if relative in reports:
-            size, digest = len(reports[relative]), sha256(reports[relative])
+            size, digest = len(reports[relative]), sha256(reports[relative]).hexdigest()
         else:
-            size, digest = files[relative], sha256()
-            with (output / relative).open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-        index["artifacts"].append({"path": relative, "size": size, "sha256": digest.hexdigest()})
+            if relative not in digests:
+                digests[relative] = file_digest(output / relative)
+            size, digest = files[relative], digests[relative]
+        index["artifacts"].append({"path": relative, "size": size, "sha256": digest})
     reports["integrity.json"] = compact(index)
     return reports, sum(item["size"] for item in index["artifacts"]) + len(reports["integrity.json"])
 
 
 def limited_result(bundle, output, files, input_name):
-    """Send the reports as they are and the files that fit, the primary results first."""
+    """Send marked reports and the files that fit, the primary results first."""
     doc = json.loads((output / "report.json").read_text(encoding="utf-8"))
     layers = doc.get("layers") or []
     primary = [(doc.get(key) or {}).get("path")
                for key in ("final_result", "rebuilt_pe", "analysis_image", "section_map", "extraction")]
-    nested = [layer.get("pe_report") for layer in layers]
+    nested = dict.fromkeys(layer["pe_report"] for layer in layers if layer.get("pe_report"))
+    summaries = {path[:-len("report.json")] + "summary.md": path for path in nested}
     wanted = [path for path in dict.fromkeys(
         [*primary, *nested, "summary.md", *(layer.get("path") for layer in layers), *sorted(files)])
         if path in files and path not in ("report.json", "integrity.json")]
+    digests, required, required_size = {}, [], 0
+    # Reserve primary files against measured report and index sizes before spending space on other files.
+    for relative in dict.fromkeys(primary):
+        if relative in wanted and len(required) + 2 < MAX_FILES and required_size + files[relative] <= LIMIT:
+            _, size = limited_reports(output, files, [*required, relative], nested, digests)
+            if size <= LIMIT:
+                required.append(relative)
+                required_size += files[relative]
     room = LIMIT - len(compact(doc))
+    kept, total = dict.fromkeys(required), required_size
+    for relative in wanted:
+        if relative in primary or len(kept) + 2 >= MAX_FILES:
+            continue
+        if relative in summaries and summaries[relative] not in kept:
+            continue
+        if total + files[relative] <= room:
+            kept[relative] = None
+            total += files[relative]
+
     while True:
-        kept, total = [], 0
-        for relative in wanted:
-            if len(kept) + 2 < MAX_FILES and total + files[relative] <= room:
-                kept.append(relative)
-                total += files[relative]
-        reports, size = limited_reports(output, files, kept, nested)
+        reports, size = limited_reports(output, files, kept, nested, digests)
         if size <= LIMIT:
             break
-        if room <= 0:
-            kept, reports = [], {"report.json": compact({
-                "format": doc.get("format", "unknown"), "input": {"name": input_name}, "status": "partial", "transport_limited": True,
-                "warnings": ["Worker output limit: all artifacts and the full analysis report were left out."]})}
+        if len(kept) == len(required):
+            kept.clear()
+            source = {key: value for key, value in (doc.get("input") or {}).items() if key in ("size", "sha256")}
+            fallback = {"format": doc.get("format", "unknown"), "input": {"name": input_name, **source},
+                        "status": "partial", "transport_limited": True,
+                        "warnings": ["Worker output limit: full report and all artifacts omitted."]}
+            reports, size = limited_reports(output, files, kept, nested, digests, fallback)
+            if size > LIMIT:
+                del fallback["input"]["name"]
+                reports, _ = limited_reports(output, files, kept, nested, digests, fallback)
             break
-        room -= max(size - LIMIT, LIMIT >> 10)  # The index and the marks take room too.
+        entries = json.loads(reports["integrity.json"])["artifacts"]
+        costs = {item["path"]: item["size"] + len(compact(item)) + 1 for item in entries}
+        while len(kept) > len(required) and size > LIMIT:
+            relative, _ = kept.popitem()
+            size -= costs[relative]
     for relative, data in reports.items():
         bundle.writestr(relative, data)
     for relative in sorted(set(kept) - reports.keys()):
@@ -205,7 +248,7 @@ def analyze(jobs, job_id, claimed, root):
     output = root / "result"
     cli = Path(__file__).resolve().parent.parent / "unpack.py"
     command = [sys.executable, "-E", "-B", str(cli), str(source),
-               "--unpack-only", "--recursive", "--backend-timeout", "45", "--time-limit", str(ANALYSIS_TIME),
+               "--unpack-only", "--recursive", "--results-only", "--backend-timeout", "45", "--time-limit", str(ANALYSIS_TIME),
                "--max-output", "110", "-o", str(output)]
     env = {"PEELBACK_WORKER": "1", "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(root)}
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -223,41 +266,19 @@ def analyze(jobs, job_id, claimed, root):
         time.sleep(0.1)
     if process.returncode not in (0, 1) or not (output / "report.json").is_file():
         return INVALID, None
-    files, logs = {}, []
+    files = {}
     for path in output.rglob("*"):
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             return INVALID, None
         if path.is_file():
-            relative = path.relative_to(output).as_posix()
-            size = path.stat().st_size
-            if path.name == "backend.log" and "backends" in Path(relative).parts[:-1]:
-                logs.append((relative, size))
-            else:
-                files[relative] = size
+            files[path.relative_to(output).as_posix()] = path.stat().st_size
     archive = jobs / "done" / f"{job_id}.zip.part"
-    total = sum(files.values())
-    if total > LIMIT or len(files) > MAX_FILES:
-        with ZipFile(archive, "w") as bundle:
-            limited_result(bundle, output, files, name)
-        return 0, archive
-    files = list(files)
-    omitted = set()
-    for relative, size in sorted(logs):
-        if total + size <= LIMIT and len(files) < MAX_FILES:
-            files.append(relative)
-            total += size
-        else:
-            omitted.add(relative)
     with ZipFile(archive, "w") as bundle:
-        for relative in sorted(files):
-            path = output / relative
-            if omitted and relative == "integrity.json":
-                index = json.loads(path.read_text(encoding="utf-8"))
-                index["artifacts"] = [item for item in index["artifacts"] if item["path"] not in omitted]
-                index["logs_omitted"] = sorted(omitted)
-                bundle.writestr(relative, json.dumps(index, separators=(",", ":")))
-            else:
-                bundle.write(path, relative)
+        if sum(files.values()) > LIMIT or len(files) > MAX_FILES:
+            limited_result(bundle, output, files, name)
+        else:
+            for relative in sorted(files):
+                bundle.write(output / relative, relative)
     return 0, archive
 
 

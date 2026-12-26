@@ -10,7 +10,6 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
 
 import unpack
 import unpack_integrity
@@ -50,15 +49,12 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn(sha256(secret.read_bytes()).hexdigest().encode(), saved)
         session = json.loads(saved)
         self.assertEqual(session["options"]["xor_key"], [42, 43])
-        with ZipFile(self.first / "scripts.zip") as archive:
-            self.assertIn("unpack.py", archive.namelist())
-            self.assertNotIn(self.input.name, archive.namelist())
-            self.assertEqual(session["sources"], {
-                name: sha256(archive.read(name)).hexdigest() for name in archive.namelist()})
+        self.assertEqual(session["sources"]["unpack.py"], sha256(CLI.read_bytes()).hexdigest())
+        self.assertFalse((self.first / "scripts.zip").exists())
         self.cli("--replay", self.first, self.input, "-o", self.second, code=2)
         self.assertFalse(self.second.exists())
         self.cli("--replay", self.first, self.input, "--password-file", secret, "-o", self.second)
-        for name in ("session.json", "report.json", "scripts.zip"):
+        for name in ("session.json", "report.json"):
             self.assertEqual((self.first / name).read_bytes(), (self.second / name).read_bytes())
         self.assertFalse(unpack_integrity.verify(self.second)["errors"])
 
