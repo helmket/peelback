@@ -8,6 +8,7 @@ import subprocess
 import zlib
 
 from unpack_carve import pe_at
+from unpack_backends import invoke, publish
 from unpack_formats import FormatError, auto_base64
 from unpack_triage import encoded_managed_resource, is_codepage_table
 from unpack_wrappers import safe_member_name
@@ -368,3 +369,14 @@ def run_ilspy(binary, source, destination, timeout):
         {"name": str(p.relative_to(destination)), "size": p.stat().st_size, "sha256": sha256(p.read_bytes()).hexdigest()}
         for p in files[:512]
     ]
+
+
+def decompile_worker(binary, source, destination, timeout, memory, room):
+    work = source.parent
+    name = "decompiled.cs"
+    # W^X backs the JIT with a sparse file larger than the worker's file size limit.
+    env = {"DOTNET_EnableWriteXorExecute": "0", "DOTNET_EnableDiagnostics": "0", "DOTNET_gcServer": "0",
+           "DOTNET_GCHeapHardLimit": hex(memory * 1024 * 1024 // 2)}
+    invoke([binary, "--disable-updatecheck", str(source)], work, destination / "backend.log",
+           timeout, memory, stdout=work / name, file_limit=room, env=env)
+    return publish(work, destination, (name,), room)

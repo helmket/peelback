@@ -13,3 +13,7 @@
 !review/app.js
 !review/engine.js
 !review/preview.svg
+!THIRD_PARTY.md
+!tools/fetch_vmpunpack_root.py
+!tools/vmpunpack/LICENSE
+!tools/vmpunpack/vmpunpack/*.py

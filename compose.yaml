@@ -2,7 +2,7 @@
 name: peelback
 
 x-hardening: &hardening
-  image: peelback:local
+  image: ${PEELBACK_IMAGE:-peelback:local}
   read_only: true
   user: "65532:65532"
   cap_drop: [ALL]
@@ -15,10 +15,16 @@ x-hardening: &hardening
 services:
   web:
     <<: *hardening
-    build: .
-    command: ["/usr/local/bin/python", "-I", "-B", "/opt/peelback/review/serve.py"]
+    build:
+      context: .
+      args:
+        WITH_ILSPY: ${WITH_ILSPY:-1}
+        WITH_MERGEN: ${WITH_MERGEN:-1}
+        WITH_NOVMP: ${WITH_NOVMP:-1}
+        WITH_VMPUNPACK: ${WITH_VMPUNPACK:-1}
+    command: ["/usr/local/bin/python", "-I", "-B", "/opt/peelback/review/serve.py", "--port", "${PEELBACK_PORT:-8275}"]
     # Published on loopback only. Never change this to 0.0.0.0.
-    ports: ["127.0.0.1:8275:8275"]
+    ports: ["127.0.0.1:${PEELBACK_PORT:-8275}:${PEELBACK_PORT:-8275}"]
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
     mem_limit: 512m
     pids_limit: 64
@@ -31,6 +37,9 @@ services:
     ipc: none
     environment:
       PEELBACK_WORKER: "1"
+    volumes:
+      - jobs:/jobs
+      - vmpunpack-root:/opt/peelback/vmpunpack-root:ro
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=512m,nr_inodes=4096,mode=1777"]
     mem_limit: 1536m
     memswap_limit: 1536m
@@ -46,5 +55,19 @@ services:
       replicas: 2
     depends_on: [web]
 
+  # Run once by hand, only to use vmpunpack: docker compose run --rm vmpunpack-root
+  vmpunpack-root:
+    image: ${PEELBACK_IMAGE:-peelback:local}
+    profiles: [setup]
+    command: ["/usr/local/bin/python", "-I", "-B", "/opt/peelback/tools/fetch_vmpunpack_root.py"]
+    read_only: true
+    user: "65532:65532"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    volumes:
+      - vmpunpack-root:/opt/peelback/vmpunpack-root
+
 volumes:
   jobs: {}
+  vmpunpack-root: {}

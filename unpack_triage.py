@@ -1969,23 +1969,26 @@ def render_summary_markdown(report, read_report=None):
                 tags = f" [{_text(', '.join(m['tags']))}]" if m.get("tags") else ""
                 lines.append(f"- **{_code(m['rule'])}**{tags} on {_code(m['target'])}")
 
-        backends = report.get("backends") or []
-        if backends:
-            lines.extend(["", "## PE Backends", ""])
-            for b in backends:
-                detail = b.get("error") or b.get("reason") or ""
-                lines.append(f"- **{_code(b['backend'])}**: {_code(b['status'])}" + (f": {_text(detail)}" if detail else ""))
-                if b.get("veh_handlers"):
-                    disp = f" ({b['veh_dispatches']} dispatches)" if b.get("veh_dispatches") else ""
-                    lines.append("  - VEH handlers" + disp + ": " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
-                if b.get("threads_executed"):
-                    lines.append(f"  - Worker threads executed: {b['threads_executed']}")
-                if b.get("rebuilt_iat_entries"):
-                    lines.append(f"  - Reconstructed IAT: {b['rebuilt_iat_entries']} entries across {len(b.get('rebuilt_iat_dlls', ()))} DLL(s)")
-                if b.get("dumped_payloads"):
-                    lines.append(f"  - Dumped Stage-2 Payloads: {len(b['dumped_payloads'])} file(s)")
-                if b.get("model_errors"):
-                    lines.append("  - Emulator faults in " + ", ".join(map(_code, list(b["model_errors"])[:32])))
+    backends = report.get("backends") or []
+    if backends:
+        lines.extend(["", "## PE Backends", ""])
+        for b in backends:
+            detail = b.get("error") or b.get("reason") or ""
+            lines.append(f"- **{_code(b['backend'])}**: {_code(b['status'])}" + (f": {_text(detail)}" if detail else ""))
+            if b["backend"] != "unicorn":
+                lines += [f"  - {_code(item.get('path') or item['name'])} ({item['size']:,} bytes)"
+                          for item in b.get("artifacts", ())]
+            if b.get("veh_handlers"):
+                disp = f" ({b['veh_dispatches']} dispatches)" if b.get("veh_dispatches") else ""
+                lines.append("  - VEH handlers" + disp + ": " + ", ".join(f"`{h:#x}`" for h in b["veh_handlers"][:8]))
+            if b.get("threads_executed"):
+                lines.append(f"  - Worker threads executed: {b['threads_executed']}")
+            if b.get("rebuilt_iat_entries"):
+                lines.append(f"  - Reconstructed IAT: {b['rebuilt_iat_entries']} entries across {len(b.get('rebuilt_iat_dlls', ()))} DLL(s)")
+            if b.get("dumped_payloads"):
+                lines.append(f"  - Dumped Stage-2 Payloads: {len(b['dumped_payloads'])} file(s)")
+            if b.get("model_errors"):
+                lines.append("  - Emulator faults in " + ", ".join(map(_code, list(b["model_errors"])[:32])))
 
     warnings = [*(report.get("warnings") or ()), *inner_warnings]
     if warnings:

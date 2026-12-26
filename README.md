@@ -10,7 +10,7 @@ Start Docker Desktop (or another local Docker engine with Linux containers). The
 docker compose up -d --build
 ```
 
-Open [http://localhost:8275/](http://localhost:8275/). The first build downloads Python packages and UPX, checking each against a pinned version or hash. Run the same command again after you update the source.
+Open [http://localhost:8275/](http://localhost:8275/). The first build downloads Python packages, UPX and the [optional analysis tools](#optional-analysis-tools), each pinned to a version, hash or commit. It compiles some of the tools, so it takes several minutes, and on amd64 much longer because of NoVmp. Run the same command again after you update the source.
 
 ```sh
 docker compose down        # stop Peelback
@@ -86,9 +86,52 @@ Each result includes `report.json`, `summary.md` and `integrity.json`, which lis
 
 `packer_candidates` lists each family match with its markers and confidence. These labels are heuristics. `status` and the recovered records describe what was actually extracted.
 
-## Not included in the container release
+## Optional analysis tools
 
-The Mergen, NoVmp and vmpunpack backends and ILSpy decompilation are native host tools. They are not available in this release. Code that VMProtect or Themida turned into virtual machine instructions stays that way, even when the rest of the program is recovered.
+After unpacking, the worker can hand a Windows program to one of these tools. A tool runs only when the file calls for it, inside the same restricted worker. If it fails or runs out of time, the unpacked files and the status stay as they were, and the report says what happened. What a tool writes is saved under `backends/`, listed in `integrity.json` and counted toward the output limit.
+
+| Tool | Runs on | What you get | Image |
+| --- | --- | --- | --- |
+| ILSpy | a .NET program | one C# file, `backends/ilspy/decompiled.cs` | arm64 and amd64 |
+| Mergen | an x64 program whose entry point is in a `.vmp`, `.themida` or `.winlice` section, or jumps into one | LLVM IR of the function at the entry point | arm64 and amd64 |
+| vmpunpack | an uploaded x64 program with VMProtect markers | a memory dump, a rebuilt executable and the addresses it found | arm64 and amd64, after the download below |
+| NoVmp | an x64 program with `.vmp0` and `.vmp1` sections | VTIL routine files | amd64 only, needs Linux 6.2 or later |
+
+Mergen does not turn virtual machine instructions back into x64 code. NoVmp is written for VMProtect x64 3.0 to 3.5. It runs the protector's handlers as native code, so the worker confines it further with Landlock and a system call filter. No real x64 VMProtect sample was available for testing. Mergen and vmpunpack were checked with small test programs that carry VMProtect section names. NoVmp builds and starts, but has not been run inside the worker on real x86-64 hardware.
+
+The amd64 image builds on an Apple Silicon Mac but does not work there. Where Docker Desktop emulates the processor with QEMU, the worker cannot read the filesystem flags, so it cannot confirm its own isolation and refuses every job. Rosetta emulation was not tested. Use the arm64 image on such a Mac, which `docker compose up` builds by default.
+
+### Set up vmpunpack
+
+vmpunpack emulates Windows and needs Windows system files. They may not be redistributed, so the image does not contain them. After the first start, download them once:
+
+```sh
+docker compose run --rm vmpunpack-root
+```
+
+This saves `root.zip` from sogen.dev (410 MB, 1.1 GB unpacked) in the `vmpunpack-root` volume, which the workers mount read-only. The publisher rebuilds that file, so there is no fixed checksum to compare. The command prints the SHA-256 of what it downloaded. `docker compose down -v` removes the volume.
+
+### Build without the tools
+
+Set `WITH_ILSPY`, `WITH_MERGEN`, `WITH_NOVMP` or `WITH_VMPUNPACK` to `0` to leave a tool out. This builds the small image:
+
+```sh
+WITH_ILSPY=0 WITH_MERGEN=0 WITH_NOVMP=0 WITH_VMPUNPACK=0 docker compose up -d --build
+```
+
+## Credits
+
+The optional analysis tools are the work of others:
+
+| Tool | Authors | Version | Licence |
+| --- | --- | --- | --- |
+| [ILSpy](https://github.com/icsharpcode/ILSpy) | AlphaSierraPapa for the ILSpy team | 9.1.0.7988 | MIT |
+| [Mergen](https://github.com/NaC-L/Mergen) | NaC-L | commit `1998057` | GPL-3.0 |
+| [NoVmp](https://github.com/can1357/NoVmp) | Can Bölük, built on [VTIL](https://github.com/vtil-project/VTIL-Core) | commit `6c23c9a` | GPL-3.0 |
+| [vmpunpack](https://github.com/milk-analyzer/vmpunpack) | milk-analyzer | copy in `tools/vmpunpack` | MIT |
+| [sogen](https://github.com/momo5502/sogen), the emulator under vmpunpack | momo5502, fork by milk-analyzer | commit `d3b0a45` | GPL-2.0 |
+
+Licence texts are in the image under `/usr/share/licenses`. [THIRD_PARTY.md](THIRD_PARTY.md) lists every component, its source and the changes made to build it. The GPL tools run as separate programs.
 
 ## Use Peelback from an AI agent
 

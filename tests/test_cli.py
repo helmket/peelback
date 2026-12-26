@@ -16,8 +16,9 @@ import zlib
 
 from types import SimpleNamespace
 
-from unpack import LayerWalker, Output, PE, automatic_mergen, automatic_vmp
-from unpack_formats import BUNDLE_SIGNATURE
+from unpack import LayerWalker, Output, PE, automatic_mergen, automatic_vmp, worker_backend_choices
+from unpack_backends import invoke
+from unpack_formats import BUNDLE_SIGNATURE, FormatError
 from unpack_integrity import assess_report
 from unpack_triage import render_summary_markdown
 from unpack_win32io import Win32IO
@@ -1389,6 +1390,20 @@ class CliTest(unittest.TestCase):
             self.assertEqual(automatic_mergen(PE.parse(pe_fixture()), True)["status"], "pending")
             self.assertIsNone(automatic_mergen(PE.parse(pe_fixture(b".vmp0")), True))
             self.assertEqual(automatic_mergen(PE.parse(pe_fixture()), False)["status"], "skipped")
+
+    def test_worker_backend_selection_and_unavailable_engine(self):
+        def choices(data):
+            return dict(worker_backend_choices(data, PE.parse(data)))
+
+        self.assertEqual(choices(pe_fixture()), {})
+        self.assertEqual(set(choices(pe_fixture(b".vmp0"))), {"mergen", "vmpunpack"})
+        self.assertEqual(set(choices(packed_renamed_vmp_fixture())), {"vmpunpack"})
+
+    def test_backend_failure_and_timeout_preserve_other_outputs(self):
+        for script, message in (("raise SystemExit(7)", "status 7"), ("import time; time.sleep(30)", "timed out")):
+            with self.subTest(message=message), self.assertRaisesRegex(FormatError, message):
+                invoke([sys.executable, "-c", script], self.root, self.root / "backend.log", 0.5, 0)
+        self.assertEqual(self.source.read_bytes(), pe_fixture())
 
     def test_automatic_vmp_checks_setup(self):
         digest = sha256(self.source.read_bytes()).hexdigest()

@@ -85,6 +85,9 @@ function reviewEngine() {
     for (const key of ['costura_extracted','inflated','embedded_images']) {
       for (const item of list(report.dotnet?.[key])) if (item?.path) add('Resource', item);
     }
+    for (const backend of list(report.backends)) {
+      for (const item of list(backend?.artifacts)) if (item?.path) add('artifacts', item);
+    }
     for (const child of list(report.layers)) {
       if (child?.result) add('Unpacked layer', child.result);
       if (child?.pe_report) refs.push({kind: 'Child report', path: child.pe_report, child: true, obj: child});

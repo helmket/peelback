@@ -25,6 +25,7 @@ from unpack_integrity import assess_report
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ["docker", "compose", "--project-directory", str(ROOT)]
+PORT = int(os.environ.get("PEELBACK_PORT", "8275"))
 
 
 def make_queue(root):
@@ -384,8 +385,8 @@ class ContainerTests(unittest.TestCase):
             raise unittest.SkipTest("Start Peelback with docker compose up -d --build to run container tests")
 
     def request(self, data, **headers):
-        client = http.client.HTTPConnection("localhost:8275", timeout=180)
-        request = {"Origin": "http://localhost:8275", "Content-Type": "application/octet-stream",
+        client = http.client.HTTPConnection("localhost", PORT, timeout=180)
+        request = {"Origin": f"http://localhost:{PORT}", "Content-Type": "application/octet-stream",
                    "X-Peelback-File": "app.exe", **headers}
         try:
             client.request("POST", "/api/unpack", body=data, headers=request)
@@ -403,6 +404,31 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(status, 200, data[:200])
         with zipfile.ZipFile(io.BytesIO(data)) as result:
             self.assertEqual(json.loads(result.read("report.json"))["format"], "pe")
+
+    def test_decompile_final_assembly_through_containers(self):
+        tool = "/usr/local/lib/ilspy/ilspycmd.dll"
+        probe = subprocess.run([*COMPOSE, "exec", "-T", "worker", "test", "-f", tool], timeout=20)
+        if probe.returncode == 1:
+            self.skipTest("ilspycmd is left out of this image")
+        self.assertEqual(probe.returncode, 0)
+        assembly = subprocess.check_output([*COMPOSE, "exec", "-T", "worker", "cat", tool], timeout=20)
+        upload = io.BytesIO()
+        with zipfile.ZipFile(upload, "w") as bundle:
+            bundle.writestr("tools/ilspycmd.dll", assembly)
+        status, data = self.request(upload.getvalue(), **{"X-Peelback-File": "managed.zip"})
+        self.assertEqual(status, 200, data[:200])
+        with zipfile.ZipFile(io.BytesIO(data)) as result:
+            report = json.loads(result.read("report.json"))
+            backend, = report["backends"]
+            self.assertEqual((backend["backend"], backend["status"]), ("ilspy", "completed"), backend)
+            self.assertEqual(backend["input_sha256"], sha256(assembly).hexdigest())
+            artifact, = backend["artifacts"]
+            source = result.read(artifact["path"])
+            self.assertIn(b"namespace ICSharpCode.ILSpyCmd", source)
+            index = json.loads(result.read("integrity.json"))
+            self.assertIn({"path": artifact["path"], "size": len(source), "sha256": sha256(source).hexdigest()},
+                          index["artifacts"])
+            self.assertIn(artifact["path"].encode(), result.read("summary.md"))
 
     def test_effective_worker_restrictions(self):
         probe = """

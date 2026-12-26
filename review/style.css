@@ -88,6 +88,7 @@ pre { padding:16px; background:#f3f4f6; max-height:450px; overflow:auto }
 .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px }
 select { width:100%; margin:8px 0 12px; min-width:0 }
 input::placeholder { color:var(--muted) }
+input[type=search] { width:260px }
 label { display:block; font-size:14px; margin-top:12px }
 .panel p,details { margin-block:8px }
 summary { cursor:pointer; color:#134bc1; font-weight:600; padding-block:4px }
@@ -141,7 +142,7 @@ li { margin-block:4px }
 .result-file { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; margin-top:24px }
 .result-file span { color:var(--muted); font-size:14px }
 .outcome .output { margin:16px 0 0 }
-.output .link { margin-inline:8px }
+.output .link:not(:first-child) { margin-inline:8px }
 .outcome > details { border-top:1px solid var(--border); margin:0; padding-block:8px }
 .outcome > details:last-child { padding-bottom:0 }
 .outcome > details > summary { color:var(--ink); padding-block:12px }

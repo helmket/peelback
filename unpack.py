@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -2307,6 +2308,7 @@ def analyze(data, path, kind, forced, opts, stage, password):
             if valid_pe(data):
                 pe = PE.parse(data)
                 report["contents"] = unpack_describe.contents(unpack_triage.section_entropies(data, pe), len(pe.appended(data)[1]))
+            finish_worker_backends(walker, report, data, report.get("final_result"))
             return report
         walker.layers.clear()
         walker.seen.clear()
@@ -2333,7 +2335,129 @@ def analyze(data, path, kind, forced, opts, stage, password):
         report["final_result"] = final
     if walker.final_note:
         report["final_result_note"] = walker.final_note
+    finish_worker_backends(walker, report, data, final)
     return report
+
+
+def worker_backend_choices(data, pe):
+    """Select only managed code or file-backed entries associated with a protector."""
+    if pe.cli_rva:
+        if unpack_dotnet.inspect_dotnet(data, pe):
+            yield "ilspy", "The final program contains .NET metadata"
+        return
+    if pe.machine != 0x8664:
+        return
+    entry = entry_section(pe)
+    sections = {s.name.lower() for s in pe.sections if s.raw_size}
+    vmp = any(name.startswith(".vmp") for name in sections) or b"VMProtectBegin" in data
+    if vmp:
+        yield "vmpunpack", "VMProtect markers detected"
+    if {".vmp0", ".vmp1"} <= sections and not pe.missing_sections:
+        yield "novmp", "VMProtect x64 sections detected"
+    if not entry or not entry.flags & 0x20000000 or any(s.flags & 0x20000000 for s in pe.missing_sections):
+        return
+    offset = pe.file_offset(pe.entry_rva, 5)
+    if offset is None:
+        return
+    protectors = (".vmp", ".themida", ".winlice")
+    target = pe.entry_rva
+    if offset + 5 <= len(data) and data[offset] in (0xE8, 0xE9):
+        target += 5 + struct.unpack_from("<i", data, offset + 1)[0]
+    if any(s.name.lower().startswith(protectors) and s.flags & 0x20000000 and
+           0 <= target - s.rva < s.raw_size for s in pe.sections):
+        yield "mergen", "The file-backed x64 entry is in or branches into a protector section"
+
+
+def finish_worker_backends(walker, report, data, final):
+    opts, stage = walker.opts, walker.stage
+    if os.environ.get("PEELBACK_WORKER") != "1" or not opts.unpack_only:
+        return
+    program = data if report["format"] == "pe" else None
+    selected = final or report.get("rebuilt_pe")
+    if selected and selected.get("path") and selected.get("retained", True) and not selected.get("entry_unknown"):
+        program = (stage / selected["path"]).read_bytes()
+    chosen = []
+    # vmpunpack unpacks the uploaded file, so it takes that one. The others read the recovered program.
+    for image, unpacker in ((program, False), (data, True)):
+        if image is None:
+            continue
+        try:
+            pe = PE.parse(image)
+        except FormatError:
+            continue
+        chosen += [(name, reason, image, pe) for name, reason in worker_backend_choices(image, pe)
+                   if (name == "vmpunpack") == unpacker]
+    for name, reason, image, pe in chosen:
+        record = {"backend": name, "status": "skipped", "reason": reason}
+        report.setdefault("backends", []).append(record)
+        timeout = min(opts.backend_timeout, walker.clock.deadline - time.monotonic() - 2)
+        if timeout < 1:
+            record["reason"] = "The analysis time limit has been reached"
+            continue
+        room = opts.max_output * 1024 * 1024 - REPORT_ROOM - folder_size(stage)
+        if room < 65536 or walker.files_left < len(REPORT_FILES) + 3:
+            record["reason"] = "The output limit leaves no space for backend results"
+            continue
+        memory = unpack_backends.worker_memory()
+        if memory < 192:
+            record["reason"] = "The worker memory limit leaves no space for backend analysis"
+            continue
+        if name == "vmpunpack":
+            problem = unpack_backends.vmp_setup_problem()
+            if problem:
+                record["reason"] = problem
+                continue
+        elif name == "ilspy":
+            binary = unpack_dotnet.find_ilspy(None)
+            if not binary:
+                record["reason"] = "ilspycmd is left out of this image"
+                continue
+        else:
+            try:
+                unpack_backends.executable(None, name)
+            except FormatError:
+                record["reason"] = (
+                    "NoVmp runs VM handlers as native x86-64 code, so only the amd64 image has it"
+                    if name == "novmp" and os.uname().machine != "x86_64" else f"{name} is left out of this image")
+                continue
+        destination = stage / "backends" / name
+        try:
+            with tempfile.TemporaryDirectory(prefix=f"unpack-{name}-") as temporary:
+                work = Path(temporary)
+                source = work / ("input.dll" if pe.is_dll else "input.exe")
+                source.write_bytes(image)
+                record["input_sha256"] = sha256(image).hexdigest()
+                exports = work / "exports"
+                exports.mkdir()
+                log = exports / "backend.log"
+                try:
+                    if name == "ilspy":
+                        items = unpack_dotnet.decompile_worker(binary, source, exports, timeout, memory, room)
+                    elif name == "vmpunpack":
+                        items = unpack_backends.vmp_worker(source, work, exports, timeout, memory, room)
+                    else:
+                        va = pe.image_base + pe.entry_rva
+                        if name == "mergen":
+                            record["function_va"] = va
+                        limits = argparse.Namespace(mergen=None, novmp=None, novmp_rva=None, novmp_section=None,
+                                                    novmp_base=None, backend_timeout=timeout, backend_memory=memory)
+                        items = unpack_backends.lift(name, limits, source, work, exports, va, worker=True,
+                                                     room=room)
+                except (FormatError, OSError, subprocess.SubprocessError):
+                    # The log of a failed run is what says why.
+                    if log.is_file() and 0 < log.stat().st_size <= room:
+                        destination.mkdir(parents=True, exist_ok=True)
+                        log.rename(destination / log.name)
+                    raise
+                if log.stat().st_size + sum(item["size"] for item in items) > room:
+                    log.unlink()
+                destination.parent.mkdir(exist_ok=True)
+                exports.rename(destination)
+            record.update(status="completed" if items else "no-results", artifacts=items)
+            for item in items:
+                item["path"] = f"backends/{name}/{item['name']}"
+        except (FormatError, OSError, subprocess.SubprocessError) as exc:
+            record.update(status="failed", error=str(exc))
 
 
 def byte_key(value):

@@ -16,7 +16,8 @@ from iocs import grep_iocs
 
 __version__ = "0.2.0"
 
-DUMPS = r"C:\dumps"
+# The engine built for Linux writes its dump into its working folder, which is the one of this run.
+DUMPS = r"C:\dumps" if os.name == "nt" else os.getcwd()
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DUMP_FILES = ("unpacked.bin", "unpacked.meta", "unpacked_late.bin", "heap.bin")
 # Written by the engine but not consumed here. Cleared best-effort only: a leftover one is noise,
@@ -24,6 +25,11 @@ DUMP_FILES = ("unpacked.bin", "unpacked.meta", "unpacked_late.bin", "heap.bin")
 SCRATCH_FILES = ("sogen_image.bin", "vmp_run.jsonl", "vmp_guest.txt")
 META_KEYS = ("base", "size_of_image", "entry_rva", "oep_rva")
 MTIME_SLACK = 2.0          # filesystem timestamp granularity; keeps the staleness floor from false-firing
+
+
+def analyzer_path(sogen):
+    linux = os.path.join(sogen, "analyzer")
+    return linux if os.name != "nt" and os.path.isfile(linux) else os.path.join(sogen, "analyzer.exe")
 
 
 def sha256_file(path, chunk=1 << 20):
@@ -126,14 +132,14 @@ def run_analyzer(args):
     if args.tsc: env["SOGEN_TSC_STRIDE"] = hex(int(args.tsc, 16))
     if args.oep: env["SOGEN_OEP_RVA"] = hex(int(args.oep, 16))
     if args.late: env["SOGEN_LATEDUMP_AT"] = str(args.late)
-    cmd = [os.path.join(args.sogen, "analyzer.exe"), "--backend", "unicorn", "--no-inst-precision",
+    cmd = [analyzer_path(args.sogen), "--backend", "unicorn", "--no-inst-precision",
            "-e", args.emuroot, "-r", os.path.join(args.emuroot, "registry"),
            "--report", os.path.join(DUMPS, "vmp_run.jsonl"), "--stdout", os.path.join(DUMPS, "vmp_guest.txt"),
            "--first-exec", "-c", guest_prefix + "\\" + guest_name]
     dec = lambda s: s if isinstance(s, str) else (s.decode("latin1", "replace") if s else "")
     t0 = time.time() - MTIME_SLACK              # captured immediately before launch: the staleness floor
     try:
-        p = subprocess.run(cmd, cwd=args.sogen, env=env, capture_output=True, text=True,
+        p = subprocess.run(cmd, cwd=args.sogen if os.name == "nt" else DUMPS, env=env, capture_output=True, text=True,
                            encoding="latin1", timeout=args.timeout, stdin=subprocess.DEVNULL)
         return dict(log=p.stdout or "", err=p.stderr or "", rc=p.returncode, timeout=False, t0=t0)
     except subprocess.TimeoutExpired as e:
@@ -351,7 +357,7 @@ def parse_args(argv=None):
 def load_target(args):
     """Validate the environment and the target, and return (bytes, pe_basics, output dir)."""
     if not os.path.isfile(args.target): sys.exit(f"[!] target not found: {args.target}")
-    missing = [p for p in (os.path.join(args.sogen, "analyzer.exe"),
+    missing = [p for p in (analyzer_path(args.sogen),
                            os.path.join(args.emuroot, "registry"),
                            os.path.join(args.emuroot, "filesys")) if not os.path.exists(p)]
     if missing:

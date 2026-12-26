@@ -31,6 +31,8 @@ const title = value => el('h2', '', value);
 // What the file checks call the entries of a report's lists.
 const CHECKED = {layers:'Layer', embedded_pe:'Embedded program', gzip_resources:'Compressed resource', qml:'QML file',
   drivers:'Driver', annotations:'Disassembler script', artifacts:'Tool output'};
+const TOOL_FILES = {ilspy:'C# source from ILSpy', mergen:'Code at the entry point as LLVM IR, from Mergen',
+  novmp:'Routine as VTIL, from NoVmp', vmpunpack:'Unpacked by vmpunpack'};
 // The endings a program can have, so that an unpacked library is saved as a library.
 const programName = /\.(exe|dll|sys|scr|ocx|cpl|com)$/i;
 const empty = (name, detail) => el('div', 'panel empty', title(name), text(detail));
@@ -413,6 +415,9 @@ function fileLabels() {
     if (doc.format === 'integrity-v1') continue;
     for (const {kind,path:file} of engine.references(doc)) labels.set(folder + file,CHECKED[kind] ?? kind);
     for (const run of engine.list(doc.backends)) {
+      if (Object.hasOwn(TOOL_FILES,run?.backend)) {
+        for (const file of engine.list(run.artifacts)) labels.set(folder + file?.path,TOOL_FILES[run.backend]);
+      }
       for (const found of engine.list(run?.dumped_payloads)) {
         if (found?.path && found.origin) labels.set(folder + 'backends/' + run.backend + '/' + found.path,found.origin);
       }
@@ -620,6 +625,12 @@ function reportsView() {
   if (actions.childElementCount) header.append(actions);
   const checked = panel(title('Checks and details'));
   const output = el('div','',header,...programPanels(row));
+  const made = engine.list(doc.backends).flatMap(run => Object.hasOwn(TOOL_FILES,run?.backend) ?
+    engine.list(run.artifacts).map(file => [rows.get(folder + file?.path),TOOL_FILES[run.backend]]).filter(([file]) => file) : []);
+  if (made.length) {
+    output.append(panel(title('Written by other tools'),table(['File','What it is','Size'],made,([file,what]) =>
+      [button(file.path.slice(file.path.lastIndexOf('/') + 1), () => previewFile(file,folder),'link'),what,size(file.size)])));
+  }
   const layers = engine.layerRows(doc,item.checks,item.stopped);
   if (layers.length) output.append(layersPanel(layers,folder));
   output.append(checked);

@@ -35,6 +35,8 @@ Peelback handles one upload at a time, up to 20 per minute. Each job allows 128 
 
 Treat every downloaded file as untrusted. For samples you believe are dangerous, run Peelback inside a disposable VM.
 
+A .NET or protected program may also go through one of the [optional analysis tools](../README.md#optional-analysis-tools). Their output is listed with the other files, under `backends/`.
+
 ## Review a run
 
 Choose or drop the whole output folder to preserve relative paths. A name that isn’t a safe path, in your files or in an archive, is changed instead of refused: `..` and `:` become `_`, and a repeated name gets a number. Selecting files individually works for comparisons and standalone logs. Use **Add folder** to bring in a second run with a different folder name. Adding the same path updates its record.

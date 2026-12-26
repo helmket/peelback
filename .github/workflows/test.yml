@@ -39,6 +39,9 @@ jobs:
     timeout-minutes: 10
     env:
       PEELBACK_REQUIRE_WORKER: "1"
+      WITH_MERGEN: "0"
+      WITH_NOVMP: "0"
+      WITH_VMPUNPACK: "0"
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -46,6 +49,46 @@ jobs:
           python-version: '3.12'
       - run: docker compose up -d --build --wait
       - run: python -B -m unittest discover -s tests -p test_review_server.py -v
+      - if: always()
+        run: docker compose down -v
+  image-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      dockerfile: ${{ steps.paths.outputs.dockerfile }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] ||
+             ! git cat-file -e "$BASE^{commit}" 2>/dev/null ||
+             ! git diff --quiet "$BASE" HEAD -- Dockerfile; then
+            echo dockerfile=true >> "$GITHUB_OUTPUT"
+          fi
+  full-image:
+    needs: image-changes
+    if: needs.image-changes.outputs.dockerfile == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v4
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 1
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: peelback:local
+          cache-from: type=gha,scope=peelback-full
+          cache-to: type=gha,scope=peelback-full,mode=max
+      - run: docker compose up -d --no-build --wait
+      - run: PEELBACK_REQUIRE_WORKER=1 python3 -B -m unittest discover -s tests -p test_review_server.py -v
       - if: always()
         run: docker compose down -v
   review:
