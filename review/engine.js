@@ -474,6 +474,11 @@ function reviewEngine() {
           'Peelback found no supported content to extract.') :
         partial ? 'Some contents could not be recovered. Open Files to see what was saved.' :
         'Open Files to preview or save individual files.');
+      const packed = files.filter(layer => layer.executable && ['decoded','sections-recovered'].includes(layer.status));
+      if (packed.length) {
+        messages.unshift(packed.length === 1 ? packed[0].name + ' was packed, and Peelback unpacked it.' :
+          packed.length + ' programs in it were packed, and Peelback unpacked them.');
+      }
     }
     if (locked || unreadable) {
       messages.push((heading === 'Protected by a password' ? 'The contents are' : 'Some of the contents are') +
@@ -532,7 +537,21 @@ function reviewEngine() {
     return ways.length > 4 ? [...ways.slice(0,4),`And in ${ways.length - 4} more ways, all in the report`] : ways;
   }
 
-  // One line per layer below the input, in the order Peelback opened them.
+  // The layers below the input, each one followed by what came out of it.
+  function layerOrder(layers) {
+    const below = new Map(), order = new Set(), waiting = [0];
+    layers.forEach((layer,index) => below.set(layer?.parent,[index,...(below.get(layer?.parent) ?? [])]));
+    while (waiting.length) {
+      const index = waiting.pop();
+      if (order.has(index)) continue;
+      order.add(index);
+      for (const child of below.get(index) ?? []) waiting.push(child);
+    }
+    layers.forEach((layer,index) => order.add(index));  // A damaged report can have layers without a way to the input.
+    return [...order].map(index => layers[index]).filter(layer => layer && layer.parent !== null && layer.parent !== undefined);
+  }
+
+  // One line per layer below the input.
   function layerRows(doc, checks, stopped) {
     const layers = list(doc.layers);
     // Offer no download for a file that is missing or differs from what the report describes.
@@ -542,7 +561,7 @@ function reviewEngine() {
     const states = {duplicate:'Same as an earlier layer',extracted:'Saved, not analyzed',decoded:'Unpacked',
       'sections-recovered':'Unpacked','payload-extracted':'Loader, payload saved',partial:'Partly unpacked',
       blocked:'Could not unpack',invalid:'Damaged',unsupported:'Format not recognized'};
-    return layers.filter(layer => layer && layer.parent !== null && layer.parent !== undefined).map(layer => {
+    return layerOrder(layers).map(layer => {
       const analyzed = layers[layer.duplicate_of] ?? layer;
       const result = analyzed.result;
       const endedEarly = list(stopped).includes(analyzed.id);
@@ -586,19 +605,35 @@ function reviewEngine() {
   // What each program did in the emulator, grouped by kind: the input first, then the programs inside it.
   function actionLists(row, rows) {
     const folder = row.path.slice(0,row.path.lastIndexOf('/') + 1);
-    const docs = new Set([row.doc,...list(row.doc.layers).map(layer => rows.get(folder + localPath(layer?.pe_report))?.doc)]);
+    const layers = list(row.doc.layers);
+    const docs = new Map([[row.doc,undefined]]);
+    for (const layer of layers) {
+      const doc = rows.get(folder + localPath(layer?.pe_report))?.doc;
+      if (!docs.has(doc)) docs.set(doc,layer);
+    }
+    // The file of an archive that a layer came from.
+    const branch = layer => {
+      for (let steps = 0; layers[layer?.parent]?.parent !== null && layers[layer?.parent] && steps < layers.length; steps++) {
+        layer = layers[layer.parent];
+      }
+      return layer?.id;
+    };
     const seen = new Set();
-    return [...docs].map(doc => {
+    const found = [...docs].map(([doc,layer]) => {
       const groups = new Map();
       for (const action of list(doc?.actions)) {
         if (typeof action?.what !== 'string') continue;
         if (!groups.has(action.what)) groups.set(action.what,[]);
         groups.get(action.what).push(String(action.detail ?? ''));
       }
-      return {name:String(doc?.input?.name ?? 'Unnamed'), groups:[...groups]};
-    }).filter(item => {
-      const key = JSON.stringify(item);  // An unpacked program that was opened again repeats itself.
-      return item.groups.length && !seen.has(key) && seen.add(key);
+      return {name:String(doc?.input?.name ?? 'Unnamed'), groups:[...groups], layer};
+    }).filter(({name,groups,layer}) => {
+      const key = JSON.stringify([name,groups,branch(layer)]);  // An unpacked program that was opened again repeats itself.
+      return groups.length && !seen.has(key) && seen.add(key);
+    });
+    return found.map(({name,groups,layer}) => {
+      const from = layers[layer?.parent]?.name;
+      return {name:from && found.filter(item => item.name === name).length > 1 ? name + ' in ' + from : name, groups};
     });
   }
 

@@ -248,4 +248,5 @@ th { white-space:nowrap }
 .layers .found::first-letter { text-transform:uppercase }
 @media(max-width:720px) {
   .layer-name { padding-left:calc(var(--depth) * 10px) }
+  .layers td:first-child { width:auto }
 }

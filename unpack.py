@@ -2211,7 +2211,7 @@ class LayerWalker:
                 following = inside[0] if len(inside) == 1 else branches[0] if len(programs) == 1 else None
                 if following is None and branches:
                     several = (f"{layer['name'][:200]} holds {len(programs)} programs, and nothing in it says which one "
-                               "is the main one. Unpack the one you want on its own, or look at each layer.")
+                               "is the main one. The layers list each of them.")
             else:
                 archives = unique(item for item in inside if (
                     item.get("origin") in ("file in the PyInstaller archive", "file in the ASAR archive") or

@@ -441,7 +441,8 @@ test('the report of the innermost program describes it, and every program keeps 
   const started = {what:'Started a program',detail:'svc.exe'};
   const outer = {format:'pe',input:{name:'loader.exe',size:10},actions:[started,{what:'Started a program',detail:'b.exe'},null,{what:1}],
     contents:[{kind:'Data',size:8},{kind:'Program code',size:0},{kind:3,size:4}],final_result:{layer:1},
-    layers:[{id:0},{id:1,pe_report:'pe/0001/report.json'},{id:2,pe_report:'pe/0002/report.json'},{id:3,pe_report:'pe/0003/report.json'}]};
+    layers:[{id:0,parent:null},{id:1,parent:0,pe_report:'pe/0001/report.json'},{id:2,parent:1,pe_report:'pe/0002/report.json'},
+      {id:3,parent:0,pe_report:'pe/0003/report.json'}]};
   const inner = {format:'pe',input:{name:'rebuilt.exe',size:20},actions:[started],contents:[{kind:'Program code',size:20}]};
   const quiet = {format:'pe',input:{name:'quiet.dll',size:5}};
   const rows = new Map([['run/report.json',outer],['run/pe/0001/report.json',inner],['run/pe/0002/report.json',structuredClone(inner)],
@@ -461,6 +462,24 @@ test('the report of the innermost program describes it, and every program keeps 
     assert.deepEqual(engine.actionLists(broken,new Map()),[]);
     assert.deepEqual(engine.makeup(broken,broken),[]);
   }
+});
+
+test('an archive with two packed programs keeps them apart', () => {
+  const layer = (id,parent,name,status) => ({id,parent,name,status,depth:parent ? 2 : 1,executable:true,format:'pe',
+    path:'layers/' + id,pe_report:'pe/' + id + '/report.json'});
+  const doc = {format:'zip',status:'decoded',input:{name:'both.zip'},layers:[{id:0,parent:null,name:'both.zip'},
+    layer(1,0,'a.exe','sections-recovered'),layer(2,0,'b.exe','decoded'),layer(3,1,'unpacked.exe','inspected'),layer(4,2,'unpacked.exe','inspected')]};
+  const report = {format:'pe',input:{name:'unpacked.exe'},actions:[{what:'Changed the registry',detail:'x'}]};
+  const row = {path:'run/report.json',doc};
+  const rows = new Map([[row.path,row],...[3,4].map(id => ['run/pe/' + id + '/report.json',{doc:structuredClone(report)}])]);
+  assert.deepEqual(engine.actionLists(row,rows).map(item => item.name),['unpacked.exe in a.exe','unpacked.exe in b.exe']);
+  assert.deepEqual(engine.layerRows(doc).map(item => [item.name,item.inside]),
+    [['a.exe','both.zip'],['unpacked.exe','a.exe'],['b.exe','both.zip'],['unpacked.exe','b.exe']]);
+  const {heading,messages} = engine.describeResult(doc,{checks:[]});
+  assert.equal(heading,'Peelback extracted 2 files');
+  assert.match(messages[0],/^2 programs in it were packed/);
+  doc.layers[3].parent = 3;
+  assert.equal(engine.layerRows(doc).length,4);
 });
 
 test('abilities are sized against the largest area, and basics are only counted', () => {

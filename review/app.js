@@ -849,7 +849,7 @@ function makeupPanel(files) {
 
 function layersPanel(layers, folder) {
   const file = path => path && rows.get(folder + path);
-  return panel(title('Layers'),text('What Peelback found inside this file, in the order it was opened.'),
+  return panel(title('Layers'),text('What Peelback found inside this file. Indented files came out of the file above them.'),
     table(['Layer','Found in','Result','Size'],layers,layer => {
       const name = el('div','layer-name',el('strong','',layer.name));
       name.style.setProperty('--depth',layer.depth - 1);
