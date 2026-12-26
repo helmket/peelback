@@ -72,6 +72,7 @@ BASE64_PATTERN = re.compile(rb"[A-Za-z0-9+/]+={0,2}")
 TEXT_START = re.compile(rb"[A-Za-z0-9+/=\s]*")  # What the start of encoded text can look like.
 WHITESPACE = b" \t\n\r\x0b\x0c"
 MAX_NOTES = 32
+MAX_NAME = 1024  # Characters. The name of one folder counts for every file in it, so a long one would fill the report.
 HEX_PATTERN = re.compile(rb"[0-9A-Fa-f]+")
 # Zeros and end records of ZIP archives, which hold no data of their own.
 PADDING = re.compile(rb"(?:\0*PK\x05\x06.{18}){0,64}\0*", re.DOTALL)
@@ -484,6 +485,8 @@ def dotnet_members(data, limit, notes=None):
     if major >= 2:
         read("<QQQQQ")  # locations of the two JSON files and bundle flags
     for _ in range(count):
+        if notes is not None:
+            notes.in_time()
         offset, size = read("<QQ")
         compressed = read("<Q")[0] if major >= 6 else 0
         read("<B")  # file type
@@ -520,6 +523,11 @@ def is_asar(data):
             data[16:17] == b"{")
 
 
+def short_name(name):
+    """A name of usual length. The end stays, because it tells a file from the others in its folder."""
+    return name if len(name) <= MAX_NAME else "..." + name[3 - MAX_NAME:]
+
+
 def asar_files(data, *, external=None):
     """The files of an ASAR archive as (path, start, size).
 
@@ -544,10 +552,10 @@ def asar_files(data, *, external=None):
         for name, meta in folder.items():
             if not isinstance(meta, dict):
                 if external is not None:
-                    external(f"Skipped ASAR member with invalid metadata: {prefix}{name}")
+                    external(f"Skipped ASAR member with invalid metadata: {short_name(prefix + name)}")
                 continue
             if isinstance(meta.get("files"), dict):
-                waiting.append((f"{prefix}{name}/", meta["files"], unpacked or bool(meta.get("unpacked"))))
+                waiting.append((short_name(f"{prefix}{name}/"), meta["files"], unpacked or bool(meta.get("unpacked"))))
                 continue
             if "link" in meta:
                 continue
@@ -561,7 +569,7 @@ def asar_files(data, *, external=None):
                 inside = size >= 0 and base <= start and (start < len(data) or start == len(data) and not size)
             except (KeyError, OverflowError, TypeError, ValueError):
                 inside, size = False, 0
-            yield prefix + name, start if inside else None, size
+            yield short_name(prefix + name), start if inside else None, size
 
 
 class Notes:
@@ -577,18 +585,19 @@ class Notes:
         self.lost = True
         self.locks |= {lock} - {None}
         self.append(text)
-        self.in_time()  # Members that are damaged or too large cost time, but no output.
 
     def in_time(self):
+        """Called for each member before it is read. Damaged ones and those that are too large cost time, but no output."""
         if time.monotonic() > self.deadline:
             raise FormatError("Reading the archive took too long. Later members were not read.")
 
     def append(self, text):
+        text = text[:400]
         if self.warnings is None or text in self.seen:
             return
         if len(self.seen) < MAX_NOTES:
             self.seen.add(text)
-            self.warnings.append(text[:400])
+            self.warnings.append(text)
         else:
             self.more += 1
 
@@ -608,12 +617,8 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None,
     notes = Notes(kind, warnings, deadline)
     members = _archive_members(data, kind, limit, password, notes, archive_library, beyond)
     try:
-        late = False
-        for member in members:
-            if late:
-                notes.in_time()
-            yield member
-            late = time.monotonic() > deadline  # That only matters when there is another member.
+        for name, contents in members:
+            yield short_name(name), contents
     finally:
         members.close()
         notes.close()
@@ -668,6 +673,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
     elif kind == "tar":
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
             for member in archive:
+                warnings.in_time()
                 if not member.isfile():
                     continue
                 if member.size > limit:
@@ -728,6 +734,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library, bey
     elif kind == "asar":
         outside = 0
         for name, start, size in asar_files(data, external=warnings.skip):
+            warnings.in_time()
             if start is None:
                 outside += 1
                 continue
@@ -851,6 +858,7 @@ def joined_zips(data, end, members, warnings):
 
 def zip_members(data, archive, members, limit, password, warnings, archive_library):
     for member in members:
+        warnings.in_time()
         file_type = stat.S_IFMT(member.external_attr >> 16)
         name = member.orig_filename
         if name.endswith("/") or file_type not in (0, stat.S_IFREG) or (
@@ -982,6 +990,7 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, l
             if result == 1:
                 return position(reader, 0)
             require_ok(result)
+            warnings.in_time()
             raw = utf8_name and utf8_name(entry) or entry_name(entry) or b"member"
             name = label or raw.decode("utf-8", "replace")
             size = entry_size(entry)

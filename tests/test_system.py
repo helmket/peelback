@@ -342,6 +342,19 @@ int main(void) {
                 self.assertEqual(details["behavior"]["printed"], ["filter c0000005", "codes 7 9", "main 0 11"])
                 self.assertEqual((details["ended"], details["exit_code"]), ("exit", 0xC0000005))
 
+    def test_printed_text_that_is_cut_says_so(self):
+        source = '#include <stdio.h>\nint main(void) { for (int line = 0; line < %d; line++) printf("%%d\\n", line); return 0; }'
+        for lines, expected in ((40, None), (41, ["the first 40 lines of printed text"])):
+            with self.subTest(lines=lines), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                (root / "a.c").write_text(source % lines)
+                subprocess.run([f"{packers.MACHINES[32]}-gcc", "-Os", "-s", str(root / "a.c"), "-o", str(root / "a.exe")], check=True)
+                data = (root / "a.exe").read_bytes()
+                with self.assertRaises(unpack_child.NothingUnpacked) as result:
+                    unpack_unicorn.run_unicorn_unpack(data, PE.parse(data), Start.first(data, "a.exe"), root / "out", 15)
+                seen = result.exception.details["behavior"]
+                self.assertEqual((len(seen["printed"]), seen.get("left_out")), (40, expected))
+
     def test_a_relaunch_only_inherits_a_mutex_if_the_parent_overlaps(self):
         source = r'''
 #include <windows.h>

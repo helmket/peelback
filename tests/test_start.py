@@ -1,6 +1,7 @@
 """Which file a command line runs, what that program begins with, and how a sample's own restarts are followed."""
 
 import base64
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -608,11 +609,27 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(left, ["backend.log", "payload"])
         self.assertIn("log of two", log)
 
-    def test_only_what_was_seen_to_start_is_called_a_restart(self):
-        table = {"": (None, ["one"]), "one": (None, []), "copy": (None, [])}
-        for launch, expected in (({}, ["copy", "one"]), ({"run": None}, ["one"])):
-            details = self.follow(table, ["copy"], **launch)[1]
-            self.assertEqual([command.rpartition(" ")[2] for command in details["restarts"]], expected)
+    def test_only_what_the_program_itself_started_is_called_a_restart(self):
+        table = {"": (None, ["one"]), "one": (None, []), "other": (None, [])}
+        for launch in {}, {"run": None}, {"run": "scheduled", "later": True}:
+            seen, details, _, _ = self.follow(table, ["other"], **launch)
+            self.assertEqual((seen, [command.rpartition(" ")[2] for command in details["restarts"]]), (["", "other", "one"], ["one"]))
+
+    def test_a_restart_in_another_folder_counts_although_peelback_tried_that_command(self):
+        first = Start.first(b"MZ", "a.exe")
+        again = [Start(b"MZ", replace(first.launch, command="b.exe", cwd=cwd, run=run))
+                 for cwd, run in (("C:\\one", None), ("C:\\two", "started"))]
+        first.others = again[:1]
+        run = [NothingUnpacked("nothing", {"starts": starts}) for starts in ([again[1]], [], [])]
+        with tempfile.TemporaryDirectory() as folder, patch("unpack_unicorn.run_unicorn_unpack", side_effect=[*run, *run]):
+            place = Path(folder)
+            unpack_child.follow_starts(None, first, place, 60, None, unpack_child._checkpoint)
+            records = [unpack_child._read_run(place / f"run{number}", b"MZ", "time") for number in (1, 2, 3)]
+            run[0].details["starts"] = again[1:]  # The first pass took it.
+            with self.assertRaises(NothingUnpacked) as caught:
+                unpack_child.follow_starts(None, first, place, 60, None)
+        self.assertEqual([record["restart"] for record in records], [False, False, True])
+        self.assertEqual(caught.exception.details["restarts"], ["b.exe"])
 
     def test_a_sample_that_starts_itself_forever_ends(self):
         self.assertEqual(self.follow({"": (None, [""])})[0], [""])

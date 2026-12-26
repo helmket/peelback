@@ -359,13 +359,14 @@ function serve() {
       await fs.writeFile(path.join(out,name,'network.json'),JSON.stringify({mode:'offline',events:[]}));
       await fs.writeFile(path.join(out,name,'report.json'),JSON.stringify({format:'pe',input:{name:name + '.exe'},
         rebuilt_pe:exe(value),network:{path:'network.json',event_count:0,sha256:'0'.repeat(64)},
-        about:{text:['A program.']},iocs:{registry:Array.from({length:8},(_,i) => 'HKCU\\Key' + i)}}));
+        about:{text:['A program.']},iocs:{registry:Array.from({length:8},(_,i) => 'HKCU\\Key' + i),incomplete:['registry','urls']}}));
     }
     await fs.writeFile(path.join(out,'a','network.json'),JSON.stringify({mode:'offline',events:[{api:'connect'}]}));
     for (let i = 0; i < 160; i++) await fs.writeFile(path.join(out,'extra' + i),String(i));
     await page.click('#reset');
     await page.setInputFiles('#folder',out);
-    await page.getByText('HKCU\\Key5 and 2 more').waitFor();
+    await page.getByText('HKCU\\Key5 and at least 2 more').waitFor();
+    await page.getByText('None found, but only a part of the file was searched').waitFor();
     await page.locator('nav button').filter({hasText:'Files'}).click();
     await page.getByRole('button',{name:'Show more'}).press('Enter');
     assert.equal(await page.evaluate(() => document.activeElement.tagName),'TR');

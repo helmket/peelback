@@ -2,6 +2,7 @@
 """Peelback unpacks layered files and recovers executable analysis data offline."""
 
 import argparse
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from functools import cached_property
 from hashlib import sha256
@@ -26,6 +27,7 @@ import unpack_decode
 import unpack_describe
 import unpack_diff
 import unpack_integrity
+import unpack_network
 import unpack_session
 import unpack_dotnet
 from unpack_carve import (
@@ -53,6 +55,7 @@ READING_SECONDS = 15  # For the archives that one program carries, and again for
 READING_GRACE = 10  # Seconds after the time limit in which archives and streams are still read.
 MAX_OUTPUT_FILES = 900
 REPORT_FILES = "report.json", "summary.md"
+NETWORK_LOG = "backends/unicorn/network.json"
 NOT_ANALYZED = "Saved without analysis because a time or output limit was reached"
 NOT_EMULATED = "Saved with static analysis because the emulation time budget was exhausted"
 REBUILD_LIMIT = "The unpacked program did not fit in the output limit"
@@ -62,6 +65,7 @@ MAX_REGION = 128 * 1024 * 1024
 MAX_DICTIONARY = 32 * 1024 * 1024
 MAX_QML = 1024 * 1024
 MAX_CANDIDATES = 512
+MAX_COPIES = 16  # Places of one embedded program that the report lists.
 MAX_OVERLAY_PES = 16
 MAX_INFLATED = 512 * 1024 * 1024  # Bytes that the compressed resources of one file may decompress to.
 MIN_SEARCH, MAX_SEARCH = 64 * 1024 * 1024, 384 * 1024 * 1024  # Bytes that the search for embedded files may copy.
@@ -509,6 +513,19 @@ def encoded_candidates(regions, budget):
             yield pe, plain, {**record, "key": key.hex()} if key else record
 
 
+def different(candidates, warnings):
+    """What one search found, without the rest of many copies. Neither those nor decoys take the place of the next search."""
+    copies = Counter()
+    for found in candidates:
+        digest = found[2]["sha256"]
+        if digest not in copies and len(copies) >= MAX_CANDIDATES:
+            warnings.append("Embedded PE candidate limit reached")
+            return
+        copies[digest] += 1
+        if copies[digest] <= MAX_COPIES:
+            yield found
+
+
 def gzip_resources(data, pe, limit, spent):
     """Yield (offset, stored size, bytes) for each compressed .NET resource. The bytes are None above limit.
 
@@ -953,6 +970,35 @@ def drop_records(stage, report):
             record["artifacts"] = [item for item in record["artifacts"] if item["name"] not in names]
 
 
+def network_record(stage):
+    """What the report says about the network log of the emulator."""
+    path = stage / NETWORK_LOG
+    log = json.loads(path.read_text(encoding="utf-8"))
+    places = list(dict.fromkeys(event.get("url") or event.get("host") for event in log["events"]
+                                if event.get("url") or event.get("host")))
+    downloads = dict.fromkeys((event["url"], event["file"]) for event in log["events"] if event.get("url") and event.get("file"))
+    return {"path": NETWORK_LOG, "sha256": unpack_integrity.file_digest(path), "size": path.stat().st_size,
+            **{key: log[key] for key in ("mode", "scope", "event_count", "dropped_events", "captured_payload_bytes")},
+            "destinations": places[:32],
+            **({"destinations_left_out": len(places) - 32} if len(places) > 32 else {}),
+            **({"downloads": [{"url": url, "file": file} for url, file in list(downloads)[:32]]} if downloads else {})}
+
+
+def add_later(stage, report, actions, log):
+    """Add what the unpacked program did when it was opened again, to the report of the file that it came from."""
+    before = unpack_describe.network_actions(report)
+    if log:
+        logs = [json.loads((stage / NETWORK_LOG).read_text(encoding="utf-8"))] if "network" in report else []
+        saved = unpack_network.write_merged((stage / NETWORK_LOG).parent, [*logs, log])
+        for record in report["backends"]:
+            if record["backend"] == "unicorn":
+                record["artifacts"] = [item for item in record.get("artifacts", ()) if item["name"] != saved["name"]] + [saved]
+        report["network"] = network_record(stage)
+    own = [item for item in report.get("actions", ()) if item not in before]
+    found = [*own, *actions, *unpack_describe.network_actions(report)]
+    report["actions"] = list({tuple(item.values()): item for item in found}.values())
+
+
 def save_rebuilt(output, rebuilt, appended, warnings):
     """Save a rebuilt program with the data that followed the packed one, because the program may read it."""
     omitted = 0
@@ -1212,27 +1258,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         if not suspected:
             clock.probed(time.monotonic() - started)
 
-        network_log = stage / "backends" / "unicorn" / "network.json"
-        if network_log.is_file():
-            network_report = json.loads(network_log.read_text(encoding="utf-8"))
-            places = list(dict.fromkeys(event.get("url") or event.get("host") for event in network_report["events"]
-                                        if event.get("url") or event.get("host")))
-            report["network"] = {
-                "path": "backends/unicorn/network.json",
-                "sha256": unpack_integrity.file_digest(network_log),
-                "size": network_log.stat().st_size,
-                "mode": network_report["mode"],
-                "scope": network_report["scope"],
-                "event_count": network_report["event_count"],
-                "dropped_events": network_report["dropped_events"],
-                "captured_payload_bytes": network_report["captured_payload_bytes"],
-                "destinations": places[:32],
-            }
-            if len(places) > 32:
-                report["network"]["destinations_left_out"] = len(places) - 32
-            if downloads := dict.fromkeys((event["url"], event["file"]) for event in network_report["events"]
-                                          if event.get("url") and event.get("file")):
-                report["network"]["downloads"] = [{"url": url, "file": file} for url, file in list(downloads)[:32]]
+        if (stage / NETWORK_LOG).is_file():
+            report["network"] = network_record(stage)
 
     if source_overlay is not None:
         appended = source_overlay
@@ -1497,14 +1524,11 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         return budgets[-1]
 
     searches = (lambda budget: budget.timed(pe_candidates(regions, keys, budget)), lambda budget: encoded_candidates(regions, budget))
-    for embedded, blob, item in chain.from_iterable(search(search_budget()) for search in searches):
+    for embedded, blob, item in chain.from_iterable(different(search(search_budget()), warnings) for search in searches):
         location = item["rva"], item["source"], item["source_offset"]
         if location in embedded_at:
             continue
         embedded_at.add(location)
-        if len(report["embedded_pe"]) >= MAX_CANDIDATES:
-            warnings.append("Embedded PE candidate limit reached")
-            break
         if embedded.subsystem == 1:
             drv_path = f"drivers/rva-{item['rva']:08x}.sys"
             art = output.save(drv_path, blob)
@@ -1572,8 +1596,6 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
     report["packer_section_indicators"] = indicators
     address_budget = unpack_decode.Budget(MAX_SEARCH, clock.reading(unpack_decode.SEARCH_SECONDS))
     report["iocs"] = unpack_triage.extract_iocs(regions, xor_keys=tuple(k for k in keys if k), budget=address_budget)
-    if address_budget.exhausted:
-        warnings.append("The search for web addresses reached its time limit. Some may be missing.")
     rec_strings = unpack_triage.recover_stack_and_xorstr_strings(regions)
     if rec_strings:
         report["recovered_strings"] = rec_strings
@@ -1783,7 +1805,11 @@ class LayerWalker:
             self.limit_depth(entry)
             self.warnings.append(f"Nesting depth limit reached inside {name}")
         if later := self.seen_later.pop(entry["id"], None):
-            report["actions"] = list({tuple(item.values()): item for item in (*report.get("actions", ()), *later)}.values())
+            size = lambda path: path.stat().st_size if path.is_file() else 0
+            before = size(folder / NETWORK_LOG)
+            add_later(folder, report, *later)
+            self.output_left -= size(folder / NETWORK_LOG) - before
+            self.files_left -= not before and size(folder / NETWORK_LOG) > 0
             changed = True
         if changed and nested:
             before = sum((folder / name).stat().st_size for name in REPORT_FILES)
@@ -1996,8 +2022,13 @@ class LayerWalker:
         if (entry.get("origin") == REPACKED and not entry.get("unpacked") and
                 not entry.get("not_emulated") and not entry.get("depth_limit") and len(self.layers) == layer_id + 1):
             self.warnings.extend(f"{name}: {warning}" for warning in report["warnings"])
-            if report.get("actions"):
-                self.seen_later[entry["parent"]] = report["actions"]
+            log = None
+            if (report.get("network") or {}).get("event_count"):
+                log = json.loads((folder / NETWORK_LOG).read_text(encoding="utf-8"))
+            network = unpack_describe.network_actions(report)
+            actions = [item for item in report.get("actions", ()) if item not in network]
+            if actions or log:
+                self.seen_later[entry["parent"]] = actions, log
             shutil.rmtree(folder)
             self.forget(entry, *before)
             return
@@ -2269,7 +2300,9 @@ class LayerWalker:
                 key = original(child)["id"]
                 if runs(child):
                     digest = original(child)["sha256"]
-                    programs[digest] = max(programs.get(digest, evidence(child)), evidence(child))
+                    # An unpacked program is what the file becomes. Nothing was seen to start another file.
+                    proof = (RUN_RANK["released"], False) if child.get("origin") == REPACKED else evidence(child)
+                    programs[digest] = max(programs.get(digest, proof), proof)
                 if key not in checked and (deep or not runs(child)):
                     checked.add(key)
                     pending.extend(children.get(key, ()))
@@ -2278,13 +2311,16 @@ class LayerWalker:
         def furthest(items):
             """Of copies of one program, the one that was seen to start another, or that most came out of.
 
-            They can lie next to different files.
+            They can lie next to different files, and then lead to different programs.
             """
-            reached = [contains_program(item, deep=True) for item in items]
-            weights = [(max(programs.values()), len(programs)) for programs in reached]
+            weights, leading = [], []
+            for programs in (contains_program(item, deep=True) for item in items):
+                strongest = max(programs.values())
+                leading.append({digest for digest, proof in programs.items() if proof == strongest})
+                weights.append((strongest, len(leading[-1]), len(programs)))
             best = weights.index(max(weights))
-            if not uncertainty and any(weight == weights[best] and programs != reached[best]
-                                       for weight, programs in zip(weights, reached)):
+            if not uncertainty and any(weight[0] == weights[best][0] and not found <= leading[best]
+                                       for weight, found in zip(weights, leading)):
                 uncertainty["uncertain"] = True
             return items[best]
 

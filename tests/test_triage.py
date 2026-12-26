@@ -44,7 +44,14 @@ class UrlCleanupTests(unittest.TestCase):
         region = Region(".rdata", 0x1000, noise + b"http://panel.example.gg/gate.php\0", "file", 0)
         self.assertEqual(extract_iocs([region])["urls"], ["http://panel.example.gg/gate.php"])
         budget = Budget(seconds=-1)
-        self.assertEqual((extract_iocs([region], budget=budget)["urls"], budget.exhausted), ([], True))
+        found = extract_iocs([region], budget=budget)
+        self.assertEqual((found["urls"], found["incomplete"]), ([], ["urls"]))
+
+    def test_a_list_that_is_cut_says_so(self):
+        for count, incomplete in ((128, None), (129, ["registry", "urls"])):
+            text = b"".join(b"http://cdn%d.example.net/a\0HKCU\\Software\\Key%d\0" % (number, number) for number in range(count))
+            found = extract_iocs([Region(".rdata", 0x1000, text * 2, "file", 0)])
+            self.assertEqual((len(found["urls"]), len(found["registry"]), found.get("incomplete")), (128, 128, incomplete))
 
     def test_codeview_pdb_path_starts_after_the_age(self):
         blob = b"RSDS" + bytes(16) + struct.pack("<I", 1) + b"C:\\build\\program.PDB\0"

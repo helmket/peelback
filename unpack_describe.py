@@ -240,7 +240,7 @@ def _host(url):
 
 
 def actions(report):
-    """What the code did while the emulator ran it, as (what, detail) in the order of the report."""
+    """What the code did while the emulator ran it, in the order of the report."""
     found = []
     for record in report.get("backends") or ():
         seen = record.get("behavior") or {}
@@ -273,13 +273,21 @@ def actions(report):
         if seen.get("printed"):
             found.append(("Printed text", "\n".join(seen["printed"])))
         found += [("This list is not complete", f"Peelback lists only {kept}") for kept in seen.get("left_out", ())]
+    return _entries(found) + network_actions(report)
+
+
+def network_actions(report):
     network = report.get("network") or {}
     downloads = network.get("downloads", ())
-    found += [("Tried to download a file", f"{item['url']} to {item['file']}") for item in downloads]
+    found = [("Tried to download a file", f"{item['url']} to {item['file']}") for item in downloads]
     places = network.get("destinations", ())
     named = {_host(place) for place in places if "://" in place}
     found += [("Tried to reach", place) for place in places
               if place.casefold() not in named and place not in {item["url"] for item in downloads}]
     if more := network.get("destinations_left_out"):
         found.append(("This list is not complete", f"Peelback lists {more} more places only in network.json"))
+    return _entries(found)
+
+
+def _entries(found):
     return [{"what": what, "detail": detail} for what, detail in dict.fromkeys(found)]

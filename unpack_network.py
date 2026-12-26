@@ -282,8 +282,9 @@ class NetworkCapture:
 
 def write_merged(destination, reports):
     """One record of what several runs attempted, in their order and within the limits of a single run."""
-    events, dropped, captured = [], 0, 0
-    for run, report in enumerate(reports, 1):
+    events, dropped, captured, runs = [], 0, 0, 0
+    for report in reports:
+        first, runs = runs, runs + max((event.get("run", 1) for event in report["events"]), default=1)
         dropped += report["dropped_events"]
         for event in report["events"]:
             size = sum(body["captured_bytes"] for body in (event.get("payload"), *event.get("payloads", ())) if body)
@@ -291,7 +292,7 @@ def write_merged(destination, reports):
                 dropped += 1
                 continue
             captured += size
-            events.append({**event, "sequence": len(events) + 1, "run": run})
+            events.append({**event, "sequence": len(events) + 1, "run": first + event.get("run", 1)})
     return _write(destination, events, dropped, captured)
 
 

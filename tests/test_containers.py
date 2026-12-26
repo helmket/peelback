@@ -15,8 +15,8 @@ import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
-from unpack_formats import (MEI_MAGIC, FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream, detect_format,
-                            find_archive, find_libarchive, lock_of, passwords_to_try, SAMPLE_PASSWORDS)
+from unpack_formats import (MAX_NAME, MEI_MAGIC, FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream,
+                            detect_format, find_archive, find_libarchive, lock_of, passwords_to_try, SAMPLE_PASSWORDS)
 from unpack_triage import packer_evidence
 from unpack_wrappers import extract_asar, extract_pyinstaller
 
@@ -380,15 +380,15 @@ class ContainerTests(unittest.TestCase):
             archive.writestr("good", b"1")
             archive.writestr("bad", b"some text")
             archive.writestr("later", b"2")
-        for data in (packed.getvalue().replace(b"some text", b"SOME TEXT"), packed.getvalue()):
-            members = archive_members(data, "zip", 100, None, [], deadline=0)
-            self.assertEqual(next(members), ("good", b"1"))
-            with self.assertRaisesRegex(FormatError, "took too long"):
-                next(members)
-        only = io.BytesIO()
-        with zipfile.ZipFile(only, "w") as archive:
-            archive.writestr("good", b"1")
-        self.assertEqual(list(archive_members(only.getvalue(), "zip", 100, None, [], deadline=0)), [("good", b"1")])
+        now = [0]
+        with patch("unpack_formats.time.monotonic", lambda: now[0]):
+            for data in (packed.getvalue().replace(b"some text", b"SOME TEXT"), packed.getvalue()):
+                now[0], members = 0, archive_members(data, "zip", 100, None, [], deadline=1)
+                self.assertEqual(next(members), ("good", b"1"))
+                now[0] = 2
+                with patch.object(zipfile.ZipFile, "open") as opened, self.assertRaisesRegex(FormatError, "took too long"):
+                    next(members)
+                opened.assert_not_called()
 
     def test_zstandard_streams(self):
         one, two = bytes.fromhex("28b52ffd045829000068656c6c6fa36d9f88"), bytes.fromhex("28b52ffd045821000020796f756df6e117")
@@ -501,6 +501,23 @@ class ContainerTests(unittest.TestCase):
         warnings = []
         self.assertEqual(list(archive_members(blob, "asar", 1024, None, warnings)), [("ok", b"ok")])
         self.assertIn("invalid metadata: bad", warnings[0])
+
+    def test_a_long_folder_name_does_not_fill_the_report(self):
+        """It counts for every file in the folder, so 300 KB of input could become a report of 130 MB."""
+        from tests.test_cli import asar
+        files = {f"{number}.txt": {"offset": "0", "size": 1} for number in range(3)}
+        blob = asar({"files": {"d" * 200_000: {"files": {"e" * 200_000: {"files": files}}}}}, b"x")
+        packed = io.BytesIO()
+        with tarfile.open(fileobj=packed, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            for name in files:
+                member = tarfile.TarInfo("d" * 200_000 + "/" + name)
+                member.size = 1
+                archive.addfile(member, io.BytesIO(b"x"))
+        with tempfile.TemporaryDirectory() as folder:
+            items = extract_asar(blob, Path(folder), [])["items"]
+        for names in ([name for name, _ in archive_members(blob, "asar", 10, None, [])], [item["name"] for item in items],
+                      [name for name, _ in archive_members(packed.getvalue(), "tar", 10, None, [])]):
+            self.assertEqual([(name.rsplit("/", 1)[1], len(name)) for name in names], [(name, MAX_NAME) for name in files])
 
 
 class TextAndNoteTests(unittest.TestCase):

@@ -50,7 +50,8 @@ KNOWN_DLLS = {"ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi3
 SEC_IMAGE = 0x1000000
 MAX_DECOMPRESSED = 64 * 1024 * 1024
 MAX_COMMANDS = 32
-MAX_FILES_LISTED = 64
+MAX_FILES_LISTED = MAX_UNFOLLOWED_LISTED = 64
+MAX_LINES_LISTED = 40
 HOSTS_FILE = unpack_win32io.SYSTEM_DIR.casefold() + "\\drivers\\etc\\hosts"
 HOSTS = (b"# Copyright (c) 1993-2009 Microsoft Corp.\r\n#\r\n# localhost name resolution is handled within DNS itself.\r\n"
          b"#\t127.0.0.1       localhost\r\n#\t::1             localhost\r\n")
@@ -3279,17 +3280,23 @@ class ChildProcesses:
                 if (launch.run == "scheduled" and self.win32.registration_live(launch.registration)
                         and not self.win32.scheduled_version(launch)):
                     unfollowed.setdefault(launch.command, None)
-        written = self._written_files()
+        written, printed = self._written_files(), self.win32.printed.splitlines()
         full = [f"the first {limit} {what}" for what, limit, reached in (
             ("programs started", MAX_COMMANDS, len(self.commands) >= MAX_COMMANDS),
+            ("starts that it could not follow", MAX_UNFOLLOWED_LISTED, len(unfollowed) > MAX_UNFOLLOWED_LISTED),
             ("files written", MAX_FILES_LISTED, len(written) > MAX_FILES_LISTED),
             ("registry values written", MAX_VALUES, len(self.registry_written) >= MAX_VALUES),
             ("named locks (mutexes)", MAX_MUTEXES_LISTED, len(self.win32.mutexes) > MAX_MUTEXES_LISTED),
-            ("things ended, stopped or deleted", unpack_win32io.MAX_NOTES, len(self.win32.changes) >= unpack_win32io.MAX_NOTES))
+            ("things ended, stopped or deleted", unpack_win32io.MAX_NOTES, len(self.win32.changes) >= unpack_win32io.MAX_NOTES),
+            ("things that scripts do", unpack_win32io.MAX_NOTES, len(self.win32.script_actions) >= unpack_win32io.MAX_NOTES),
+            ("registry values that scripts write", unpack_win32io.MAX_SCRIPT_STARTS,
+             len(self.win32.registry_imports) >= unpack_win32io.MAX_SCRIPT_STARTS),
+            ("lines of printed text", MAX_LINES_LISTED,
+             len(printed) > MAX_LINES_LISTED or len(self.win32.printed) >= unpack_win32io.MAX_PRINTED))
             if reached]
         found = {
             "commands": self.commands,
-            "starts_not_followed": list(unfollowed)[:16],
+            "starts_not_followed": list(unfollowed)[:MAX_UNFOLLOWED_LISTED],
             "processes": [{"name": child.name, "memory_written": child.written, "code_started": child.code_started}
                           for child in self.children.values()],
             "files_written": written[:MAX_FILES_LISTED],
@@ -3302,7 +3309,7 @@ class ChildProcesses:
             "changes": [{"what": what, "detail": detail} for what, detail in self.win32.changes],
             "mutexes": list(self.win32.mutexes)[:MAX_MUTEXES_LISTED],
             "reboot_file_moves": [{"source": source, "target": target or None} for source, target in self.win32.reboot_moves],
-            "printed": self.win32.printed.splitlines()[:40],
+            "printed": printed[:MAX_LINES_LISTED],
         }
         return {name: items for name, items in found.items() if items}
 

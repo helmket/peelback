@@ -9,7 +9,7 @@ import time
 import zlib
 
 from unpack_formats import (ARCHIVE_FORMATS, CONTAINER_GUIDANCE, FormatError, Notes, asar_files, detect_format,
-                            find_archive, is_asar, pyinstaller_cookie)
+                            find_archive, is_asar, pyinstaller_cookie, short_name)
 
 
 MAX_WRAPPER_FILES = 512
@@ -102,7 +102,7 @@ class Members:
             path, number = Path(f"{number:04d}-{base}{suffix}"), number + 1
 
     def add(self, name, blob, declared=None, ended=True, **details):
-        limit = self.budget.add(blob, (name, declared, ended, details))
+        limit = self.budget.add(blob, (short_name(name), declared, ended, details))
         if limit:
             self.leave_out(f"{self.label} {limit} limit reached. Some members were not extracted.")
 
@@ -157,14 +157,14 @@ def extract_asar(data, out_dir, warnings=None, limit=MAX_WRAPPER_BYTES, files=MA
     outside = 0
     view = memoryview(data)
     for name, start, size in asar_files(data, external=members.skip):
+        if members.budget.passed_over > MAX_PASSED_OVER or members.late():
+            break
         if start is None:
             outside += 1
         elif size > limit:
             members.leave_out(f"Skipped ASAR member over output limit: {name}")
         else:
             members.add(name, view[start:start + size], size)
-        if members.budget.passed_over > MAX_PASSED_OVER or members.late():
-            break
     return members.report("asar", outside)
 
 

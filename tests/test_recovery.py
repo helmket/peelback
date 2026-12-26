@@ -1,6 +1,7 @@
 """Finding hidden executables, turning memory images back into files and rebuilding imports."""
 
 import base64
+from collections import Counter
 import gzip
 from hashlib import sha256
 import io
@@ -21,6 +22,8 @@ import zlib
 
 import unpack
 import unpack_child
+import unpack_describe
+import unpack_network
 import unpack_unicorn
 from unpack import PE, REPACKED, EmulationTime, LayerWalker, Output, Payload
 from unpack_carve import (changes_since_loading, find_pes, image_identity, is_itself, load_image, loaded_from, pe_at,
@@ -576,6 +579,43 @@ class LayerTests(unittest.TestCase):
         self.assertEqual([(layer, lost[0]) for layer, (lost,) in walker.lost.items()], [(0, "digest of a file that did not fit")])
         self.assertLessEqual(room, LayerWalker(None, opts, None).output_left - used)
 
+    def test_the_network_log_of_a_reopened_program_is_kept(self):
+        def recover(data, name, opts, output, clock, *, found, reopened, **_):
+            hosts = [f"host{number}.example" for number in range(40)] if reopened else ["first.example"]
+            events = [{"api": "connect", "host": host, "sequence": number} for number, host in enumerate(hosts, 1)]
+            log = output.folder / unpack.NETWORK_LOG
+            log.parent.mkdir(parents=True)
+            saved = unpack_network.write_merged(log.parent, [{"events": events, "dropped_events": 0}])
+            if not reopened:
+                found.append(Payload("rebuilt.exe", REPACKED, PROGRAM + b"inner", "started", None, None))
+            report = {"format": "pe", "input": {"name": str(name)}, "status": "inspected", "warnings": [], "layers": [],
+                      "backends": [{"backend": "unicorn", "status": "completed", "artifacts": [saved]}],
+                      "network": unpack.network_record(output.folder)}
+            return {**report, "actions": unpack_describe.actions(report)}
+
+        opts = SimpleNamespace(recursive=True, max_output=16, max_depth=6, time_limit=60, libarchive=None)
+        with tempfile.TemporaryDirectory() as folder, patch.object(unpack, "recover_pe", side_effect=recover):
+            stage = Path(folder)
+            (stage / "layers").mkdir()
+            walker = LayerWalker(stage, opts, None)
+            entry = walker.visit(PROGRAM, "a.exe", None, 0)
+            place = (stage / entry["pe_report"]).parent
+            report = json.loads((place / "report.json").read_text(encoding="utf-8"))
+            log = (place / report["network"]["path"]).read_bytes()
+        self.assertEqual(len(walker.layers), 1)
+        self.assertEqual([(event["run"], event["host"]) for event in json.loads(log)["events"]][:2],
+                         [(1, "first.example"), (2, "host0.example")])
+        self.assertEqual({report["network"]["sha256"], report["backends"][0]["artifacts"][0]["sha256"]}, {sha256(log).hexdigest()})
+        self.assertEqual([item["detail"] for item in report["actions"][::32]],
+                         ["first.example", "Peelback lists 9 more places only in network.json"])
+
+    def test_many_copies_of_one_program_hide_no_other(self):
+        found = [(None, b"", {"sha256": name}) for name in ["same"] * 600 + ["other"]]
+        self.assertEqual(Counter(item[2]["sha256"] for item in unpack.different(found, [])), {"same": 16, "other": 1})
+        warnings = []
+        self.assertEqual(len(list(unpack.different([(None, b"", {"sha256": number}) for number in range(600)], warnings))), 512)
+        self.assertEqual(len(warnings), 1)
+
     def test_a_layer_that_may_be_set_to_run_later_says_so(self):
         walker = self.walker((None, "decoded", {"format": "zip", "depth": 0}))
         way = Launch("C:\\a.exe", "a.exe", run=None, uncertain=True, later=True, how="Scheduled task")
@@ -671,6 +711,24 @@ class LayerTests(unittest.TestCase):
         for item in walker.layers[:3]:
             del item["executable"]
         self.assertTrue(walker.final_result()["uncertain"])
+        # Each copy started another program. That one of them also wrote a file does not settle it.
+        helper = (4, "inspected", {"run": "released", "sha256": "helper"})
+        started = [(at, "inspected", {"run": "started", "sha256": name}) for at, name in ((3, "A"), (4, "B"))]
+        copies = [(at, "payload-extracted", {"sha256": "copy"}) for at in (1, 2)]
+        walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner, *copies, *started, helper)
+        for item in walker.layers[:3]:
+            del item["executable"]
+        found = walker.final_result()
+        self.assertEqual((found["layer"], found["uncertain"]), (6, True))
+        # What the unpacked copy did counts, and not that it was unpacked.
+        unpacked = [(at, "payload-extracted", {"origin": REPACKED, "run": "started", "sha256": "unpacked"}) for at in (3, 4)]
+        children = [(at, "inspected", {"run": run, "sha256": name}) for at, run, name in
+                    ((5, "released", "A"), (5, "released", "B"), (6, "started", "C"))]
+        walker = self.walker((None, "decoded", {"format": "zip"}), inner, inner, *copies, *unpacked, *children)
+        for item in walker.layers[:3]:
+            del item["executable"]
+        found = walker.final_result()
+        self.assertEqual((found["layer"], "uncertain" in found), (9, False))
 
     def test_a_bundled_library_alone_is_not_the_main_program(self):
         walker = self.walker((None, "decoded", {"format": "dotnet-bundle"}), (0, "extracted", {"dll": True}))

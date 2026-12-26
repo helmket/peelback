@@ -818,13 +818,19 @@ function programPanels(row) {
     const hosts = [...new Set(engine.list(doc.iocs?.urls).map(url => {
       try { return new URL(url).host; } catch { return null; }
     }).filter(Boolean))];
+    const some = (items, count, kind) => {
+      const more = items.length - count;
+      const partial = engine.list(doc.iocs?.incomplete).includes(kind);
+      if (!items.length) return partial ? 'None found, but only a part of the file was searched' : '';
+      return items.slice(0,count).join(', ') +
+        (more > 0 ? ' and ' + (partial ? 'at least ' : '') + more + ' more' : partial ? ' and possibly more' : '');
+    };
     fact('Date in the file',doc.about.built);
     fact('Copyright',doc.about.version_info?.LegalCopyright);
     fact('Built with',builtWith(doc).join(', '));
     fact('Functions it offers by name',doc.exports?.exports?.length ? fmt(doc.exports.exports.length) : '');
-    fact('Web addresses in its text',hosts.slice(0,12).join(', ') + (hosts.length > 12 ? ' and ' + (hosts.length - 12) + ' more' : ''));
-    const registry = engine.list(doc.iocs?.registry);
-    fact('Registry paths in its text',registry.slice(0,6).join(', ') + (registry.length > 6 ? ' and ' + (registry.length - 6) + ' more' : ''));
+    fact('Web addresses in its text',some(hosts,12,'urls'));
+    fact('Registry paths in its text',some(engine.list(doc.iocs?.registry),6,'registry'));
     if (facts.childElementCount) about.append(facts);
     panels.push(about);
   }

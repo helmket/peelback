@@ -99,7 +99,7 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
     """
     deadline = time.monotonic() + timeout
     ways = start.others
-    data, waiting, seen, commands, runs = start.data, [start, *ways], set(), [], []
+    data, waiting, seen, commands, restarts, runs = start.data, [start, *ways], set(), [], [], []
     best, most, chosen = None, -1, None
     errors = []
     attempted = 0
@@ -111,7 +111,10 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
         attempted += 1
         folder = destination / f"run{attempted}"
         source_overlay = None
+        restart = attempted > 1 and start not in ways  # The others are how something else starts it, or a try of Peelback.
         try:
+            if restart and checkpoint is not None:
+                atomic_write(folder / "early" / "restart", b"")
             image = pe if start.data == data else type(pe).parse(start.data)
             if image is not pe:
                 _, overlay = image.appended(start.data)
@@ -137,6 +140,7 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
         elif source_overlay is not None:
             details["source_overlay"] = source_overlay
         commands.append(start.command)
+        restarts += [start.command] * restart
         runs.append((folder, details))
         worth = _worth(result, folder, data)
         if worth > most or worth == most and start not in ways:  # A later step of the same loader says more.
@@ -149,7 +153,7 @@ def follow_starts(pe, start, destination, timeout, sys32_dir, checkpoint=None):
         gc.collect()  # The hooks of the finished emulator refer to it, so its memory is only free after this.
     if checkpoint is not None:
         return errors
-    return _finish(best, chosen, destination, data, commands, runs, errors, ways)
+    return _finish(best, chosen, destination, data, commands, restarts, runs, errors)
 
 
 def _merge_evidence(details, runs):
@@ -191,16 +195,14 @@ def _merge_network(runs, chosen, artifacts):
     artifacts[:] = [item for item in artifacts if item["name"] != record["name"]] + [record]
 
 
-def _finish(best, chosen, destination, data, commands, runs, errors, ways):
+def _finish(best, chosen, destination, data, commands, restarts, runs, errors):
     details = best.details if isinstance(best, NothingUnpacked) else best[4]
     if errors:
         details["emulator_error"] = "; ".join(dict.fromkeys(errors))
     if len(runs) > 1:
         _merge_evidence(details, runs)
         _merge_network(runs, chosen, [] if isinstance(best, NothingUnpacked) else best[3])
-        # Peelback itself tries copies of a file in other folders. Nothing was seen to start them.
-        tried = {way.command for way in ways if not way.launch.run}
-        details.update(behavior=_merge([run for _, run in runs]), restarts=[item for item in commands[1:] if item not in tried])
+        details.update(behavior=_merge([run for _, run in runs]), restarts=restarts)
         if not isinstance(best, NothingUnpacked):
             _gather(details, chosen, runs, data)
         log = BackendLog()
@@ -270,6 +272,7 @@ def _read_run(folder, data, ending):
             record.update(oep=None, artifacts=[])
     # The rename commits the whole file, even if the process died before the next journal record.
     record["rebuilt"] = (folder / "rebuilt.exe").is_file()
+    record["restart"] = (early / "restart").is_file()
     overlay = early / "source-overlay.bin"
     if overlay.is_file():
         details["source_overlay"] = overlay.read_bytes()
@@ -324,6 +327,7 @@ def run_unicorn(pe, start, destination, timeout, sys32_dir=None):
         receiver.close()
     error = _ended(process, late, timeout) if reply is None else (reply.get("details") or {}).get("emulator_error")
     errors, commands, runs = (reply or {}).get("errors", []), [], []
+    restarts = []
     if error:
         errors.append(error)
     best, most, chosen = None, -1, None
@@ -339,13 +343,14 @@ def run_unicorn(pe, start, destination, timeout, sys32_dir=None):
         if worth > most or worth == most and record["prefer_later"]:
             best, most, chosen = result, worth, folder
         commands.append(record["command"])
+        restarts += [record["command"]] * record["restart"]
         runs.append((folder, details))
     if not runs:
         shutil.rmtree(destination, ignore_errors=True)
         if reply is None:
             raise RuntimeError(error)
         raise NothingUnpacked(reply["nothing"], reply["details"])
-    _, rebuilt, oep, artifacts, details = _finish(best, chosen, destination, start.data, commands, runs, errors, start.others)
+    _, rebuilt, oep, artifacts, details = _finish(best, chosen, destination, start.data, commands, restarts, runs, errors)
     image = destination / "unpacked.bin"
     mapped = image.read_bytes() if image.is_file() else b""
     if rebuilt:  # The caller saves this one under its own name.

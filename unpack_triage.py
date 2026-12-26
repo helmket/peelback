@@ -4,6 +4,7 @@ from collections import Counter
 import datetime
 from hashlib import md5, sha256
 import functools
+from itertools import chain
 import json
 import math
 import operator
@@ -20,6 +21,7 @@ from unpack_formats import BUNDLE_SIGNATURE, detect_format, find_archive, instal
 
 MAX_IOC_ITEMS = 128
 MAX_SCAN_BYTES = 64 * 1024 * 1024
+MAX_XOR_SCAN = 2 * 1024 * 1024  # In one region, for each key.
 
 URL_RE = re.compile(rb"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]{4,160}")
 URL_WIDE_RE = re.compile(rb"(?:h\x00t\x00t\x00p\x00(?:s\x00)?:\x00/\x00/\x00)(?:[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%\-]\x00){4,160}")
@@ -1401,101 +1403,85 @@ def found_urls(blob, budget=None):
     for pattern, codec in ((URL_RE, "ascii"), (URL_WIDE_RE, "utf-16le")):
         seen = set()
         for match in pattern.finditer(blob):
+            if budget is not None and not budget.spend():
+                return
             raw = match.group()
             if raw in seen:
                 continue
             seen.add(raw)
-            if budget is not None and not budget.spend():
-                return
             for url in clean_urls(raw.decode(codec, "ignore").rstrip(".,;\"')]>")):
                 if not any(noise in url.lower() for noise in NOISY_URL_DOMAINS):
                     yield url.rstrip(".,;\"')]>")
 
 
 def extract_iocs(regions, xor_keys=(), budget=None):
-    """Extract bounded URL, IPv4, device, registry, PDB, and optional XOR-decoded string IOCs."""
-    urls, ips, devices, reg_keys, pdbs = set(), set(), set(), set(), set()
-    xor_hits = []
-    scanned = 0
+    """Extract bounded URL, IPv4, device, registry, PDB, and optional XOR-decoded string IOCs.
 
-    for region in regions:
-        if scanned >= MAX_SCAN_BYTES:
-            break
-        blob = region.data[:min(len(region.data), MAX_SCAN_BYTES - scanned)]
-        scanned += len(blob)
+    incomplete names the kinds of which the file can hold more.
+    """
+    found, cut = {kind: {} for kind in ("urls", "ipv4", "devices", "registry", "pdbs", "xor_iocs")}, set()
 
-        for url in found_urls(blob, budget) if budget is None else budget.timed(found_urls(blob, budget)):
-            if len(urls) >= MAX_IOC_ITEMS:
-                break
-            urls.add(url)
+    def keep(kind, items, limit=MAX_IOC_ITEMS):
+        for key, item in items:
+            if key not in found[kind]:
+                if len(found[kind]) >= limit:
+                    cut.add(kind)
+                    break
+                found[kind][key] = item
 
-        for m in IPV4_RE.finditer(blob):
-            if len(ips) >= MAX_IOC_ITEMS:
-                break
-            ip = m.group(0).decode("ascii")
-            first = int(ip.split(".", 1)[0])
-            if first not in (0, 255) and not ip.startswith(("0.", "255.") + OID_PREFIXES):
-                # Skip obvious 4-part software versions preceded by 'v' or 'version'
-                ctx = blob[max(0, m.start() - 12):m.start()].lower()
-                if b"ver" in ctx or ctx.endswith(b"v"):
-                    continue
-                ips.add(ip)
+    def texts(pattern, codec="ascii"):
+        for match in pattern.finditer(blob):
+            text = match.group().decode(codec, "ignore").strip()
+            yield text, text
 
-        for m in DEVICE_RE.finditer(blob):
-            if len(devices) >= MAX_IOC_ITEMS:
-                break
-            devices.add(m.group(0).decode("ascii", "ignore"))
-        for m in DEVICE_WIDE_RE.finditer(blob):
-            if len(devices) >= MAX_IOC_ITEMS:
-                break
-            devices.add(m.group(0).decode("utf-16le", "ignore"))
-
-        for m in REG_RE.finditer(blob):
-            if len(reg_keys) >= MAX_IOC_ITEMS:
-                break
-            reg_keys.add(m.group(0).decode("ascii", "ignore").strip())
-        for m in REG_WIDE_RE.finditer(blob):
-            if len(reg_keys) >= MAX_IOC_ITEMS:
-                break
-            reg_keys.add(m.group(0).decode("utf-16le", "ignore").strip())
-
-        for m in PDB_RE.finditer(blob):
-            if len(pdbs) >= 32:
-                break
-            raw_pdb = m.group(1)
-            if all(32 <= b < 127 for b in raw_pdb):
-                pdbs.add(raw_pdb.decode("ascii"))
-
-        for key in xor_keys:
-            if not key or len(xor_hits) >= 64:
+    def addresses():
+        for match in IPV4_RE.finditer(blob):
+            ip = match.group().decode("ascii")
+            if int(ip.split(".", 1)[0]) in (0, 255) or ip.startswith(OID_PREFIXES):
                 continue
-            table = bytes(b ^ key for b in range(256))
-            decoded = blob[:min(len(blob), 2 * 1024 * 1024)].translate(table)
-            for pat in (URL_RE, DEVICE_RE, REG_RE):
-                for m in pat.finditer(decoded):
-                    if len(xor_hits) >= 64:
-                        break
-                    val = m.group(0).decode("ascii", "ignore")
-                    if pat is URL_RE:
-                        found = clean_urls(val)
-                        if not found:
-                            continue
-                        val = found[0]
-                    xor_hits.append({
-                        "xor_key": key,
-                        "section": region.section,
-                        "rva": region.rva + m.start(),
-                        "value": val,
-                    })
+            # Skip obvious 4-part software versions preceded by 'v' or 'version'
+            before = blob[max(0, match.start() - 12):match.start()].lower()
+            if b"ver" not in before and not before.endswith(b"v"):
+                yield ip, ip
 
-    return {
-        "urls": sorted(urls),
-        "ipv4": sorted(ips),
-        "devices": sorted(devices),
-        "registry": sorted(reg_keys),
-        "pdbs": sorted(pdbs),
-        "xor_iocs": xor_hits,
-    }
+    def debug_files():
+        for match in PDB_RE.finditer(blob):
+            if all(32 <= byte < 127 for byte in match.group(1)):
+                path = match.group(1).decode("ascii")
+                yield path, path
+
+    def hidden(key):
+        decoded = blob[:MAX_XOR_SCAN].translate(bytes(byte ^ key for byte in range(256)))
+        for pattern in (URL_RE, DEVICE_RE, REG_RE):
+            for match in pattern.finditer(decoded):
+                values = [match.group().decode("ascii", "ignore")]
+                if pattern is URL_RE:
+                    values = clean_urls(values[0])[:1]
+                for value in values:
+                    rva = region.rva + match.start()
+                    yield (key, rva, value), {"xor_key": key, "section": region.section, "rva": rva, "value": value}
+
+    scanned = 0
+    for region in regions:
+        blob = region.data[:MAX_SCAN_BYTES - scanned]
+        scanned += len(blob)
+        urls = found_urls(blob, budget)
+        keep("urls", ((url, url) for url in (urls if budget is None else budget.timed(urls))))
+        keep("ipv4", addresses())
+        keep("devices", chain(texts(DEVICE_RE), texts(DEVICE_WIDE_RE, "utf-16le")))
+        keep("registry", chain(texts(REG_RE), texts(REG_WIDE_RE, "utf-16le")))
+        keep("pdbs", debug_files(), 32)
+        for key in filter(None, xor_keys):
+            keep("xor_iocs", hidden(key), 64)
+            if len(blob) > MAX_XOR_SCAN:
+                cut.add("xor_iocs")
+        if len(blob) < len(region.data):
+            cut |= found.keys()
+            break
+    if budget is not None and budget.exhausted:
+        cut.add("urls")
+    return {**{kind: list(items.values()) if kind == "xor_iocs" else sorted(items) for kind, items in found.items()},
+            **({"incomplete": sorted(cut)} if cut else {})}
 
 
 def clear_mapped_certificate(view):
@@ -2014,6 +2000,8 @@ def render_summary_markdown(report, read_report=None):
                     lines.append(f"- **{label} ({len(vals)}):** {sample}{more}")
             if iocs.get("xor_iocs"):
                 lines.append(f"- **XOR-decoded IOCs:** {len(iocs['xor_iocs'])} hits (see `report.json`)")
+            if iocs.get("incomplete"):
+                lines.append("- The file can hold more of these than the report lists.")
 
         rec_strings = report.get("recovered_strings") or []
         if rec_strings:
