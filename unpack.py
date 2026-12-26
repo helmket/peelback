@@ -1895,6 +1895,8 @@ class LayerWalker:
                 self.seen[digest] = prior
         if digest in self.starts:
             self.starts[digest] = {state: item for state, item in self.starts[digest].items() if item is not entry}
+        if lost := self.lost.pop(entry["id"], None):
+            self.lost.setdefault(entry["parent"], []).extend(lost)
         if entry.get("path", "").startswith(f"layers/{entry['id']:04d}-"):
             (self.stage / entry["path"]).unlink()
             self.output_left += entry["size"]
@@ -2685,7 +2687,7 @@ def main():
                 password = stream.read(4097)
             if len(password) > 4096 or b"\0" in password:
                 raise FormatError("Archive password file must contain at most 4096 bytes without NUL")
-            password = password.rstrip(b"\r\n")
+            password = password.removesuffix(b"\n").removesuffix(b"\r")  # One line end. The rest belongs to the password.
             if not password:
                 raise FormatError("Archive password file is empty")
             if opts.input and opts.input.samefile(opts.password_file):

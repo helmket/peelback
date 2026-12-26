@@ -578,7 +578,6 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
             end = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
             if end >= 0 and end + 22 + int.from_bytes(data[end + 20:end + 22], "little") > len(data):
                 warnings.append("The ZIP archive comment is truncated.")
-            aes = {}
             for member in archive.infolist():
                 file_type = stat.S_IFMT(member.external_attr >> 16)
                 name = member.orig_filename
@@ -590,8 +589,16 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                 if member.file_size > limit:
                     warnings.skip(f"Skipped ZIP member over output limit: {name}")
                     continue
-                if member.compress_type == 99:
-                    aes[name.encode("utf-8" if member.flag_bits & 0x800 else "cp437")] = name
+                if member.compress_type == 99:  # Python does not read AES encryption.
+                    if find_libarchive(archive_library) is None:
+                        warnings.skip(f"Skipped ZIP member {name[:200]}: AES encryption requires libarchive")
+                        continue
+                    try:
+                        for _, contents in libarchive_members(zip_of_one(data, member), kind, limit, password, warnings,
+                                                              archive_library, name):
+                            yield name, contents
+                    except FormatError as exc:
+                        warnings.skip(f"Skipped ZIP member {name[:200]}: {exc}", lock_of(str(exc)))
                     continue
                 encrypted, lock = member.flag_bits & 1, None
                 for guess in passwords_to_try(password) if encrypted else (None,):
@@ -612,8 +619,6 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                     warnings.skip(f"Skipped ZIP member {name[:200]}: {problem}", lock)
                     continue
                 yield name, contents
-            if aes:  # Python does not read AES encryption.
-                yield from libarchive_members(data, kind, limit, password, warnings, archive_library, aes)
     elif kind == "asar":
         outside = 0
         for name, start, size in asar_files(data, external=warnings.skip):
@@ -667,7 +672,28 @@ def find_libarchive(archive_library):
     return None
 
 
-def libarchive_members(data, kind, limit, password, warnings, archive_library, only=None):
+def zip_of_one(data, member):
+    """An archive with only this member under a plain name. Two members of one archive can have the same name."""
+    start = member.header_offset + 30
+    if not 30 <= start <= len(data):
+        raise FormatError("Its header is outside the archive")
+    start += sum(struct.unpack_from("<HH", data, start - 4))
+    packed = data[start:start + member.compress_size]
+    if len(packed) < member.compress_size:
+        raise FormatError("The archive ends inside it")
+    extra, at = b"", 0
+    while at + 4 <= len(member.extra):
+        end = at + 4 + int.from_bytes(member.extra[at + 2:at + 4], "little")
+        if member.extra[at:at + 2] == b"\x01\x99":
+            extra = member.extra[at:end]
+        at = end
+    common = struct.pack("<HHHHHIIIHH", 51, member.flag_bits & 7, 99, 0, 33, member.CRC, member.compress_size, member.file_size, 6, len(extra))
+    local = b"PK\x03\x04" + common + b"member" + extra + packed
+    central = b"PK\x01\x02" + struct.pack("<H", 51) + common + bytes(14) + b"member" + extra
+    return local + central + struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 1, 1, len(central), len(local), 0)
+
+
+def libarchive_members(data, kind, limit, password, warnings, archive_library, label=None):
     library = find_libarchive(archive_library)
     if library is None:
         raise FormatError(f"{kind} archive support requires libarchive. Pass its path with --libarchive.")
@@ -726,13 +752,11 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, o
         while True:
             result = next_entry(reader, c.byref(entry))
             if result == 1:
-                for name in (only or {}).values():
-                    warnings.skip(f"Skipped {kind} member {name}: not found in the archive")
                 return
             require_ok(result)
             raw = utf8_name and utf8_name(entry) or entry_name(entry) or b"member"
-            name = raw.decode("utf-8", "replace") if only is None else only.pop(raw, None)
-            if entry_type(entry) != stat.S_IFREG or hardlink(entry) is not None or name is None:
+            name = label or raw.decode("utf-8", "replace")
+            if entry_type(entry) != stat.S_IFREG or hardlink(entry) is not None:
                 require_ok(skip(reader))
                 continue
             if entry_size(entry) > limit:

@@ -16,7 +16,7 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(found[-1]["area"], "Program basics")
         areas = {area["area"]: area for area in found}
         self.assertEqual({name: [item["can"] for item in area["abilities"]] for name, area in areas.items() if area["abilities"]}, {
-            "Files and folders": ["read and write files", "delete files"], "Registry": ["change the registry"],
+            "Files and folders": ["open or create files", "delete files"], "Registry": ["change the registry"],
             "Network": ["connect to other computers"],
             "Other programs and services": ["write into other programs or run code inside them"]})
         self.assertEqual(areas["Files and folders"]["functions"], ["CreateFileW", "DeleteFileA"])
@@ -27,6 +27,7 @@ class DescribeTests(unittest.TestCase):
         def can(*names):
             return [item["can"] for area in capabilities({"kernel32.dll": list(names)}) for item in area["abilities"]]
 
+        self.assertEqual((can("ReadFile"), can("WriteFileEx"), can("NtCreateFile")), (["read files"], ["write files"], ["open or create files"]))
         self.assertEqual(can("TerminateProcess"), [])  # Every program that Visual C++ builds has it.
         self.assertEqual(can("TerminateProcess", "OpenProcess"), ["end other programs"])
         self.assertEqual(can("IsDebuggerPresent"), [])

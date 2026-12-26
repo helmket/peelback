@@ -39,7 +39,7 @@ function serve() {
     await page.goto(origin + '/');
     assert.equal(await page.title(),'Peelback');
     const hash = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
-    const record = Buffer.from('test data');
+    const record = Buffer.from('test\0data');
     const json = (name, doc) => ({name, mimeType:'application/json', buffer:Buffer.from(JSON.stringify(doc))});
     await page.setInputFiles('#files',[
       ...['record.bin','copy.bin'].map(name => ({name, mimeType:'application/octet-stream', buffer:record})),
@@ -52,7 +52,8 @@ function serve() {
         capabilities:[{area:'Registry',count:4,abilities:[{can:'read the registry'}],functions:['RegOpenKeyA','RegCloseKey']},
           {area:'Network',count:1,abilities:[],functions:['connect']},{area:'Program basics',count:9,abilities:[],functions:[]}],
         reconstruction_quality:{imports:{complete:false}}}),
-      json('network.json',{mode:'offline',events:[{api:'read',sequence:1,payload:{text_utf8:'ok'}}]})
+      json('network.json',{mode:'offline',events:[{api:'read',sequence:1,payload:{text_utf8:'ok'}}]}),
+      {name:'Program.cs',mimeType:'text/plain',buffer:Buffer.from('class Program {}')}
     ]);
     await page.getByText('2 of 5 rebuild checks confirmed').waitFor();
     await page.getByText('2 of 2 hashes matched').waitFor();
@@ -73,6 +74,8 @@ function serve() {
     await page.locator('#previewBody').filter({hasText:'rebuilt_pe'}).waitFor();
     await page.locator('#previewPicker select').selectOption('record.bin');
     await page.locator('#previewBody').filter({hasText:'74 65 73 74'}).waitFor();
+    await page.locator('#previewPicker select').selectOption('Program.cs');
+    await page.locator('#previewBody').filter({hasText:'class Program {}'}).waitFor();
     await page.keyboard.press('Escape');
     await page.locator('#preview').waitFor({state:'hidden'});
     assert.ok(await viewReport.evaluate(button => document.activeElement === button));

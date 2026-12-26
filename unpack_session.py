@@ -113,7 +113,7 @@ def load(path, parser, opts):
     if options(opts) != defaults:
         raise FormatError("Replay uses saved analysis settings. Supply only input, output and external paths.")
     if session.get("sources") != fingerprints(sources()):
-        raise FormatError("Peelback scripts or bundled rules differ from the saved session")
+        print("Warning: Peelback has changed since the saved session, so results can differ", file=sys.stderr)
     current = {"peelback": VERSION, **integrity.versions()}
     if session.get("versions") != current:
         print("Warning: runtime versions differ from the saved session", file=sys.stderr)

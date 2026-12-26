@@ -541,6 +541,8 @@ class LayerTests(unittest.TestCase):
         def recover(data, name, opts, output, clock, *, found, reopened, **_):
             if not reopened:
                 found.append(Payload("rebuilt.exe", REPACKED, PROGRAM + b"inner", "started", None, None))
+            else:
+                output.dropped.append("digest of a file that did not fit")
             return {"format": "pe", "input": {"name": str(name)}, "status": "inspected", "warnings": [], "layers": [],
                     "actions": seen[:1] if not reopened else seen}
 
@@ -554,6 +556,7 @@ class LayerTests(unittest.TestCase):
             report = json.loads((stage / entry["pe_report"]).read_text(encoding="utf-8"))
             used = sum(path.stat().st_size for path in stage.rglob("*") if path.is_file())
         self.assertEqual((len(walker.layers), report["actions"]), (1, seen))
+        self.assertEqual([(layer, lost[0]) for layer, (lost,) in walker.lost.items()], [(0, "digest of a file that did not fit")])
         self.assertLessEqual(room, LayerWalker(None, opts, None).output_left - used)
 
     def test_a_layer_that_may_be_set_to_run_later_says_so(self):

@@ -318,7 +318,8 @@ class QueueTests(unittest.TestCase):
             b"UEsDBBQAAQAAALQjml2TaIS8EwAAAAcAAAAFAAAAYS50eHRR3zRMHGNwWJegOAO/LdIgC5FFUEsBAj8DFAABAAAAtCOaXZNohLwT"
             b"AAAABwAAAAUAJAAAAAAAAAAggKSBAAAAAGEudHh0CgAgAAAAAAABABgAPhO+AiSV3QEAAAAAAAAAAAAAAAAAAAAAUEsFBgAAAAAB"
             b"AAEAVwAAADYAAAAAAA==")
-        for password, status in (("secret", "decoded"), ("", "partial"), ("%E2%82%AC" * 85, "partial")):  # As long as allowed.
+        for password, status in (("secret", "decoded"), ("", "partial"), ("secret%0A", "partial"),
+                                 ("%E2%82%AC" * 85, "partial")):  # As long as allowed.
             thread, _ = self.start_worker()
             code, _, data = self.server.request(locked, **{"X-Peelback-File": "%C3%A9" * 118 + ".zip",
                                                            "X-Peelback-Password": password})

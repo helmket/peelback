@@ -117,6 +117,49 @@ test('CLI manifests survive review export and older review snapshots still open'
   assert.ok(engine.isSession({schema:'unpacker-review/1'}));
 });
 
+test('a file from inside a sample never counts as a document of Peelback', () => {
+  const report = extra => ({format:'pe',input:{name:'a'},...extra});
+  const log = {mode:'offline-simulated',events:[]};
+  const kept = (files,extracted) => {
+    const rows = new Map(Object.entries(files).map(([path,doc]) => [path,{path,doc,extracted}]));
+    return [...engine.dropForeign(rows).values()].filter(row => row.doc).map(row => row.path);
+  };
+  const output = {
+    'report.json':report({network:{path:'backends/unicorn/network.json'},layers:[{pe_report:'pe/0001/report.json'},
+      {pe_report:'layers/0002-b.json'},{pe_report:'../../out2/x.json'},{pe_report:5}]}),
+    'integrity.json':report(),'session.json':{schema:'peelback-session/1',inputs:[]},'backends/unicorn/network.json':log,
+    'pe/0001/report.json':report({network:{path:'network.json'}}),'pe/0001/network.json':log};
+  const foreign = {'layers/0002-b.json':report(),'wrappers/asar/report.json':report(),'wrappers/asar/network.json':log,
+    'wrappers/asar/app/report.json':report({layers:[{pe_report:'c/report.json'}]}),'wrappers/asar/app/c/report.json':report(),
+    'pe/0001/layers/session.json':{schema:'peelback-session/1',inputs:[]},'pe/0009/report.json':report()};
+  const at = (folder,files) => Object.fromEntries(Object.entries(files).map(([path,doc]) => [folder + path,doc]));
+  for (const folder of ['','a.exe.unpacked/','runs/one/']) {
+    for (const extracted of [false,true]) {
+      assert.deepEqual(kept(at(folder,{...foreign,...output}),extracted),Object.keys(at(folder,output)));
+    }
+  }
+  // Reports that the user adds next to each other, and a folder that was unpacked at once.
+  const many = {'report.json':report(),'older.json':report(),...at('two/',output),'two-2/report.json':report()};
+  assert.deepEqual(kept({...many,...at('two/',foreign)}),Object.keys(many));
+  const batch = {'out/report.json':report({format:'batch',items:[{report:'items/0000-a/report.json'}]}),'out/items/0000-a/report.json':report()};
+  assert.deepEqual(kept({...batch,'out/items/0000-a/layers/x.json':report(),'out/items/0001-b/report.json':report()}),Object.keys(batch));
+  assert.deepEqual(kept({'x/a.json':report(),'network.json':log}),['x/a.json','network.json']);
+  assert.deepEqual(kept({'x.zip.contents/a.json':report()},true),[]);
+  assert.ok(!engine.isReport({format:'x',input:'y'}));
+});
+
+test('the outermost report comes first and text is known by its bytes', () => {
+  const doc = {format:'pe',input:{}};
+  const rows = new Map(['out/pe/0001/report.json','out/integrity.json','out/a.bin','out/report.json'].map(path =>
+    [path,{path,doc:path.endsWith('.json') ? doc : undefined}]));
+  assert.deepEqual(engine.reports(rows).map(row => row.path),['out/integrity.json','out/report.json','out/pe/0001/report.json']);
+  const bytes = text => new TextEncoder().encode(text);
+  for (const text of ['using System;\r\n','; ModuleID = \'x\'\n','é'.repeat(9),'']) assert.ok(engine.isText(bytes(text)));
+  assert.ok(engine.isText(bytes('é').subarray(0,1)));
+  assert.ok(engine.isText(Uint8Array.of(255,254,65,0)));
+  for (const data of [Uint8Array.of(77,90,144,0),Uint8Array.of(233,65),bytes('a\0')]) assert.ok(!engine.isText(data));
+});
+
 test('malformed JSON is isolated to its file',async () => {
   const row = await engine.inspect(new Blob(['{']),'invalid.json');
   assert.ok(row.error);
@@ -504,7 +547,8 @@ test('files that only document a run are told apart from what was found', () => 
   for (const path of ['a/report.json','a/pe/0001/report.json','a/summary.md','a/backends/unicorn/unpacked.bin','a/sections/x.text','session.json']) {
     assert.ok(engine.workingFile(path),path);
   }
-  for (const path of ['a.exe','a/images/rebuilt.exe','a/layers/0001-report.json.exe','a/resources/manifest.xml']) {
+  for (const path of ['a.exe','a/images/rebuilt.exe','a/layers/0001-report.json.exe','a/resources/manifest.xml',
+    'a/wrappers/asar/sections/x.js','a/pe/0001/wrappers/pyinstaller/report.json']) {
     assert.ok(!engine.workingFile(path),path);
   }
 });
@@ -558,6 +602,26 @@ test('contents behind a password, unread file types and failed batch files are n
   const item = await engine.assess({doc,path:'report.json'},new Map([['items/1/report.json',{sha256:'x',doc:failed}]]));
   assert.deepEqual(item.checks,[]);
   assert.match(engine.describeResult(doc,item).messages[0],/1 of 1 file could not be unpacked/);
+  doc.items[0].report_sha256 = 'x';
+  for (const [files,state] of [[[['items/1/report.json',{sha256:'x',doc:failed}]],'Match'],
+    [[['items/1/report.json',{sha256:'y',doc:failed}]],'Hash mismatch'],[[],'Missing']]) {
+    assert.deepEqual((await engine.assess({doc,path:'report.json'},new Map(files))).checks.map(check => check.state),[state]);
+  }
+});
+
+test('a report that changed after the run backs no claim', async () => {
+  const inner = {format:'pe',input:{name:'b.exe'},rebuilt_pe:{path:'b.exe',size:1,sha256:'b'.repeat(64)},
+    reconstruction_quality:{normal_windows_loading_verified:true}};
+  const outer = {format:'pe',input:{name:'a.exe'},layers:[{pe_report:'pe/0001/report.json',pe_report_sha256:'a'}]};
+  const program = {sha256:'b'.repeat(64),size:1};
+  for (const [digest,score,heading] of [['a',2,'Program unpacked'],['c',null,'Report changed after the run']]) {
+    const rows = new Map([['x/report.json',{doc:outer}],['x/pe/0001/report.json',{doc:inner,sha256:digest}],['x/pe/0001/b.exe',program]]
+      .map(([path,row]) => [path,{path,...row}]));
+    const items = engine.distrust([await engine.assess(rows.get('x/report.json'),rows),await engine.assess(rows.get('x/pe/0001/report.json'),rows)]);
+    const said = engine.describeResult(inner,items[1]);
+    assert.deepEqual([items[1].score,said.heading,said.verifiedPath],[score,heading,score ? 'b.exe' : null]);
+    assert.equal(items[0].altered,undefined);
+  }
 });
 
 test('a partial run still says what was saved', () => {

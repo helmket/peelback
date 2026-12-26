@@ -122,6 +122,28 @@ class ContainerTests(unittest.TestCase):
                     self.assertEqual(list(archive_members(blob, "zip", 1024, password, warnings, None, lost, locks)), expected)
                     self.assertEqual((len(warnings), lost, locks), (0, [], set()) if expected else (1, ["zip"], {"password"}))
 
+        if find_libarchive(None) is not None:
+            # Members with the same name, or with one that the system spells differently, are still members of their own.
+            at = aes.index(b"PK\x01\x02")
+            local, central = aes[:at], aes[at:aes.index(b"PK\x05\x06")]
+            offset = central.index(b"a.txt") - 4
+            twice = central + central[:offset] + struct.pack("<I", at) + central[offset + 4:]
+            twice += struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 2, 2, len(twice), 2 * at, 0)
+            for name in ("a.txt", "\u00e9.tx"):
+                blob = (local * 2 + twice).replace(b"a.txt", name.encode())
+                if name != "a.txt":  # The flag for UTF-8 names.
+                    blob = blob.replace(b"PK\x03\x04\x33\0\1\0", b"PK\x03\x04\x33\0\1\x08")
+                    blob = blob.replace(b"\x33\0\1\0c\0", b"\x33\0\1\x08c\0")
+                warnings = []
+                self.assertEqual(list(archive_members(blob, "zip", 1024, None, warnings)), [(name, b"hello a")] * 2)
+                self.assertEqual(warnings, [])
+            # What one member lacks does not cost the other.
+            for start in (2 * at - 40, 10 ** 9):  # Its contents or its header lie outside the archive.
+                warnings, lost = [], []
+                broken = blob.replace(struct.pack("<I", at), struct.pack("<I", start))
+                self.assertEqual(list(archive_members(broken, "zip", 1024, None, warnings, None, lost)), [(name, b"hello a")])
+                self.assertEqual((len(warnings), lost), (1, ["zip"]))
+
         self.assertEqual(passwords_to_try("\u00e9".encode()), (b"\xc3\xa9", b"\x82", b"\xe9", *SAMPLE_PASSWORDS))
         # A wrong password that passes the one-byte check of the format gives garbage.
         chance = next(word for word in (b"%d" % n for n in range(4096)) if zipfile._ZipDecrypter(word)(classic[35:47])[11] == 0xbc)

@@ -267,7 +267,7 @@ function openSession(data) {
   rows = next;
   sessionId = undefined;
   comparison = null;
-  results = all().filter(r => engine.isReport(r.doc)).map(r => ({path:r.path, status:'Archived'}));
+  results = engine.reports(rows).map(r => ({path:r.path, status:'Archived'}));
   render(true);
 }
 async function add(items, run) {
@@ -285,8 +285,8 @@ async function add(items, run) {
     const row = await engine.inspect(file, path);
     row.extracted = !!extracted;
     if (engine.isSession(row.doc)) {
-      if (items.length === 1) return openSession(row.doc);
-      continue;
+      if (items.length === 1 && !extracted) return openSession(row.doc);
+      row.doc = undefined;
     }
     const expected = next.get(path)?.sha256;
     if (expected && row.sha256 !== expected) changed++;
@@ -294,17 +294,23 @@ async function add(items, run) {
     bytes += file.size + 1;
   }
   if (next.size > 10000) throw Error('The workspace is limited to 10,000 files');
+  engine.dropForeign(next);
   // Archived documents have no live File objects. Never treat archived hashes as fresh checks.
   const live = new Map([...next].filter(([,r]) => r.file));
-  const reports = [...next.values()].filter(r => engine.isReport(r.doc));
+  const reports = engine.reports(next);
   const cache = new Map(), checks = [];
   const clock = performance.now();
   for (const report of reports) {
     const done = checks.length;
     progress('Checking ' + report.path, done, reports.length, clock);
-    checks.push(report.file ? await engine.assess(report, live, cache, (n, count) =>
-      progress('Checking ' + report.path + ': ' + n + ' of ' + count, done + n/count, reports.length, clock))
-      : {path:report.path, status:'Archived'});
+    try {
+      checks.push(report.file ? await engine.assess(report, live, cache, (n, count) =>
+        progress('Checking ' + report.path + ': ' + n + ' of ' + count, done + n/count, reports.length, clock))
+        : {path:report.path, status:'Archived'});
+    } catch (error) {
+      if (cancelled) throw error;
+      next.set(report.path,{...report,doc:undefined,error:'This report is damaged: ' + error.message});
+    }
   }
   if (cancelled) throw Error('Cancelled. Previous results retained.');
   if (run) {
@@ -320,7 +326,7 @@ async function add(items, run) {
   }
   const fresh = !rows.size;
   rows = next;
-  results = checks;
+  results = engine.distrust(checks);
   comparison = null;
   if (rows.size === live.size) archive = null;
   if (fresh) {
@@ -531,7 +537,9 @@ function previewFile(row, folder = '') {
       }
     }
     const json = !!current.doc || /\.json$/i.test(current.path);
-    const binary = !json && !/\.(txt|md|csv|log|ini|py|js|xml|html?|yara?|asm|yaml|yml|toml|jsonl|css|c|h|bat|cmd|ps1|psm1|vbs|jse|wsf|hta|sct|reg|inf|url|sh)$/i.test(current.path);
+    const head = new Uint8Array(await file.slice(0,4096).arrayBuffer());
+    if (token !== revision) return;
+    const binary = !json && (ranges.length > 0 || !engine.isText(head)) && !/\.(txt|md|csv|log|ini|py|js|xml|html?|yara?|asm|yaml|yml|toml|jsonl|css|c|h|bat|cmd|ps1|psm1|vbs|jse|wsf|hta|sct|reg|inf|url|sh)$/i.test(current.path);
     const pageSize = binary ? 4096 : 128 * 1024;
     const pages = Math.max(1,Math.ceil(file.size / pageSize));
     body.classList.toggle('hex',binary);
@@ -600,7 +608,7 @@ function previewFile(row, folder = '') {
 
 function passwordForm(row, spent, wrong) {
   const input = el('input');
-  Object.assign(input,{type:'password',autocomplete:'off',required:true,maxLength:80});
+  Object.assign(input,{type:'password',autocomplete:'off',required:true,maxLength:256});
   const send = el('button','primary','Unpack with password');
   const form = el('form','password',el('label','','Archive password',input),send);
   form.onsubmit = event => {

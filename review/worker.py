@@ -258,7 +258,7 @@ def analyze(jobs, job_id, claimed, root):
                "--max-output", "110", "-o", str(output)]
     if password:
         secret = root / "password"
-        secret.write_bytes(unquote_to_bytes(password))
+        secret.write_bytes(unquote_to_bytes(password) + b"\r\n")  # The command line takes off one line end.
         command += ["--password-file", str(secret)]
     env = {"PEELBACK_WORKER": "1", "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(root)}
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

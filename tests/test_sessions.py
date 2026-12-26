@@ -14,6 +14,7 @@ from unittest.mock import patch
 import unpack
 import unpack_integrity
 from unpack_diff import diff_bytes
+from unpack_formats import FormatError
 # These tests run the internal CLI on the host with synthetic fixtures only.
 os.environ["PEELBACK_UNSAFE_HOST_CLI"] = "1"
 
@@ -95,14 +96,26 @@ class SessionTests(unittest.TestCase):
         password.write_bytes(b"\r\n")
         self.assertIn("empty", self.cli(self.input, "--password-file", password, "-o", self.first, code=2).stderr)
 
+    def test_only_one_line_end_is_taken_off_a_password(self):
+        password = self.root / "pass"
+        for written, used in ((b"a", b"a"), (b"a\n", b"a"), (b"a\r\n", b"a"), (b"a\n\r\n", b"a\n"), (b"a\r\r\n", b"a\r")):
+            password.write_bytes(written)
+            with self.subTest(written=written), patch.object(unpack, "analyze", side_effect=FormatError("stop")) as analyze, \
+                    patch.object(sys, "argv", ["unpack.py", str(self.input), "--password-file", str(password), "-o", str(self.first)]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                unpack.main()
+            self.assertEqual(analyze.call_args.args[6], used)
+
     def test_older_session_defaults_missing_limits(self):
         self.cli(self.input, "-o", self.first)
         path = self.first / "session.json"
         session = json.loads(path.read_bytes())
         for key in ("time_limit", "max_output"):
             del session["options"][key]
+        session["sources"] = {"unpack.py": sha256(b"an earlier release").hexdigest()}
         path.write_text(json.dumps(session))
-        self.cli(self.input, "--replay", self.first, "-o", self.second)
+        run = self.cli(self.input, "--replay", self.first, "-o", self.second)
+        self.assertIn("Peelback has changed since the saved session", run.stderr)
 
     def test_corruption_between_index_and_publish_aborts(self):
         write = unpack_integrity.write_index

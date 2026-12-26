@@ -7,7 +7,7 @@ function reviewEngine() {
   const list = value => Array.isArray(value) ? value : [];
   const validSize = value => Number.isSafeInteger(value) && value >= 0;
   const isLog = doc => Array.isArray(doc?.events) && ('mode' in doc || 'event_count' in doc);
-  const isReport = doc => typeof doc?.format === 'string' && !!doc.input;
+  const isReport = doc => typeof doc?.format === 'string' && typeof doc.input === 'object' && !!doc.input;
   const isSession = doc => ['peelback-review/1','unpacker-review/1'].includes(doc?.schema);
   const isRun = doc => doc?.schema === 'peelback-session/1' && Array.isArray(doc.inputs);
 
@@ -49,6 +49,53 @@ function reviewEngine() {
       row.error = e.message;
     }
     return row;
+  }
+
+  // Keep only the documents that Peelback wrote. A JSON file from inside a sample can look like any of them, so below
+  // the top of an output folder only what the reports there name counts, and in an archive only an output folder.
+  function dropForeign(rows) {
+    const named = new Set(), outputs = [];
+    const read = folder => {
+      const doc = rows.get(folder + 'report.json').doc;
+      named.add(folder + 'report.json').add(folder + localPath(doc.network?.path));
+      for (const name of ['integrity.json','session.json']) named.add(folder + name);
+      for (const child of [...list(doc.layers).map(layer => layer?.pe_report),...list(doc.items).map(item => item?.report)]) {
+        const path = folder + localPath(child);
+        if (path.endsWith('/report.json') && !named.has(path) && isReport(rows.get(path)?.doc)) read(path.slice(0,-'report.json'.length));
+      }
+    };
+    // Where a file is in the innermost output folder around it.
+    const place = path => {
+      const folder = outputs.filter(output => path.startsWith(output)).pop();
+      return folder === undefined ? undefined : path.slice(folder.length);
+    };
+    const folders = [...rows.values()].filter(row => /(^|\/)report\.json$/.test(row.path) && isReport(row.doc))
+      .map(row => row.path.slice(0,-'report.json'.length)).sort((a,b) => a.length - b.length);
+    for (const folder of folders) {
+      // Another output folder may lie beside the files of this one. Peelback itself nests what it finds deeper.
+      if (named.has(folder + 'report.json') || place(folder)?.split('/').length > 2) continue;
+      outputs.push(folder);
+      read(folder);
+    }
+    for (const [path,row] of rows) {
+      if (row.doc && !named.has(path) && (place(path)?.includes('/') ?? row.extracted)) rows.set(path,{...row,doc:undefined});
+    }
+    return rows;
+  }
+
+  // The reports, the outermost first: a folder can list its files in any order.
+  function reports(rows) {
+    const depth = row => row.path.split('/').length;
+    return [...rows.values()].filter(row => isReport(row.doc)).sort((a,b) => depth(a) - depth(b));
+  }
+
+  // Whether the first bytes of a file are text, whatever its name says.
+  function isText(bytes) {
+    if (bytes[0] === 255 && bytes[1] === 254) return true;
+    if (bytes.some(b => b < 32 && ![9,10,12,13,27].includes(b))) return false;
+    try { new TextDecoder('utf-8',{fatal:true}).decode(bytes,{stream:true}); }
+    catch { return false; }
+    return true;
   }
 
   function group(rows) {
@@ -93,8 +140,8 @@ function reviewEngine() {
       if (child?.pe_report) refs.push({kind: 'Child report', path: child.pe_report, child: child.pe_report_sha256 ?? true, obj: child});
     }
     for (const item of list(report.items)) {
-      // The report of a file that could not be unpacked records that, and there is nothing to match it with.
-      if (item?.report && item.status !== 'failed') refs.push({kind: 'Child report', path: item.report, child: item.report_sha256 ?? true, obj: item});
+      // Without a hash of its own, the report of a file that could not be unpacked has nothing to match it with.
+      if (item?.report && (item.status !== 'failed' || item.report_sha256)) refs.push({kind: 'Child report', path: item.report, child: item.report_sha256 ?? true, obj: item});
     }
     const log = report.network;
     if (log?.path && log.retained !== false) refs.push({kind: 'Network log', path: log.path, log: true, obj: log});
@@ -112,8 +159,8 @@ function reviewEngine() {
     // A file that is not valid JSON still has its bytes and its hash.
     if (!row.sha256) return result('Unreadable');
     if (ref.child) {
-      if (!isReport(row.doc) || row.doc.status === 'failed') return result('Invalid report');
       if (ref.child !== true) return result(ref.child === row.sha256 ? 'Match' : 'Hash mismatch');
+      if (!isReport(row.doc) || row.doc.status === 'failed') return result('Invalid report');
       // An older report does not say what the report inside held, only which file it was about.
       return result(obj.sha256 && obj.sha256 === row.doc.input?.sha256 ? 'Input only' : 'Check input');
     }
@@ -140,6 +187,19 @@ function reviewEngine() {
 
   // Checks that found nothing wrong.
   const fine = check => ['Match','Count only','Input only'].includes(check.state);
+
+  // A report that differs from the hash another one recorded for it is no evidence, for its rebuild neither.
+  function distrust(items) {
+    const changed = new Set();
+    for (const {path,checks} of items) {
+      const folder = path.slice(0,path.lastIndexOf('/') + 1);
+      for (const check of list(checks)) {
+        if (['Hash mismatch','Size mismatch'].includes(check.state) && !check.range) changed.add(folder + localPath(check.path));
+      }
+    }
+    for (const item of items) if (changed.has(item.path)) Object.assign(item,{altered:true,score:null,status:'Check files'});
+    return items;
+  }
 
   // The report on a layer that has its own. One that changed after the run says nothing about the program.
   function layerReport(row, layer, rows) {
@@ -264,7 +324,7 @@ function reviewEngine() {
       ['Analysis image', doc.analysis_image, doc.analysis_image?.layout === 'file' ? 'Save analysis image' : 'Save memory image'],
       ['Section map', doc.section_map, 'Save section map']
     ].filter(([,ref]) => ref?.path && ref.retained !== false);
-    const output = candidates.find(([kind,ref]) => item.checks?.some(c =>
+    const output = !item.altered && candidates.find(([kind,ref]) => item.checks?.some(c =>
       c.kind === kind && c.path === ref.path && c.state === 'Match' && !c.range));
     const gapNames = gaps.map(g => g?.section || 'unnamed').join(', ');
     const stopped = stoppedEarly(doc);
@@ -283,6 +343,9 @@ function reviewEngine() {
     if (!item.checks) {
       heading = 'Saved report';
       messages.push('This snapshot contains the earlier results. Add the original output folder to check the files again.');
+    } else if (item.altered) {
+      heading = 'Report changed after the run';
+      messages.push('This report differs from the one Peelback wrote, so nothing in it is certain. Unpack the file again.');
     } else if (doc.status === 'invalid') {
       heading = 'Damaged executable';
       messages.push('This file starts like a Windows program, but Peelback can’t read it: ' + (reason || 'unknown reason') + '.',
@@ -665,7 +728,8 @@ function reviewEngine() {
   }
 
   // Reports, records and working copies of the run, next to the files that Peelback found.
-  const workingFile = path => /(^|\/)((report|integrity|network|session)\.json|summary\.md|scripts\.zip|backend\.log|unpacked\.(meta|bin)|(annotations|sections)\/.*)$/.test(path);
+  // What a bundle held keeps its own names, which can be the same.
+  const workingFile = path => !/(^|\/)wrappers\//.test(path) && /(^|\/)((report|integrity|network|session)\.json|summary\.md|scripts\.zip|backend\.log|unpacked\.(meta|bin)|(annotations|sections)\/.*)$/.test(path);
 
   function hexLines(bytes, offset = 0, columns = 8) {
     const lines = [];
@@ -726,7 +790,7 @@ function reviewEngine() {
       if (f.document && !(isReport(doc) || isLog(doc) || isRun(doc))) throw Error('Invalid saved document');
       rows.set(path, {path, size: f.size, sha256: f.sha256, doc, error: f.error});
     }
-    return rows;
+    return dropForeign(rows);
   }
 
   function logSummary(logs) {
@@ -922,7 +986,7 @@ function reviewEngine() {
     return entries;
   }
 
-  return {version, sha256, isReport, isLog, isSession, isRun, inspect, group, assess, extract,
-    compare, session, restore, fine, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
+  return {version, sha256, isReport, isLog, isSession, isRun, inspect, dropForeign, reports, isText, group, assess, extract,
+    compare, session, restore, fine, distrust, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();
