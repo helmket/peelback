@@ -1,6 +1,8 @@
 # Peelback web guide
 
-Start Peelback from the repository root with `docker compose up -d --build`, then open [Peelback](http://localhost:8275/). The [main README](../README.md) covers setup and how the containers are isolated.
+Start Peelback from the repository root with `docker compose up -d --build`, then open [Peelback](http://localhost:8275/). This guide explains the page you see there. The [main README](../README.md) covers setup, and [how it works](../docs/how-it-works.md#isolation) covers isolation.
+
+Some words come up often. A packed program is compressed or encrypted and restores itself when it runs. A layer is a file found inside another file.
 
 ## Unpack a file
 
@@ -29,13 +31,13 @@ When there’s no rebuild, **Save memory image** saves a captured image if one e
 
 ## What the worker can access
 
-Each upload goes to a fresh worker container with no network interface besides loopback. It has no host folders or Docker socket, runs as an unprivileged user with all Linux capabilities dropped, a read-only root filesystem and 512 MiB of temporary space. The worker checks those restrictions before it reads the upload, and exits after one job.
+Each upload goes to a fresh worker container with no network interface besides loopback. It has no host folders or Docker socket. It runs as an unprivileged user with all Linux capabilities dropped, a read-only root filesystem and 512 MiB of temporary space. The worker checks those restrictions before it reads the upload, and exits after one job.
 
 Peelback handles one upload at a time, up to 20 per minute. Each job allows 128 MiB of input, 128 MiB of output across 1000 files, 1 CPU, 1.5 GiB of memory and 32 processes or threads. A job can run for up to two minutes. An executable that looks packed is emulated for up to 45 seconds and any other for up to 15. Layers found after 85 seconds are saved without analysis. The browser saves the original and the results in the session.
 
 Treat every downloaded file as untrusted. For samples you believe are dangerous, run Peelback inside a disposable VM.
 
-A .NET or protected program may also go through one of the [optional analysis tools](../README.md#optional-analysis-tools). Their output is listed with the other files, under `backends/`.
+A .NET or protected program may also go through one of the [optional analysis tools](../docs/analysis-tools.md). Their output is listed with the other files, under `backends/`.
 
 ## Review a run
 
@@ -49,7 +51,15 @@ Choose or drop the whole output folder to preserve relative paths. A name that i
 
 ## Evidence score
 
-A rebuild earns one point each for a matching rebuilt file, all recorded recovered sections matching with no known missing sections, reported complete imports, a reported relocation test, and a reported Windows loading test. The browser performs the first two checks. The others require explicit positive evidence in the report. Missing evidence earns zero. The score does not establish that a binary runs correctly.
+A rebuild earns one point for each of these:
+
+- a matching rebuilt file
+- all recorded recovered sections matching, with no known missing sections
+- reported complete imports
+- a reported relocation test
+- a reported Windows loading test
+
+The browser performs the first two checks. The others require explicit positive evidence in the report. Missing evidence earns zero. The score does not establish that a binary runs correctly.
 
 ## Save and reopen
 
@@ -65,7 +75,7 @@ Limits are 10,000 files per workspace, 512 MiB per hashed file and 128 MiB per J
 
 ## Development
 
-With Peelback running (`docker compose up -d --build`), run `python3 -B -m unittest discover -s tests -p test_review_server.py -v` from the repository root. Set `PEELBACK_REQUIRE_WORKER=1` to fail the run when the containers are not up. Otherwise the container tests skip.
+Other tests and a map of the source are in [Development](../docs/development.md). With Peelback running (`docker compose up -d --build`), run `python3 -B -m unittest discover -s tests -p test_review_server.py -v` from the repository root. Set `PEELBACK_REQUIRE_WORKER=1` to fail the run when the containers are not up. Otherwise the container tests skip.
 
 The browser app uses built-in browser APIs. For regression tests, use Node.js 22 or later in this folder. Playwright is pinned in the lockfile.
 
