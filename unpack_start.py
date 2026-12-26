@@ -594,23 +594,30 @@ def started_as(part, path, cwd=None, allow_relative=False):
 def _runs_next(program, before):
     """Whether one of the RUNNERS runs the file behind this text, and does not only hand it on to another one."""
     words = [word.strip('"') for word in re.findall(r'"[^"]*"|[^\s"]+', before)]
-    words = words[next((index for index, word in enumerate(words) if _stem(word) == program), 0) + 1:]
-    if program in ("mshta", "rundll32") and any(word.casefold().startswith(("vbscript:", "javascript:", "about:")) for word in words):
-        return True  # The code on the line names the file.
+    at = next((index for index, word in enumerate(words) if _stem(word) == program), 0)
+    # Where a script or a Python module is on the line. Only a runner before it takes it.
+    script = max((index for index, word in enumerate(words)
+                  if word.casefold().startswith(("vbscript:", "javascript:", "about:"))), default=-1)
+    module = max((index for index, word in enumerate(words) if word in ("-m", "-c")), default=-1)
+    while program in FIRST_FILE:
+        if program == "mshta" and at < script:
+            return True  # The script names the file.
+        if program in ("python", "pythonw") and at < module:
+            return False
+        at = next((index for index in range(at + 1, len(words)) if words[index] and not words[index].startswith(("/", "-"))
+                   and (index == at + 1 or words[index - 1] not in FIRST_FILE[program])), None)
+        if at is None:
+            return True
+        program = _stem(words[at])
+        if program not in RUNNERS:
+            return program in SHELLS
+    code, words = at < script, words[at + 1:]
     if program in ("java", "javaw"):
         return bool(words) and words[-1] in JAVA_FILE or all(word.startswith("-") for word in words)
-    if program == "rundll32":
-        files = [word for word in words if not word.startswith(("/", "-"))]
-        return not files or re.sub(r"\.(?:dll|cpl)$", "", _stem(files[0].partition(",")[0])) in OPENING_DLLS
-    if program not in FIRST_FILE:
-        return True
-    if program in ("python", "pythonw") and any(word in ("-m", "-c") for word in words):
-        return False
-    first = next((word for index, word in enumerate(words) if word and not word.startswith(("/", "-")) and
-                  (not index or words[index - 1] not in FIRST_FILE[program])), None)
-    if first is None or _stem(first) not in RUNNERS:
-        return first is None or _stem(first) in SHELLS
-    return _runs_next(_stem(first), " ".join(map('"{}"'.format, words[words.index(first):])))
+    if program == "rundll32" and not code:
+        library = next((word for word in words if not word.startswith(("/", "-"))), None)
+        return library is None or re.sub(r"\.(?:dll|cpl)$", "", _stem(library.partition(",")[0])) in OPENING_DLLS
+    return True
 
 
 def _folder_start(text):

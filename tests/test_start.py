@@ -391,6 +391,7 @@ class CommandLineTests(unittest.TestCase):
                               (r'rundll32 javascript:"\..\mshtml,RunHTMLApplication ";Run("a.exe")', True),
                               ("cmstp /s a.exe", True), ("explorer a.exe", True), ("hh page.chm a.exe", False)):
             self.assertEqual(bool(started_as(command, r"C:\Work\a.exe", r"C:\Work")), runs, command)
+        self.assertTrue(started_as("hh " * 5000 + "a.exe", r"C:\Work\a.exe", r"C:\Work"))
 
     def test_powershell_file_arguments_reach_the_program_it_starts(self):
         path = r"C:\Temp\launch.ps1"
