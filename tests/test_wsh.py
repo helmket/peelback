@@ -308,6 +308,9 @@ class FollowedScriptHostTests(unittest.TestCase):
                 ("cmd /c set PATH=C:\\More&cmd /c other.exe /d", {("started", rf'"{other}" /d', False)}),
                 ("cmd /c set PATH=C:\\More&helper.exe", set()),
                 ("set.bat", {("started", rf'"{other}" /s', False), tool, ("started", rf'"{helper}" /t', False)}),
+                ("powershell [Environment]::SetEnvironmentVariable('PATH','C:\\More'); cmd /c other /e",
+                 {("started", rf'"{other}" /e', False)}),
+                ("powershell Set-Item env:PATH C:\\More; cmd /c other /i", {("started", rf'"{other}" /i', False)}),
                 ("powershell -File go.ps1", {("started", rf'"{other}" /p', False)}),
                 ("wscript go.vbs", {("started", rf'"{other}" /v', False)})):
             with self.subTest(command=command):

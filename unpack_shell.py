@@ -155,6 +155,11 @@ class World:
 
         return re.sub(r"%([^%]+)%", value, text)
 
+    def waiting_for(self, name):
+        """The cmd.exe that waits for this program, None when there is none."""
+        name = name.casefold()
+        return self.shells[-1] if self.shells and self.shells[-1].waits_for in (name, ntpath.splitext(name)[0]) else None
+
     def environment(self):
         """The variables that the shells on the way have changed."""
         return {name: value for shell in self.shells for key in shell.names if (name := shell.environment_name(key))
@@ -1008,6 +1013,9 @@ class Shell:
         self.functions = {}
         self.steps = MAX_SCRIPT_LINES
         self.level = 0  # How many shells this one runs inside.
+        # What this cmd.exe waits for, the reader of it when that is another shell, how that ended, and whether CALL runs it.
+        self.waits_for, self.returned, self.ended, self.called = None, None, None, False
+        self.waits_for = self.returned = None  # The batch file or cmd.exe that this shell runs now, and the shell that read it.
         self.output = None  # Output for a file or pipe.
 
     @staticmethod
@@ -1309,8 +1317,8 @@ class Shell:
             self.locations.append(None if doubtful or known is None else self.cwd)
         self.cwd = target if known and not doubtful else None
 
-    def scope(self, names, delayed):
-        self.names, self.delayed = names, delayed
+    def scope(self, names, delayed, cwd):
+        self.names, self.delayed, self.cwd = names, delayed, cwd
 
     def condition(self, expression):
         """Return a known branch, or None when the model lacks its inputs."""

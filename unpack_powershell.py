@@ -43,8 +43,8 @@ PS_CHANGE = re.compile(r"(?:(?:stop|set|start|restart|suspend|remove|new|disable
                        r"computerrestore|localuser|localgroupmember|scheduledtask|itemproperty|bitlocker\w*|smbshare|executionpolicy)"
                        r"|kill|spps|spsv|sasv|sp|rp|clp)(?<!start-process)", re.I)
 PS_REGISTRY_PATH = re.compile(r"(?:\bregistry::|\bhk(?:lm|cu|cr|u|cc|ey_\w+):?\\)", re.I)
-PS_CHANGE_METHOD = re.compile(r"\[(?:microsoft\.)?win32\.registry\]\s*::\s*setvalue|\[(?:system\.)?environment\]\s*::\s*setenvironmentvariable",
-                              re.I)
+PS_CHANGE_METHOD = re.compile(r"\[(?:microsoft\.)?win32\.registry\]\s*::\s*setvalue", re.I)
+PS_SET_ENVIRONMENT = re.compile(r"\[(?:system\.)?environment\]\s*::\s*setenvironmentvariable\s*(?=\()", re.I)
 PS_FILE_METHOD = re.compile(r"\[(?:system\.)?io\.file\]\s*::\s*(copy|move|delete|writeallbytes|writealltext|appendalltext"
                             r"|writealllines|appendalllines|setattributes)\s*(?=\()", re.I)
 PS_VARIABLE = re.compile(r"\$(?:\{([\w:]+)\}|((?:(?:env|global|script|local):)?\w+))", re.I)
@@ -973,6 +973,27 @@ class PowerShell:
             return code
         return code
 
+    def ps_environment(self, word, part, guard):
+        """Set a variable of the environment through its drive or through .NET. True when the statement did that."""
+        if call := PS_SET_ENVIRONMENT.match(part):
+            name, value, *scope = [*_call_values(part[call.end():], ".ps1", self), None, None][:3]
+            if scope[0] is not None and str(scope[0]).casefold() not in ("process", "0"):
+                self.world.note_tool(self.ps_literals(part), guard, tool=True)
+                return True
+        elif word in ("set-item", "si", "new-item", "ni", "set-content", "sc") and re.search(r"\benv:", part, re.I):
+            args, options, _, unknown = _ps_parameters(self.ps_literals(part[len(word):], unknown_values=True),
+                                                       ("path", "literalpath", "value", "name", "itemtype"), ("force", "passthru"))
+            path = options.get("literalpath", options.get("path", args.pop(0) if args else ""))
+            drive = re.fullmatch(r"env:\\?(\w+)", path, re.I)
+            if not drive or unknown:
+                return False
+            name, value = drive[1], options.get("value", args[0] if args else None)
+        else:
+            return False
+        if isinstance(name, str):
+            self.ps_names("$env:")["$env:" + name.casefold()] = None if guard or value == "$unknown" else value
+        return True
+
     def ps_store(self, assignment, value, guard):
         cast, raw, index, op = assignment.groups()[:4]
         key = raw.casefold().replace("{", "").replace("}", "")
@@ -1579,6 +1600,8 @@ class PowerShell:
             if (PS_CHANGE.fullmatch(word) or PS_FILES.get(word) in ("delete", "new", "rename") and PS_REGISTRY_PATH.search(part)
                     or PS_CHANGE_METHOD.match(part)):
                 self.world.note_tool(self.ps_literals(part), guard, tool=True)
+            if self.ps_environment(word, part, guard):
+                continue
             if word == "throw" and trap:
                 leaving, doubtful = "maybe throw", True
                 continue

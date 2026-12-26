@@ -30,10 +30,10 @@ def followed(command, files):
     for name, data in files.items():
         path = ntpath.join(ROOT, name)
         io.disk[path.casefold()] = {"path": path, "data": bytearray(data.encode() if isinstance(data, str) else data)}
-    folder = ROOT
-    while folder.casefold() not in io.directories:
-        io.directories[folder.casefold()] = folder
-        folder = ntpath.dirname(folder)
+    for folder in {ROOT, *(ntpath.dirname(item["path"]) for item in io.disk.values())}:
+        while folder.casefold() not in io.directories:
+            io.directories[folder.casefold()] = folder
+            folder = ntpath.dirname(folder)
     io.note_started(command)
     io.resolve_scheduled_launches()
     scripts = {f'"{ntpath.join(ROOT, name)}"'.casefold() for name in files if name.startswith("go.")}
@@ -48,6 +48,23 @@ def started(*commands):
 
 
 class FollowedBatchTests(unittest.TestCase):
+    def test_a_batch_file_that_another_one_runs_goes_on_in_the_same_shell(self):
+        program = bytes(pe_fixture())
+        for first, second, expected in (
+                ("call two.bat a\n%X%.exe", "set X=%1", "a"), ("call two\n%X%.exe", "set X=a", "a"), ("two.bat\na.exe", "b.exe", "b"),
+                ("call :part\na.exe\ngoto :eof\n:part\ntwo.bat\nc.exe", "b.exe", "ab"), ("call two.bat\na.exe", "exit", ""),
+                ("cmd /c two.bat\nif defined X (a.exe) else b.exe", "set X=a", "b"), ("start two.bat\na.exe", "exit", "a"),
+                ("call two.bat\nif errorlevel 3 (a.exe) else b.exe", "exit /b 3", "a"), ("call two.bat || a.exe", "exit /b 1", "a"),
+                ("cmd /c exit 3\nif errorlevel 3 (a.exe) else b.exe", "", "a"), ("call two.bat\nd.exe", "cd sub", "d"),
+                ("setlocal\ncd sub\nendlocal\na.exe\nd.exe", "", "a"), ("call two.bat\na.exe", "setlocal\ncd sub\nset X=1", "a"),
+                ("missing.bat\na.exe", "", "a"), ('call "%~f0" x\nif "%1"=="x" (a.exe & exit /b)\nb.exe', "", "ab"),
+                ("if %RANDOM%==3 call two.bat\nif defined X (a.exe) else b.exe", "set X=a", "a?b?")):
+            with self.subTest(first=first, second=second):
+                files = {**{f"{name}.exe": program for name in "abc"}, "sub\\d.exe": program, "go.bat": first, "two.bat": second}
+                launches, _, _ = followed("go.bat", files)
+                self.assertEqual("".join(sorted(ntpath.basename(command.strip('"'))[0] + "?" * doubtful for _, command, doubtful in launches
+                                                if command.endswith('.exe"'))), expected)
+
     def test_common_dropper_batch_files(self):
         program = bytes(pe_fixture())
         text = base64.b64encode(program).decode()

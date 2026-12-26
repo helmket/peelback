@@ -88,8 +88,11 @@ def _command_contexts(command, world, cwd, depth, doubtful):
         reader = _Shell(world, cwd=cwd, delayed=delayed, doubtful=doubtful)
         if "/u" in options.split():
             reader.batch_output_encoding = "utf-16le"
+        caller = world.waiting_for("cmd")
         for part, guard, folder in _passed_on(reader, reader.batch(rest, doubtful)):
             yield from command_contexts(part, world, folder, depth + 1, doubtful or guard)
+        if caller:
+            caller.returned = reader
         return
     shell = POWERSHELL_RUNS.match(command)
     if shell:
@@ -279,7 +282,12 @@ def _script_contexts(path, data, shell, command):
         if data[:2] in UTF16_BOM:
             shell.doubtful = True
             raw = b""
-        yield from shell.batch_source(raw, text, command)
+        caller = world.waiting_for(ntpath.basename(path))
+        if caller:
+            shell.batch_inherit(caller)
+        shell.ended = yield from shell.batch_source(raw, text, command)
+        if caller:
+            caller.returned = shell
         return
     text = _script_code(text, kind)
     shell.ps_source = data

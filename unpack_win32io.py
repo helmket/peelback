@@ -776,13 +776,14 @@ class Win32IO:
                     and (match := started_as(part, item["path"], folder, allow_relative=folder is None))] or on_path(part, folder)
 
         def on_path(part, folder):
-            """The program that is found through PATH because the command names no folder and its own folder has no such file."""
+            """The program of a command that names no folder, or no extension, where Windows finds it by itself."""
             first = re.match(r'(?:powershell )?("[^"]+"|[^\s"]+)', part)
             name = first[1].strip('"') if first else ""
-            if not name or re.search(r"[\\/:*?]", name) or _stem(name) in SHELLS | RUNNERS | WINDOWS_TOOLS:
+            place, name = ntpath.split(name.replace("/", "\\"))
+            if not name or re.search(r"[:*?]", name) or not place and _stem(name) in SHELLS | RUNNERS | WINDOWS_TOOLS:
                 return []
             names = [name] if ntpath.splitext(name)[1] else [name + extension for extension in PATH_EXTENSIONS]
-            for entry in world.expand("%PATH%")[:8191].split(";", 32)[:32]:
+            for entry in (place,) if place else (folder or "", *world.expand("%PATH%")[:8191].split(";", 32)[:32]):
                 root = shell_path(entry.strip(' "'), folder)
                 for path in (ntpath.join(root, name) for name in names) if root else ():
                     if path.casefold() in self.system_programs:

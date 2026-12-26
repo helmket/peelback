@@ -220,7 +220,12 @@ class BatchFiles:
         parts = list(self.world.limit(_statements(code, ".bat"), MAX_SCRIPT_LINES))
         labels = {part[1:].casefold(): index for index, (_, part) in enumerate(parts)
                   if re.fullmatch(r":[^\s:]+", part)}
-        for part, guard, folder in self._batch_frame(parts, labels, False, depth):
+        frame = self._batch_frame(parts, labels, False, depth)
+        while True:
+            try:
+                part, guard, folder = next(frame)
+            except StopIteration as end:
+                return end.value
             yield part, doubtful or guard, folder
 
     def batch_source(self, raw, decoded, command):
@@ -242,7 +247,7 @@ class BatchFiles:
     def _batch_frame(self, parts, labels, doubtful, depth, position=0):
         previous, self.scope_base = self.scope_base, len(self.scopes)
         try:
-            yield from self._batch_list(parts, labels, doubtful, depth, position)
+            return (yield from self._batch_list(parts, labels, doubtful, depth, position))
         finally:
             while len(self.scopes) > self.scope_base:
                 self.scope(*self.scopes.pop())
@@ -587,9 +592,11 @@ class BatchFiles:
                     self.arguments, self.parameters = previous
             return
         if verb == "call":  # CALL reads the %names% of its command once more.
-            if rest and cmd_head(rest, CMD_BUILTINS)[0] not in CMD_BUILTINS and ".exe" not in rest.casefold():
-                self.names_known = False  # Another batch file may set some.
-            return (yield from self._batch_statement(self._batch_expand(rest), doubtful, depth + 1, parts, labels))
+            self.called = True
+            try:
+                return (yield from self._batch_statement(self._batch_expand(rest), doubtful, depth + 1, parts, labels))
+            finally:
+                self.called = False
 
         if verb == "shift":
             offset = re.fullmatch(r"(?:/([0-8]))?", rest)
@@ -608,19 +615,20 @@ class BatchFiles:
             if verb == "setlocal":
                 if not self.world.within(len(self.scopes) - self.scope_base < MAX_SCOPES):
                     return
-                self.scopes.append((self.names.copy(), self.delayed))
+                self.scopes.append((self.names.copy(), self.delayed, self.cwd))
                 for option in rest.casefold().split():
                     if option in ("enabledelayedexpansion", "disabledelayedexpansion"):
                         self.delayed = None if doubtful else option.startswith("enable")
                 if rest:
                     self.result(True, doubtful)
             elif len(self.scopes) > self.scope_base:
-                names, delayed = self.scopes.pop()
+                names, delayed, cwd = self.scopes.pop()
                 if doubtful:
                     names = {name: value if self.names.get(name) == value else f"%{name}%"
                              for name, value in (self.names | names).items()}
                     delayed = delayed if delayed == self.delayed else None
-                self.scope(names, delayed)
+                    cwd = cwd if cwd == self.cwd else None
+                self.scope(names, delayed, cwd)
             return
         if verb in ("cd", "chdir", "pushd", "popd"):
             path = re.sub(r"^/d\s+", "", rest, flags=re.I)
@@ -693,12 +701,52 @@ class BatchFiles:
             return
         if stdin:
             self.world.unknown_command(line, self.cwd, stdin[:MAX_COMMAND_LINE].decode("cp1252", "replace"))
-        self.status = self.ok = None
         self._batch_output(None, doubtful)
         unresolved = re.search(r"%[~\w][^%\s]*%|%~?[0-9A-Za-z]\b", line)
-        yield line.rstrip(), doubtful or bool(unresolved) or self.delayed is None and "!" in line, self.cwd
+        flow = yield from self._batch_start(line.rstrip(), verb, doubtful or bool(unresolved) or self.delayed is None and "!" in line)
+        if flow:
+            return flow
         if _stem(verb) == "waitfor" and not re.search(r"(?i)(?:^|\s)/s(?:i|t)\b|(?:^|\s)/t\b", rest):
             return "?:eof"
+
+    def _batch_start(self, line, verb, doubtful):
+        """Start a program. Another batch file goes on in the same cmd.exe and leaves its variables and its folder behind."""
+        called, self.called = self.called, False
+        program = split_command_line(line)[0]
+        self.waits_for, self.returned = "" if verb == "start" else _stem(program), None
+        try:
+            yield line, doubtful, self.cwd
+        finally:
+            tool, other, self.waits_for, self.returned = self.waits_for, self.returned, None, None
+        self.status = self.ok = None
+        doubtful = doubtful or other is not None and other.doubtful
+        if tool == "cmd":
+            if other is not None and not doubtful:
+                self.status, self.ok = other.status, None if other.status is None else not other.status
+            return
+        found = other is not None or tool and program.casefold().endswith((".bat", ".cmd")) and self.exists(program)
+        if other is not None:
+            self.batch_inherit(other, doubtful)
+            if other.ended in (":exit", "?:exit"):
+                return "?:exit" if doubtful else other.ended
+        elif found is not False and tool or called and not program.casefold().endswith(".exe"):
+            self.names_known = False
+        # Without CALL, cmd.exe does not come back to the file that started the other one.
+        if self.path and not called and tool and found is not False:
+            return "?:eof" if doubtful or found is None else ":eof"
+
+    def batch_inherit(self, other, doubtful=False):
+        """Go on with what another batch file in the same cmd.exe left, or with what it may have left."""
+        self.world.spend(len(other.names))
+        if doubtful:
+            self.names = {name: value if self.names.get(name) == other.names.get(name) else f"%{name}%"
+                          for name, value in (self.names | other.names).items()}
+            self.cwd = self.cwd if self.cwd == other.cwd else None
+        else:
+            self.names, self.cwd, self.locations = dict(other.names), other.cwd, list(other.locations)
+            self.status, self.ok, self.delayed = other.status, other.ok, other.delayed
+            self.batch_encoding = getattr(other, "batch_encoding", "cp1252")
+        self.names_known = self.names_known and other.names_known
 
     def _batch_set(self, rest, doubtful, stdin):
         flag = re.match(r"/([ap])\s*", rest, re.I)
