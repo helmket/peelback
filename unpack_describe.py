@@ -3,6 +3,7 @@
 import datetime
 import re
 import struct
+from urllib.parse import urlsplit
 
 from unpack_triage import _pe_data_directory, extract_version_strings, function_name
 
@@ -227,13 +228,16 @@ def actions(report):
     found = []
     for record in report.get("backends") or ():
         seen = record.get("behavior") or {}
-        found += [("Started a program", command) for command in seen.get("commands", ())]
+        unfollowed = seen.get("starts_not_followed", ())
+        found += [("Started a program that Peelback could not follow" if command in unfollowed else "Started a program", command)
+                  for command in seen.get("commands", ())]
         found += [("Tried to start something that Peelback could not follow", command)
-                  for command in seen.get("starts_not_followed", ())]
+                  for command in unfollowed if command not in seen.get("commands", ())]
         found += [("Ran again as", command) for command in record.get("restarts") or ()]
         found += [("Ran code inside another program" if process.get("code_started") else "Wrote into another program", process["name"])
                   for process in seen.get("processes", ()) if process["memory_written"]]
-        found += [("Wrote a file", f"{file['path']} ({file['size']:,} bytes)") for file in seen.get("files_written", ())]
+        found += [("Wrote a file", f"{file['path']} ({file['size']:,} bytes)" +
+                   (", and deleted it again" if file.get("deleted") else "")) for file in seen.get("files_written", ())]
         found += [("Changed the registry", f"{value['key']}\\{value['name']} = {value['value']}")
                   for value in seen.get("registry_written", ())]
         found += [(change["what"], change["detail"]) for change in seen.get("changes", ())]
@@ -251,5 +255,14 @@ def actions(report):
         found += [(kind, ", ".join(names)) for kind, names in checks.items()]
         if seen.get("printed"):
             found.append(("Printed text", "\n".join(seen["printed"])))
-    found += [("Tried to reach", place) for place in (report.get("network") or {}).get("destinations", ())]
+        found += [("This list is not complete", f"Peelback lists only {kept}") for kept in seen.get("left_out", ())]
+    network = report.get("network") or {}
+    downloads = network.get("downloads", ())
+    found += [("Tried to download a file", f"{item['url']} to {item['file']}") for item in downloads]
+    places = network.get("destinations", ())
+    named = {urlsplit(place).hostname for place in places if "://" in place}
+    found += [("Tried to reach", place) for place in places
+              if place.casefold() not in named and place not in {item["url"] for item in downloads}]
+    if more := network.get("destinations_left_out"):
+        found.append(("This list is not complete", f"Peelback lists {more} more places only in network.json"))
     return [{"what": what, "detail": detail} for what, detail in dict.fromkeys(found)]

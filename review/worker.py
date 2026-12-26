@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import unquote_to_bytes
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -233,8 +234,8 @@ def limited_result(bundle, output, files, input_name):
 
 def analyze(jobs, job_id, claimed, root):
     with claimed.open("rb") as stream:
-        line = stream.readline(242)
-        name = line[:-1].decode("utf-8", "replace")
+        line = stream.readline(512)
+        name, _, password = line[:-1].decode("utf-8", "replace").partition("\t")
         if not line.endswith(b"\n") or not name or name in (".", "..") or Path(name).name != name:
             return INVALID, None
         source = root / "input" / name
@@ -250,6 +251,10 @@ def analyze(jobs, job_id, claimed, root):
     command = [sys.executable, "-E", "-B", str(cli), str(source),
                "--unpack-only", "--recursive", "--results-only", "--backend-timeout", "45", "--time-limit", str(ANALYSIS_TIME),
                "--max-output", "110", "-o", str(output)]
+    if password:
+        secret = root / "password"
+        secret.write_bytes(unquote_to_bytes(password))
+        command += ["--password-file", str(secret)]
     env = {"PEELBACK_WORKER": "1", "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(root)}
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, cwd=root, env=env)

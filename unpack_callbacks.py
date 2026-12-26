@@ -264,6 +264,8 @@ class Callbacks(Waits):
         if service is None:
             return self.win32.fail(6)
         service["command"] = command or service["command"]
+        if command:
+            self._show_value(SERVICES_KEY + service["name"], "ImagePath", command)
         self._register_service(service["name"], "update", command, a[2] & DWORD)
         self.win32.note_change("Disabled a Windows service" if a[2] & DWORD == 4 else "Changed a Windows service", service["name"])
         return 1

@@ -27,8 +27,9 @@ class FormatError(ValueError):
 
 MAX_MEMBER = 128 * 1024 * 1024
 XZ_MEMORY_LIMIT = 128 * 1024 * 1024
-LIBARCHIVE_FORMATS = {"7z": ("7zip",), "rar": ("rar", "rar5"), "cab": ("cab",),
+LIBARCHIVE_FORMATS = {"zip": ("zip",), "7z": ("7zip",), "rar": ("rar", "rar5"), "cab": ("cab",),
                       "ar": ("ar",), "cpio": ("cpio",), "xar": ("xar",)}
+SAMPLE_PASSWORDS = (b"infected", b"malware", b"virus", b"dangerous", b"password", b"1234", b"123456")  # Usual for shared samples.
 CONTAINER_GUIDANCE = {
     "nsis": "NSIS installer. Use 7-Zip with NSIS support to extract the original installer.",
     "inno-setup": "Inno Setup installer. Use a compatible version of innoextract on the original installer.",
@@ -36,6 +37,7 @@ CONTAINER_GUIDANCE = {
     "autoit": "Compiled AutoIt script. Use an AutoIt script extractor compatible with this format version.",
     "nuitka": "Nuitka onefile payload. Use a Nuitka onefile extractor compatible with this build.",
 }
+ARCHIVE_FAILED = -25
 ARCHIVE_FORMATS = {"zip", "tar", "asar", "dotnet-bundle", *LIBARCHIVE_FORMATS, *CONTAINER_GUIDANCE}
 MAX_SETTINGS = 64 * 1024
 STREAM_FORMATS = {"gzip", "bzip2", "xz", "lzma-alone", "zlib", "zstd"}
@@ -531,6 +533,7 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
         except ZIP_ERRORS as exc:
             raise FormatError(f"Damaged ZIP directory: {exc}") from exc
         with archive:
+            aes = {}
             for member in archive.infolist():
                 file_type = stat.S_IFMT(member.external_attr >> 16)
                 if not member.filename or member.is_dir() or file_type not in (0, stat.S_IFREG):
@@ -538,13 +541,22 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                 if member.file_size > limit:
                     warnings.skip(f"Skipped ZIP member over output limit: {member.filename}")
                     continue
-                try:
-                    with archive.open(member, pwd=password) as stream:
-                        contents = bounded_read(stream, limit)
-                except ZIP_ERRORS as exc:
-                    warnings.skip(f"Skipped ZIP member {member.filename}: {exc}")
+                if member.compress_type == 99:
+                    aes[member.orig_filename.encode("utf-8" if member.flag_bits & 0x800 else "cp437")] = member.filename
+                    continue
+                for guess in (password,) if password or not member.flag_bits & 1 else SAMPLE_PASSWORDS:
+                    try:
+                        with archive.open(member, pwd=guess) as stream:
+                            contents = bounded_read(stream, limit)
+                        break
+                    except ZIP_ERRORS as exc:
+                        problem = exc
+                else:
+                    warnings.skip(f"Skipped ZIP member {member.filename}: {problem}")
                     continue
                 yield member.filename, contents
+            if aes:  # Python does not read AES encryption.
+                yield from libarchive_members(data, kind, limit, password, warnings, archive_library, aes)
     elif kind == "asar":
         outside = 0
         for name, start, size in asar_files(data, external=warnings.append):
@@ -592,7 +604,7 @@ def find_libarchive(archive_library):
     return None
 
 
-def libarchive_members(data, kind, limit, password, warnings, archive_library):
+def libarchive_members(data, kind, limit, password, warnings, archive_library, only=None):
     library = find_libarchive(archive_library)
     if library is None:
         raise FormatError(f"{kind} archive support requires libarchive. Pass its path with --libarchive.")
@@ -629,13 +641,15 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library):
                 installed = True
         if not installed:
             raise FormatError(f"Installed libarchive does not support {kind}")
-        if password:
-            require_ok(bind("archive_read_add_passphrase", c.c_int, pointer, c.c_char_p)(reader, password))
+        for word in (password,) if password else SAMPLE_PASSWORDS:
+            require_ok(bind("archive_read_add_passphrase", c.c_int, pointer, c.c_char_p)(reader, word))
         require_ok(bind("archive_read_open_memory", c.c_int, pointer, c.c_char_p, c.c_size_t)(
             reader, data, len(data)
         ))
         next_entry = bind("archive_read_next_header", c.c_int, pointer, c.POINTER(pointer))
         entry_name = bind("archive_entry_pathname", c.c_char_p, pointer)
+        # The other one depends on the locale, and gives nothing for a name that does not fit in it.
+        utf8_name = hasattr(lib, "archive_entry_pathname_utf8") and bind("archive_entry_pathname_utf8", c.c_char_p, pointer)
         entry_type = bind("archive_entry_filetype", c.c_uint, pointer)
         entry_size = bind("archive_entry_size", c.c_int64, pointer)
         hardlink = bind("archive_entry_hardlink", c.c_char_p, pointer)
@@ -646,10 +660,13 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library):
         while True:
             result = next_entry(reader, c.byref(entry))
             if result == 1:
+                for name in (only or {}).values():
+                    warnings.skip(f"Skipped {kind} member {name}: not found in the archive")
                 return
             require_ok(result)
-            name = (entry_name(entry) or b"member").decode("utf-8", "replace")
-            if entry_type(entry) != stat.S_IFREG or hardlink(entry) is not None:
+            raw = utf8_name and utf8_name(entry) or entry_name(entry) or b"member"
+            name = raw.decode("utf-8", "replace") if only is None else only.pop(raw, None)
+            if entry_type(entry) != stat.S_IFREG or hardlink(entry) is not None or name is None:
                 require_ok(skip(reader))
                 continue
             if entry_size(entry) > limit:
@@ -661,11 +678,16 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library):
                 count = read(reader, buffer, min(len(buffer), limit + 1 - len(contents)))
                 if count == 0:
                     break
+                if count == ARCHIVE_FAILED:
+                    break
                 if count < 0:
                     require_ok(count)
                 contents.extend(buffer[:count])
                 if len(contents) > limit:
                     break
+            if count == ARCHIVE_FAILED:  # Only this member cannot be read.
+                warnings.skip(f"Skipped {kind} member {name}: {(error(reader) or b'unreadable').decode('utf-8', 'replace')}")
+                continue
             if len(contents) > limit:
                 warnings.skip(f"Skipped {kind} member over output limit: {name}")
                 require_ok(skip(reader))

@@ -93,7 +93,8 @@ function reviewEngine() {
       if (child?.pe_report) refs.push({kind: 'Child report', path: child.pe_report, child: true, obj: child});
     }
     for (const item of list(report.items)) {
-      if (item?.report) refs.push({kind: 'Child report', path: item.report, child: true, obj: item});
+      // The report of a file that could not be unpacked records that, and there is nothing to match it with.
+      if (item?.report && item.status !== 'failed') refs.push({kind: 'Child report', path: item.report, child: true, obj: item});
     }
     const log = report.network;
     if (log?.path && log.retained !== false) refs.push({kind: 'Network log', path: log.path, log: true, obj: log});
@@ -258,6 +259,10 @@ function reviewEngine() {
     const stopped = stoppedEarly(doc);
     const reason = doc.error || doc.extraction?.reason || doc.layers?.[0]?.reason;
     const problems = list(item.checks).filter(c => !['Match','Count only'].includes(c.state));
+    // The words of Python and libarchive for a member that needs a password. A file name alone must not match.
+    const said = [...list(item.warnings ?? doc.warnings), reason].join('\n');
+    const locked = /is encrypted, password required|bad password|incorrect passphrase|passphrase required/i.test(said);
+    const unreadable = /content is encrypted|encrypted data is not|encryption support/i.test(said);
     const messages = [];
     const packedStart = 'Peelback did not find where the original program starts, so the file still begins in the code of the packer.';
     const failed = doc.status === 'failed' || doc.error || doc.status === 'blocked' || doc.extraction?.status === 'blocked';
@@ -354,7 +359,7 @@ function reviewEngine() {
     } else if (output?.[0] === 'Rebuilt file') {
       heading = partial ? 'Incomplete rebuild' : doc.rebuilt_pe.entry_unknown ? 'Sections recovered' : 'Executable rebuilt';
       messages.push(missing ? 'Peelback could not recover ' + missing + (missing === 1 ? ' section.' : ' sections.') :
-        partial ? 'Peelback saved a rebuilt file but could not recover all the data.' : 'The file passed the integrity check.');
+        partial ? 'Peelback saved a rebuilt file but could not recover all the data.' : 'The saved file matches the report.');
       if (doc.rebuilt_pe.entry_unknown) messages.push(packedStart);
       const quality = doc.reconstruction_quality;
       if (quality?.imports?.complete === false) messages.push('Some links to Windows libraries are missing.');
@@ -380,7 +385,9 @@ function reviewEngine() {
       const copied = emulation?.copies_itself && !emulation.dumped_payloads && !written &&
         'In the emulator, the program only released copies of itself.';
       heading = doc.still_packed ? 'Possibly still packed' : 'No rebuilt executable';
-      if (programs && !partial) {
+      // With missing sections, the sentences about what could not be recovered come first.
+      const saved = !missing && (programs || bundled);
+      if (programs && !missing) {
         heading = programs === 1 ? 'Program found inside' : 'Programs found inside';
         messages.push((programs === 1 ? 'This file stores another program.' : 'This file stores ' + programs + ' other programs.') +
           ' Peelback saved ' + (programs === 1 ? 'it' : 'them') + (stopped || found.some(layer => layer.run === 'started') ? '.' :
@@ -401,7 +408,7 @@ function reviewEngine() {
           'You can save the memory image for inspection. It can’t run as a Windows program.');
       } else if (recovered) {
         messages.push('Peelback recovered individual sections. Open Files to inspect them.');
-      } else if (partial) {
+      } else if (partial && !saved) {
         messages.push('This run saved no recovered sections or memory image.');
       } else if (programs) {
         if (managed) messages.push('It is a .NET program, and Peelback does not run .NET code.');
@@ -437,17 +444,29 @@ function reviewEngine() {
       } else {
         messages.push('Peelback inspected the executable but could not produce a separate unpacked copy.');
       }
+      if (partial && saved) messages.push('Not everything could be recovered. Open Files to see what was saved.');
     } else if (doc.format === 'batch') {
       heading = 'Batch results';
+      const lost = list(doc.items).filter(entry => entry?.status === 'failed').length;
+      if (lost) messages.push(lost + ' of ' + list(doc.items).length + (list(doc.items).length === 1 ? ' file' : ' files') + ' could not be unpacked.');
       messages.push('Select a report below to see what happened to each file.');
+    } else if (doc.format === 'unknown' && doc.status === 'unsupported') {
+      heading = 'File type not supported';
+      messages.push('Peelback opens Windows programs and archives. It does not read this kind of file, scripts included, ' +
+        'so nothing in it was checked.');
     } else {
       const paths = new Set(list(doc.layers).filter(layer => layer?.retained !== false).map(layer => layer?.path).filter(Boolean));
       const count = paths.size || (output ? 1 : 0);
-      heading = !count ? 'No files extracted' : count === 1 ? 'Peelback extracted one file' :
+      heading = !count ? locked || unreadable ? 'Protected by a password' : 'No files extracted' : count === 1 ? 'Peelback extracted one file' :
         'Peelback extracted ' + count + ' files';
-      messages.push(!count ? reason || 'Peelback found no supported content to extract.' :
+      if (count || !(locked || unreadable)) messages.push(!count ? reason || (partial ? 'Peelback could not open the contents. See Warnings for the reason.' :
+        'Peelback found no supported content to extract.') :
         partial ? 'Some contents could not be recovered. Open Files to see what was saved.' :
         'Open Files to preview or save individual files.');
+    }
+    if (locked || unreadable) {
+      messages.push('Some of the contents are protected by a password. Peelback did not open them, so nothing in them was checked.' +
+        (locked ? '' : ' It reads encrypted ZIP files only. Extract this archive yourself and add the files.'));
     }
     if (typeof doc.final_result_note === 'string') messages.push(doc.final_result_note);
     // Layers that were not opened elsewhere on the way to the program on offer.
@@ -473,7 +492,7 @@ function reviewEngine() {
     return {heading, messages, partial:output?.[0] === 'Innermost program' ? rebuiltPart : partial,
       extension:output?.[0] === 'Innermost program' && (final.dll || own?.dll || own?.mapped_dll) ? '.dll' : undefined,
       verifiedPath:output && !failed ? localPath(output[1].path) : null,
-      outputKind:output?.[0], saveLabel:output?.[2]};
+      outputKind:output?.[0], saveLabel:output?.[2], locked};
   }
 
   // How another program started a file, and with which command line.
@@ -549,7 +568,8 @@ function reviewEngine() {
       const groups = new Map();
       for (const action of list(doc?.actions)) {
         if (typeof action?.what !== 'string') continue;
-        groups.set(action.what,[...(groups.get(action.what) ?? []),String(action.detail ?? '')]);
+        if (!groups.has(action.what)) groups.set(action.what,[]);
+        groups.get(action.what).push(String(action.detail ?? ''));
       }
       return {name:String(doc?.input?.name ?? 'Unnamed'), groups:[...groups]};
     }).filter(item => {

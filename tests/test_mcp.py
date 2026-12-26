@@ -224,6 +224,12 @@ class MCPTests(unittest.TestCase):
         strings = self.value("read_file", view="strings", **params)["content"]
         self.assertIn({"offset": 9, "text": "Wide", "encoding": "utf-16le"}, strings)
         self.assertIn({"offset": 19, "text": "écho", "encoding": "utf-16le"}, strings)
+        missing = self.call("read_file", {"result": summary["result"], "path": "nowhere.txt"})
+        self.assertIn("list_files", missing["content"][0]["text"])
+        (Path(summary["folder"]) / "many.bin").write_bytes(b"text\0" * 200)
+        page = self.value("read_file", result=summary["folder"], path="many.bin", view="strings")
+        rest = self.value("read_file", result=summary["folder"], path="many.bin", view="strings", offset=page["next_offset"])
+        self.assertEqual(len(page["content"]) + len(rest["content"]), 200)
 
     def test_each_string_is_one_hit(self):
         cases = [(b"", "utf-16le", ["Hello"]), (b"", "utf-16be", ["Hello"]), (b"\0\0", "utf-16le", ["Hello", "World"]),

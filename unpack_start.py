@@ -221,7 +221,10 @@ def _ps_quote(value):
 
 
 def ps_task_options(text):
-    _, options, _, _ = _ps_parameters(text, ("execute", "argument", "workingdirectory", "id"), ())
+    position, options, _, _ = _ps_parameters(text, ("execute", "argument", "workingdirectory", "id"), ())
+    for name in ("execute", "argument", "workingdirectory"):
+        if name not in options and position:
+            options[name] = position.pop(0)
     return options
 
 

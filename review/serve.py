@@ -60,14 +60,14 @@ def sweep(jobs):
                 pass  # A worker removed it first.
 
 
-def submit(job_id, name, read, length, jobs=None):
+def submit(job_id, name, read, length, jobs=None, password=""):
     """Write the upload into the shared queue, then publish it with an atomic rename."""
     jobs = jobs or JOBS
     sweep(jobs)
     partial = jobs / "inbox" / f"{job_id}.part"
     deadline = time.monotonic() + 60
     with partial.open("xb") as stream:
-        stream.write(name.encode("utf-8") + b"\n")
+        stream.write(f"{name}\t{password}\n".encode("utf-8"))
         while length:
             if time.monotonic() >= deadline:
                 raise TimeoutError("upload")
@@ -210,6 +210,9 @@ class PeelbackHandler(BaseHTTPRequestHandler):
         if (not name or len(name.encode()) > 240 or re.search(r'[\\/:*?"<>|\x00-\x1f]', name)
                 or name.endswith((" ", ".")) or RESERVED_NAME.match(name)):
             return self.reply(400, "Rename the file using a shorter, portable filename.")
+        password = self.headers.get("X-Peelback-Password", "")
+        if not re.fullmatch(r"(?:[\w.!~*'()-]|%(?!00)[0-9A-Fa-f]{2}){0,256}", password, re.A):
+            return self.reply(400, "Use a shorter archive password.")
         if not SLOT.acquire(timeout=0.25):
             return self.reply(429, "Another unpack is running. Try again when it finishes.")
         try:
@@ -219,7 +222,7 @@ class PeelbackHandler(BaseHTTPRequestHandler):
             if len(STARTS) >= 20:
                 return self.reply(429, "Too many requests. Try again in a minute.")
             STARTS.append(now)
-            self.unpack(name, length)
+            self.unpack(name, length, password)
         except ConnectionError:
             return
         except Unavailable as exc:
@@ -233,11 +236,11 @@ class PeelbackHandler(BaseHTTPRequestHandler):
         finally:
             SLOT.release()
 
-    def unpack(self, name, length):
+    def unpack(self, name, length, password):
         job_id = secrets.token_hex(16)
         try:
             try:
-                submit(job_id, name, self.rfile.read1, length)
+                submit(job_id, name, self.rfile.read1, length, password=password)
             except TimeoutError:
                 return self.reply(408, "The upload timed out.")
             archive = wait(job_id, self.connection)

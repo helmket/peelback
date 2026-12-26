@@ -726,6 +726,14 @@ class Win32IO:
             enabled = self.service_startup(options["startuptype"]) if "startuptype" in options else None
             return self.registration_actions(("service", name.casefold()), action, ((command, ""),) if command else None,
                                              certain, enabled=enabled)
+        if verb in ("new-item", "ni", "set-item", "si"):  # -Value is the default value of the key.
+            positional, options, enabled, unknown = _ps_parameters(
+                rest, ("path", "literalpath", "name", "value", "itemtype", "type"), switches)
+            path = options.get("literalpath", options.get("path", positional.pop(0) if positional else ""))
+            value = options.get("value", positional[0] if positional else None)
+            if "whatif" in enabled or unknown or value is None or not path:
+                return ()
+            return self.registry_actions(ntpath.join(path, options.get("name", "")), "create", "", value, certain)
         if verb in ("new-itemproperty", "set-itemproperty", "remove-itemproperty", "clear-itemproperty"):
             parameters = ("path", "literalpath", "name", "value", "type", "propertytype", "credential", "filter", "include", "exclude")
             aliases = (("lp", "literalpath"), ("pspath", "literalpath"))

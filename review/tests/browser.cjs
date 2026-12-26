@@ -78,9 +78,11 @@ function serve() {
     assert.ok(await viewReport.evaluate(button => document.activeElement === button));
     await page.locator('nav button').filter({hasText:'Files'}).click();
     assert.equal(await page.locator('.files').getByText('report.json',{exact:true}).count(),0);
-    await page.getByRole('button',{name:'Show report files (2)'}).click();
+    await page.getByRole('button',{name:'Show report files (2)'}).press('Enter');
     await page.locator('.files').getByText('report.json',{exact:true}).waitFor();
-    await page.getByRole('button',{name:'Hide report files'}).click();
+    const focused = () => page.evaluate(() => document.activeElement.textContent);
+    assert.equal(await focused(),'Hide report files');
+    await page.keyboard.press('Enter');
     await page.locator('nav button').filter({hasText:'Compare'}).click();
     await page.getByText('Compare files',{exact:true}).click();
     await page.getByText('Identical files').waitFor();
@@ -101,6 +103,15 @@ function serve() {
     await page.setInputFiles('#session',saved);
     await page.getByText(/Saved snapshot/).waitFor();
     assert.ok(await page.isDisabled('#save'));
+    await page.click('#reset');
+    // A name cannot reorder the heading, and a script reads as text with Windows line ends.
+    await page.setInputFiles('#files',[{name:'a\u202etxt.ps1',mimeType:'text/plain',
+      buffer:Buffer.from('\ufeffWrite-Host\r\n1','utf16le')}]);
+    await page.getByRole('button',{name:'Preview',exact:true}).click();
+    assert.equal(await page.locator('#sessionName').textContent(),'a\\u202etxt.ps1');
+    await page.locator('#previewBody').filter({hasText:'Write-Host'}).waitFor();
+    assert.equal(await page.locator('#previewBody').textContent(),'Write-Host\n1');
+    await page.keyboard.press('Escape');
     await page.click('#reset');
     await page.setInputFiles('#session',{name:'session.json',mimeType:'application/json',
       buffer:Buffer.from(JSON.stringify({schema:'peelback-session/1',mode:'batch',inputs:[{},{}]}))});
@@ -130,6 +141,13 @@ function serve() {
     });
     await page.getByRole('button',{name:'Unpack',exact:true}).waitFor();
     await savedLocally();
+    // A screen saver is a program, so it can be unpacked again like an .exe.
+    await page.route('**/api/unpack',route => route.fulfill({contentType:'application/zip',
+      body:Buffer.from('UEsDBBQAAAAAAAAAIQDrak5TjgAAAI4AAAALAAAAcmVwb3J0Lmpzb257ImZvcm1hdCI6InppcCIsImlucHV0Ijp7Im5hbWUiOiJkcm9wcGVkLnR4dCIsInNoYTI1NiI6IjlmODZkMDgxODg0YzdkNjU5YTJmZWFhMGM1NWFkMDE1YTNiZjRmMWIyYjBiODIyY2QxNWQ2YzE1YjBmMDBhMDgifSwic3RhdHVzIjoiZGVjb2RlZCJ9UEsDBBQAAAAAAAAAIQBdm7CPAgAAAAIAAAASAAAAbGF5ZXJzL2ludm9pY2Uuc2NyTVpQSwECFAMUAAAAAAAAACEA62pOU44AAACOAAAACwAAAAAAAAAAAAAAgAEAAAAAcmVwb3J0Lmpzb25QSwECFAMUAAAAAAAAACEAXZuwjwIAAAACAAAAEgAAAAAAAAAAAAAAgAG3AAAAbGF5ZXJzL2ludm9pY2Uuc2NyUEsFBgAAAAACAAIAeQAAAOkAAAAAAA==','base64')}));
+    await page.getByRole('button',{name:'Unpack',exact:true}).click();
+    await page.locator('nav button').filter({hasText:'Files'}).click();
+    await page.locator('.files tr').filter({hasText:'invoice.scr'}).getByRole('button',{name:'Unpack'}).waitFor();
+    await savedLocally();
     await page.reload();
     await page.getByRole('button',{name:'Delete dropped.txt'}).click();
     await page.locator('#sessions').getByText('Cancel',{exact:true}).click();
@@ -141,7 +159,7 @@ function serve() {
     await page.locator('#sessions .resume').filter({hasText:'dropped.txt'}).waitFor({state:'detached'});
     await page.reload();
     await page.locator('#recent').waitFor();
-    assert.equal(await page.locator('#sessions .resume').count(),4);
+    assert.equal(await page.locator('#sessions .resume').count(),5);
     assert.equal(await page.locator('#sessions').getByText('dropped.txt').count(),0);
     assert.deepEqual(errors,[]);
     console.log('Passed local file, folder, drop, report, comparison, network, session and mobile checks');

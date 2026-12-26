@@ -4,7 +4,7 @@ Start Peelback from the repository root with `docker compose up -d --build`, the
 
 ## Unpack a file
 
-Drop an executable or archive onto the page, then choose **Unpack** beside its name in **Files**. Only that file goes to the local server. Peelback sends the file to a fresh worker, checks the output and opens **Results**.
+Drop an executable or archive onto the page, then choose **Unpack** beside its name in **Files**. Only that file goes to the local server. Peelback sends the file to a fresh worker, checks the output and opens **Results**. If a ZIP file is encrypted, Peelback tries the usual sample passwords, such as `infected`, and otherwise asks for the password in **Results**.
 
 The panels below the result describe the program that came out:
 

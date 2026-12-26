@@ -17,7 +17,7 @@ function size(n) {
   return i ? (n / 1024 ** i).toFixed(1) + [' B',' KiB',' MiB',' GiB'][i] : n + ' B';
 }
 // Direction overrides and control characters from a sample would make a name read as another one. Show them instead.
-const visible = value => value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+const visible = value => value.replaceAll('\r\n','\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
   c => '\\u' + c.charCodeAt(0).toString(16).padStart(4,'0'));
 function el(tag, cls, ...children) {
   const node = document.createElement(tag);
@@ -212,12 +212,12 @@ function sessionItem({id, name, updated, count}) {
 }
 
 function notice(message = '') {
-  $('notice').textContent = message;
+  $('notice').textContent = visible(message);
   $('notice').hidden = !message;
 }
 function progress(name, value, total, start) {
   if (cancelled) throw Error('Cancelled. Previous results retained.');
-  $('task').textContent = name;
+  $('task').textContent = visible(name);
   $('meter').value = total ? value / total : 0;
   const seconds = value ? Math.ceil((performance.now() - start) * (total - value) / value / 1000) : 0;
   $('eta').textContent = seconds ? 'About ' + seconds + 's left' : '';
@@ -331,7 +331,7 @@ async function add(items, run) {
     settings.filesFilter = '';
   }
   const messages = [];
-  if (changed) messages.push(changed + ' paths changed since the previous snapshot.');
+  if (changed) messages.push(changed + (changed === 1 ? ' path' : ' paths') + ' changed since the previous snapshot.');
   // A sample can hold any number of .json files that are not JSON. Only Peelback's own are worth a notice.
   const errors = all().filter(r => r.error && (!r.sha256 || /(^|\/)(report|integrity|network|session)\.json$/i.test(r.path)));
   if (errors.length) messages.push(errors.length === 1 ? 'One file was unreadable. See Files for details.' :
@@ -367,10 +367,10 @@ function extractArchive(row) {
     settings.filesFilter = '';
     settings.grouped = false;
     render();
-    notice('Extracted ' + items.length + ' files in memory. Use Save file to keep individual entries.');
+    notice('Extracted ' + items.length + (items.length === 1 ? ' file' : ' files') + ' in memory. Use Save file to keep individual entries.');
   });
 }
-function unpackLocal(row) {
+function unpackLocal(row, password = '') {
   work('Unpacking ' + row.file.name, async () => {
     if (row.size > 128 * 1024 * 1024) throw Error('Use the CLI for inputs over 128 MiB.');
     $('meter').removeAttribute('value');
@@ -379,7 +379,8 @@ function unpackLocal(row) {
     try {
       const response = await fetch(unpackEndpoint, {
         method:'POST', mode:'same-origin', redirect:'error', signal:activeRequest.signal,
-        headers:{'Content-Type':'application/octet-stream','X-Peelback-File':encodeURIComponent(row.file.name)},
+        headers:{'Content-Type':'application/octet-stream','X-Peelback-File':encodeURIComponent(row.file.name),
+          'X-Peelback-Password':encodeURIComponent(password)},
         body:row.file
       });
       if (!response.ok) throw Error((await response.text()).slice(0,1024) || 'Could not unpack the file.');
@@ -458,7 +459,7 @@ function filesView() {
       if (r.error) name.append(text(r.error));
       const actions = el('div','actions file-actions');
       if (unpackEndpoint && r.file && !r.doc && r.sha256 &&
-          (!r.extracted || /\.(exe|dll|sys)$/i.test(r.path))) {
+          (!r.extracted || programName.test(r.path))) {
         actions.append(button('Unpack', () => unpackLocal(r), r.extracted ? 'unpack' : 'primary unpack'));
       } else if (r.file && r.sha256 && (r.archive || /\.(zip|gz|tgz)$/i.test(r.path))) {
         if (r.archive) name.append(text(r.archive.kind));
@@ -520,7 +521,7 @@ function previewFile(row, folder = '') {
       }
     }
     const json = !!current.doc || /\.json$/i.test(current.path);
-    const binary = !json && !/\.(txt|md|csv|log|ini|py|js|xml|html?|yara?|asm|yaml|yml|toml|jsonl|css|c|h)$/i.test(current.path);
+    const binary = !json && !/\.(txt|md|csv|log|ini|py|js|xml|html?|yara?|asm|yaml|yml|toml|jsonl|css|c|h|bat|cmd|ps1|psm1|vbs|jse|wsf|hta|sct|reg|inf|url|sh)$/i.test(current.path);
     const pageSize = binary ? 4096 : 128 * 1024;
     const pages = Math.max(1,Math.ceil(file.size / pageSize));
     body.classList.toggle('hex',binary);
@@ -550,11 +551,16 @@ function previewFile(row, folder = '') {
             while (i < bytes.length && (bytes[i] & 192) === 128) i++;
             return i;
           };
-          output = new TextDecoder().decode(bytes.subarray(start ? boundary(0) : 0,boundary(pageSize)));
+          // PowerShell and task files are often UTF-16, which only the first bytes of the file say.
+          const mark = new Uint8Array(await file.slice(0,2).arrayBuffer());
+          if (token !== revision) return;
+          output = mark[0] === 255 && mark[1] === 254 ? new TextDecoder('utf-16le').decode(bytes.subarray(0,pageSize)) :
+            new TextDecoder().decode(bytes.subarray(start ? boundary(0) : 0,boundary(pageSize)));
           if (json && pages === 1) {
             try { output = JSON.stringify(JSON.parse(output),null,2); }
             catch { /* Keep malformed JSON readable as text. */ }
           }
+          output = visible(output);
         }
         body.textContent = output || 'This file is empty.';
         body.scrollTop = 0;
@@ -582,6 +588,27 @@ function previewFile(row, folder = '') {
   dialog.showModal();
 }
 
+function passwordForm(row) {
+  const input = el('input');
+  Object.assign(input,{type:'password',autocomplete:'off',required:true,maxLength:80});
+  const send = el('button','primary','Unpack with password');
+  const form = el('form','password',el('label','','Archive password',input),send);
+  form.onsubmit = event => {
+    event.preventDefault();
+    unpackLocal(row,input.value);
+  };
+  return form;
+}
+
+function openReport(path) {
+  settings.report = path;
+  render();
+  window.scrollTo(0,0);
+  const heading = $('view').querySelector('h2');
+  heading.tabIndex = -1;
+  heading.focus({preventScroll:true});
+}
+
 function reportsView() {
   if (!results.length) return empty('No results yet', 'Choose Unpack beside a file, or open a folder that contains a Peelback report.');
   const item = results.find(r => r.path === settings.report) ||
@@ -590,7 +617,7 @@ function reportsView() {
   const row = rows.get(item.path);
   const doc = row.doc;
   const folder = item.path.slice(0, item.path.lastIndexOf('/') + 1);
-  const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension} = engine.describeResult(doc,item);
+  const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension, locked} = engine.describeResult(doc,item);
   const header = panel(title(heading),text(messages.join(' ')));
   header.classList.add('outcome');
   if (results.length > 1 && doc.input?.name && doc.input.name !== rows.keys().next().value.split('/')[0]) {
@@ -623,6 +650,8 @@ function reportsView() {
   }
   if (row.bundle) actions.append(button('Download all (.zip)', () => download(name+'.results.zip',row.bundle),'link'));
   if (actions.childElementCount) header.append(actions);
+  const source = locked && unpackEndpoint && all().find(r => r.file && r.sha256 === doc.input?.sha256);
+  if (source) header.append(passwordForm(source));
   const checked = panel(title('Checks and details'));
   const output = el('div','',header,...programPanels(row));
   const made = engine.list(doc.backends).flatMap(run => Object.hasOwn(TOOL_FILES,run?.backend) ?
@@ -690,7 +719,7 @@ function reportsView() {
   if (results.length > 1) {
     const common = results.every(r => r.path.startsWith(folder)) ? folder : '';
     const selector = dropdown('Open another report',results.map(r => r.path),item.path,
-      path => { settings.report = path; render(); window.scrollTo(0,0); },path => {
+      openReport,path => {
         const label = path.slice(common.length);
         if (label === 'integrity.json') return 'File integrity checks';
         if (label === 'report.json') return 'Unpacking results';
@@ -809,9 +838,7 @@ function layersPanel(layers, folder) {
         layer.name.split(/[\\/]/).pop().replace(/\.\w{1,4}$/,'') + (layer.resultLabel === 'Save unpacked' ? '.unpacked' : '.rebuilt') +
         (programName.exec(layer.result)?.[0] ?? '.exe'),unpacked.file),'link'));
       if (saved?.file) actions.append(button('Save file',() => download(layer.name.split(/[\\/]/).pop(),saved.file),'link'));
-      if (report?.doc) actions.append(button('Open report',() => {
-        settings.report = report.path; render(); window.scrollTo(0,0);
-      },'link'));
+      if (report?.doc) actions.append(button('Open report',() => openReport(report.path),'link'));
       if (actions.childElementCount) name.append(actions);
       return [name,el('div','',layer.inside,el('small','found',layer.origin),
         ...layer.launches.map(way => el('small','found',way))),layer.state,
@@ -935,8 +962,12 @@ function render(filesChanged = false) {
     if (name === settings.tab) b.setAttribute('aria-current','page');
     return b;
   }));
+  // A redraw replaces the control that was used. Give its successor the focus.
+  const used = document.activeElement, kind = used?.tagName;
+  const at = $('view').contains(used) ? [...$('view').querySelectorAll(kind)].indexOf(used) : -1;
   $('view').replaceChildren(views.get(settings.tab)());
-  $('sessionName').textContent = rows.keys().next().value.split('/')[0];
+  if (at >= 0) $('view').querySelectorAll(kind)[at]?.focus({preventScroll:true});
+  $('sessionName').textContent = visible(rows.keys().next().value.split('/')[0]);
   saveLocal(filesChanged);
 }
 

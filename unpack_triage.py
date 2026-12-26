@@ -1718,10 +1718,14 @@ def _describe_program(report, read_report):
     if done:
         lines += ["", "## What it did in the emulator"]
         # An unpacked program that was opened again repeats itself.
-        blocks = dict.fromkeys((f"{_code(item['input']['name'])}:", *(
-            f"- {action['what']}: {_code(action['detail'], 500)}" for action in item["actions"][:100])) for item in done)
-        for name, *rows in blocks:
-            lines += ["", name, "", *rows]
+        blocks = {}
+        for item in done:
+            rows = [f"- {action['what']}: {_code(action['detail'], 500)}" for action in item["actions"][:100]]
+            if len(item["actions"]) > 100:
+                rows.append(f"- {len(item['actions']) - 100} more are listed in its report.json.")
+            blocks.setdefault(tuple(rows), {})[_code(item["input"]["name"])] = None
+        for rows, names in blocks.items():
+            lines += ["", f"{', '.join(names)}:", "", *rows]
     able = [area for area in program.get("capabilities") or () if area.get("abilities")]
     if able:
         lines += ["", "## What it can do", "", "This comes from the Windows functions that the program links to. "

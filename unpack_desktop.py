@@ -215,7 +215,13 @@ ENVIRONMENT = {
 WINDOWS_FILES = ("explorer.exe", "notepad.exe", "regedit.exe", "win.ini", "system.ini", "bfsvc.exe", "HelpPane.exe",
                  "hh.exe", "splwow64.exe", "write.exe", "WindowsUpdate.log")
 SYSTEM_PROGRAMS = ("cmd.exe", "svchost.exe", "rundll32.exe", "regsvr32.exe", "notepad.exe", "calc.exe", "conhost.exe",
-                   "taskhostw.exe", "dllhost.exe", "drivers\\etc\\hosts", "WindowsPowerShell\\v1.0\\powershell.exe")
+                   "taskhostw.exe", "dllhost.exe", "drivers\\etc\\hosts", "WindowsPowerShell\\v1.0\\powershell.exe",
+                   # The tools that droppers and admin scripts start.
+                   "wbem\\WMIC.exe", *(f"{name}.exe" for name in (
+                       "at", "attrib", "auditpol", "bcdedit", "bitsadmin", "certutil", "cipher", "cmstp", "cscript", "curl",
+                       "diskpart", "forfiles", "fsutil", "icacls", "mshta", "msiexec", "net", "net1", "netsh", "odbcconf", "pcalua",
+                       "ping", "powercfg", "reg", "sc", "schtasks", "setx", "shutdown", "subst", "takeown", "taskkill", "tasklist",
+                       "timeout", "vssadmin", "wevtutil", "whoami", "wscript")))
 # Other files of the system folder. They are there to be found, not to be started.
 SYSTEM_DATA = (
     "lsass.exe", "services.exe", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "spoolsv.exe", "taskmgr.exe",
@@ -1627,6 +1633,33 @@ class Desktop(Callbacks):
 
     def api_RegCreateKey(self, a, wide):
         return self._open_key(a[0], self._text(a[1], wide) if a[1] else "", a[2], True)
+
+    def _in_key(self, parent, subkey, wide, create, change):
+        """Do something with a key that a function names by itself, without handing its handle to the program."""
+        place = self._heap(self.PTR)
+        status = self._open_key(parent, self._text(subkey, wide) if subkey else "", place, create)
+        if status:
+            return status
+        handle = self._rp(place)
+        status = change(handle)
+        self.reg_handles.pop(handle, None)
+        return status
+
+    def api_RegSetKeyValue(self, a, wide):
+        name = self._text(a[2], wide) if a[2] else ""
+        return self._in_key(a[0], a[1], wide, True, lambda key: self._set_value(key, name, *a[3:6], wide))
+
+    api_SHSetValue = api_RegSetKeyValue
+
+    def api_RegSetValue(self, a, wide):
+        size = (len(self._text(a[3], wide)) + 1) * (2 if wide else 1) if a[3] else 0
+        return self._in_key(a[0], a[1], wide, True, lambda key: self._set_value(key, "", 1, a[3], size, wide))
+
+    def api_RegDeleteKeyValue(self, a, wide):
+        name = self._text(a[2], wide) if a[2] else ""
+        return self._in_key(a[0], a[1], wide, False, lambda key: 0 if self._delete_value(key, name) else 2)
+
+    api_SHDeleteValue = api_RegDeleteKeyValue
 
     def api_RegDeleteValue(self, a, wide):
         return 0 if self._delete_value(a[0], self._text(a[1], wide) if a[1] else "") else 2

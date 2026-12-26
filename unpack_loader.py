@@ -7,6 +7,7 @@ _store_text, _parameter, _quit, _module_address, win32, log and objects.
 """
 
 import base64
+from fnmatch import fnmatchcase
 import hashlib
 import ipaddress
 import json
@@ -17,7 +18,7 @@ import uuid
 
 from unpack_carve import changes_since_loading, find_pes, image_identity, load_image, pe_at, preferred_base, program_start
 from unpack_decode import lznt1, xpress, xpress_huffman
-from unpack_desktop import FIRST_THREAD, REGISTRY, SYSTEM_PROGRAMS, VM_NAMES, WINDOWS_FILES
+from unpack_desktop import FIRST_THREAD, MAX_VALUES, REGISTRY, SYSTEM_PROGRAMS, VM_NAMES, WINDOWS_FILES
 from unpack_formats import FormatError
 from unpack_memory import Block, GRANULARITY, PAGE, RELEASE, SectionPages
 from unpack_oep import dll_export_rva
@@ -48,6 +49,10 @@ KNOWN_DLLS = {"ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "gdi3
 SEC_IMAGE = 0x1000000
 MAX_DECOMPRESSED = 64 * 1024 * 1024
 MAX_COMMANDS = 32
+MAX_FILES_LISTED = 64
+HOSTS_FILE = unpack_win32io.SYSTEM_DIR.casefold() + "\\drivers\\etc\\hosts"
+HOSTS = (b"# Copyright (c) 1993-2009 Microsoft Corp.\r\n#\r\n# localhost name resolution is handled within DNS itself.\r\n"
+         b"#\t127.0.0.1       localhost\r\n#\t::1             localhost\r\n")
 MAX_WORDS = 64  # On one command line.
 PROCESS_PARAMETERS = {4: 0x38, 8: 0x60}  # Where ImagePathName is, with CommandLine behind it.
 CURRENT_DIRECTORY = {4: 0x24, 8: 0x38}
@@ -1077,6 +1082,20 @@ class CRuntime:
         self._wp(a[0], self.crt_wfopen(a[1:]))
         return 0 if self._rp(a[0]) else 2
 
+    def crt_remove(self, a):
+        return 0 if self.api_DeleteFile((a[0],), False) else DWORD
+
+    def crt_wremove(self, a):
+        return 0 if self.api_DeleteFile((a[0],), True) else DWORD
+
+    crt_unlink, crt_wunlink = crt_remove, crt_wremove
+
+    def crt_rename(self, a):
+        return 0 if self.api_MoveFile((a[0], a[1]), False) else DWORD
+
+    def crt_wrename(self, a):
+        return 0 if self.api_MoveFile((a[0], a[1]), True) else DWORD
+
     def crt_fread(self, a):
         file = self.win32.files.get(self.streams.get(a[3]))
         if file is None or not a[1]:
@@ -1664,6 +1683,8 @@ class DroppedFiles(Pipes):
         else:
             path = self.win32.full_path(path)
             modes = self._file_modes(access)
+            if path.casefold() == HOSTS_FILE and not self.win32.path_removed(path):
+                self.win32.disk.setdefault(HOSTS_FILE, {"path": path, "data": bytearray(HOSTS), "known": HOSTS})
             existing = self.win32.disk.get(path.casefold())
             if existing and any(modes & ~other.get("share", 7) or other.get("modes", 0) & ~share
                                 for other in self._file_handles(existing["data"])):
@@ -1677,6 +1698,8 @@ class DroppedFiles(Pipes):
             return self._open_existing(path) if disposition in (3, 4, 5) else 0
         if device != "nul":
             file.update(share=share, modes=modes)
+            if access & 4 and not access & 0x50000002:  # FILE_APPEND_DATA alone writes at the end.
+                file["pos"] = len(file["data"])
             if delete:
                 self.delete_on_close[id(file["data"])] = path
         handle = self._handle()
@@ -1968,6 +1991,12 @@ class DroppedFiles(Pipes):
         path = self._text(a[0], wide)
         self.log.append(f"DeleteFile {path!r}")
         key = self.win32.full_path(path).casefold()
+        if key.endswith(":zone.identifier") and key not in self.win32.disk:
+            # Windows keeps this stream beside a downloaded file and warns before it starts one.
+            owner = key.rpartition(":")[0]
+            if self.win32.is_program(owner) or owner in self.win32.disk:
+                self.win32.note_change("Removed the mark of a downloaded file", self.win32.full_path(path).rpartition(":")[0])
+                return 1
         if not self._can_remove_file(key):
             return 0
         self._unlink_file(key)
@@ -1983,10 +2012,10 @@ class DroppedFiles(Pipes):
             return self.win32.fail(32)
         return 1
 
-    def _unlink_file(self, key):
+    def _unlink_file(self, key, replaced=False):
         item = self.win32.remove_path(key)
         self._sync_file(item["data"])
-        if "known" in item:
+        if "known" in item and not replaced:
             self.win32.note_change("Deleted a file", item["path"])
         if not item["data"] and not item.get("launches"):
             return
@@ -2061,12 +2090,14 @@ class DroppedFiles(Pipes):
         own = self.win32.is_program(key) and destination != key  # Windows lets a running program rename its file.
         if not own and not self._can_remove_file(key):
             return 0
+        old = None
         if destination != key and destination in self.win32.disk:
             if not replace:
                 return self.win32.fail(183)
             if not self._can_remove_file(destination):
                 return 0
-            self._unlink_file(destination)
+            old = self.win32.disk[destination]
+            self._unlink_file(destination, replaced=True)
         elif self.win32.is_program(target) or destination in self.win32.directories:
             return self.win32.fail(5)
         if own:
@@ -2077,6 +2108,8 @@ class DroppedFiles(Pipes):
             self.win32.note_change("Moved a file", f"{item['path']} to {target}")
         item["path"] = target
         item.pop("version", None)
+        if old and "known" in old:
+            item["known"] = old["known"]
         self.win32.disk[destination] = item
         for handle in self._file_handles(item["data"]):
             if handle["name"].casefold() == key:
@@ -2104,7 +2137,12 @@ class DroppedFiles(Pipes):
         return 1
 
     def api_ReplaceFile(self, a, wide):
-        return self._copy(self._text(a[1], wide), self._text(a[0], wide))
+        target, source, backup = (self._text(pointer, wide) if pointer else "" for pointer in a[:3])
+        if not all(self.win32.created(path) or self.win32.is_program(path) for path in (target, source)):
+            return self.win32.fail(2)
+        if backup and not self._move_file(target, backup, True):
+            return 0
+        return self._move_file(source, target, True)
 
     def api_SHFileOperation(self, a, wide):
         """Copy, move or rename files. The names are in lists."""
@@ -2112,7 +2150,11 @@ class DroppedFiles(Pipes):
         sources = sources.decode("utf-16le" if wide else "cp1252", "replace").split("\0\0")[0].split("\0")
         target = self._rp(a[0] + 3 * self.PTR)
         operation = self._u32(a[0] + self.PTR)
-        if operation in (1, 2, 4) and target:
+        if operation == 3:  # FO_DELETE
+            for source in sources:
+                if source and not self._delete_listed(self.win32.full_path(source).casefold().rstrip("\\")):
+                    return self.win32.last_error
+        elif operation in (1, 2, 4) and target:
             folder = self.win32.full_path(self._text(target, wide)).rstrip("\\")
             inside = folder.casefold() in self.win32.directories
             transfer = self._copy if operation == 2 else self._move_file
@@ -2120,6 +2162,25 @@ class DroppedFiles(Pipes):
                 if not transfer(source, ntpath.join(folder, ntpath.basename(source)) if inside else folder):
                     return self.win32.last_error
         return 0
+
+    def _delete_listed(self, key):
+        """Delete what a name in a list of SHFileOperation stands for: a file, a folder with all in it, or a pattern."""
+        if key in self.win32.directories:
+            found = [name for name in self.win32.disk if name.startswith(key + "\\")]
+            for name in [name for name in self.win32.directories if name == key or name.startswith(key + "\\")]:
+                del self.win32.directories[name]
+        elif "*" in key or "?" in key:
+            folder, pattern = ntpath.split(key)
+            pattern = "*" if pattern == "*.*" else pattern.replace("[", "[[]")
+            found = [name for name in self.win32.disk
+                     if ntpath.dirname(name) == folder and fnmatchcase(ntpath.basename(name), pattern)]
+        else:
+            found = [key]
+        for name in found:
+            if not self._can_remove_file(name):
+                return False
+            self._unlink_file(name)
+        return True
 
     def api_GetTempFileName(self, a, wide):
         unique = a[2] & 0xFFFF or 0x3A7C
@@ -2207,6 +2268,9 @@ class DroppedFiles(Pipes):
         application = known["path"] if known else application
         command = f'"{application}" {parameters}'.rstrip()
         how = f"{api} ({action})"
+        if known is None and re.match(r"(?:https?|ftps?)://|www\.", file.strip('"'), re.IGNORECASE):
+            self.win32.note_change("Opened a web address", file.strip('"'))
+            return 1
         if known is None and (self.win32.removed_program(application, folder) or
                               ntpath.splitext(application)[1].casefold() in (".exe", ".com", ".scr")):
             self.win32.note_unfollowed(command, folder)
@@ -2618,6 +2682,29 @@ class ChildProcesses:
         child.exit_code = code
         self.win32.note_change("Ended a program", child.name)
         return 1
+
+    def _note_shutdown(self, restart, how):
+        self.win32.note_change(f"Told Windows to {'restart' if restart else 'shut down'}", how)
+        return 1
+
+    def api_ExitWindowsEx(self, a):
+        if not a[0] & 0xB:  # Without EWX_SHUTDOWN, EWX_REBOOT or EWX_POWEROFF, the user is only signed out.
+            self.win32.note_change("Signed the user out", "ExitWindowsEx")
+            return 1
+        return self._note_shutdown(a[0] & 2, "ExitWindowsEx")
+
+    def api_InitiateSystemShutdown(self, a, wide):
+        return self._note_shutdown(a[4], "InitiateSystemShutdown")
+
+    api_InitiateSystemShutdownEx = api_InitiateSystemShutdown
+
+    def api_InitiateShutdown(self, a, wide):
+        self._note_shutdown(a[3] & 0x4, "InitiateShutdown")  # SHUTDOWN_RESTART
+        return 0  # ERROR_SUCCESS
+
+    def nt_ShutdownSystem(self, a):
+        self._note_shutdown(a[0] & DWORD == 1, "NtShutdownSystem")
+        return 0
 
     def api_GetExitCodeProcess(self, a):
         if a[0] != self.CURRENT_PROCESS and self.objects.get(a[0], {}).get("kind") != "process":
@@ -3076,13 +3163,20 @@ class ChildProcesses:
                 if (launch.run == "scheduled" and self.win32.registration_live(launch.registration)
                         and not self.win32.scheduled_version(launch)):
                     unfollowed.setdefault(launch.command, None)
+        written = self._written_files()
+        full = [f"the first {limit} {what}" for what, limit, reached in (
+            ("programs started", MAX_COMMANDS, len(self.commands) >= MAX_COMMANDS),
+            ("files written", MAX_FILES_LISTED, len(written) > MAX_FILES_LISTED),
+            ("registry values written", MAX_VALUES, len(self.registry_written) >= MAX_VALUES),
+            ("things ended, stopped or deleted", unpack_win32io.MAX_NOTES, len(self.win32.changes) >= unpack_win32io.MAX_NOTES))
+            if reached]
         found = {
             "commands": self.commands,
             "starts_not_followed": list(unfollowed)[:16],
             "processes": [{"name": child.name, "memory_written": child.written, "code_started": child.code_started}
                           for child in self.children.values()],
-            "files_written": [{"path": file["path"], "size": len(file["data"])} for file in self._changed_files()
-                              if file["data"] != file.get("known")][:64],
+            "files_written": written[:MAX_FILES_LISTED],
+            "left_out": full,
             "registry_written": [*self.registry_written, *self.win32.registry_imports],
             "potential_launch_values": [{"key": key, "name": name, "value": value}
                                         for (key, name), value in self.win32.potential_starts.items()],
@@ -3093,6 +3187,14 @@ class ChildProcesses:
             "printed": self.win32.printed.splitlines()[:40],
         }
         return {name: items for name, items in found.items() if items}
+
+    def _written_files(self):
+        """The files that the sample wrote or emptied, and whether it deleted them again."""
+        deleted = {id(item["data"]) for item in self.win32.deleted_files}
+        emptied = [item for item in self.win32.disk.values() if item.get("known") and not item["data"]]
+        return [{"path": file["path"], "size": len(file["data"]),
+                 **({"deleted": True} if id(file["data"]) in deleted and file["path"].casefold() not in self.win32.disk else {})}
+                for file in (*self._changed_files(), *emptied) if file["data"] != file.get("known")]
 
     def _resolve_copy(self, item):
         origin, address, blob, target = item

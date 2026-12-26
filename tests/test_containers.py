@@ -77,6 +77,22 @@ class ContainerTests(unittest.TestCase):
                             (b"!<arch>\n", "ar")]:
             self.assertEqual(detect_format(magic), kind)
 
+    def test_encrypted_zip_opens_with_a_given_or_a_usual_sample_password(self):
+        classic = base64.b64decode(  # The password of both is "infected".
+            b"UEsDBBQAAQAAALQjml2TaIS8EwAAAAcAAAAFAAAAYS50eHThGKPi4tltdJPiJxkgtSg6ApaUUEsBAj8DFAABAAAAtCOaXZNohLwT"
+            b"AAAABwAAAAUAJAAAAAAAAAAggKSBAAAAAGEudHh0CgAgAAAAAAABABgAPhO+AiSV3QEAAAAAAAAAAAAAAAAAAAAAUEsFBgAAAAAB"
+            b"AAEAVwAAADYAAAAAAA==")
+        aes = base64.b64decode(
+            b"UEsDBDMAAQBjALQjml0AAAAAIwAAAAcAAAAFAAsAYS50eHQBmQcAAgBBRQMAAFGfC9PqVU2xi92oIyYIjZOvPtdomFRPzYBkWtPs"
+            b"hOLGXS4UUEsBAj8DMwABAGMAtCOaXQAAAAAjAAAABwAAAAUALwAAAAAAAAAggKSBAAAAAGEudHh0CgAgAAAAAAABABgAPhO+AiSV"
+            b"3QEAAAAAAAAAAAAAAAAAAAAAAZkHAAIAQUUDAABQSwUGAAAAAAEAAQBiAAAAUQAAAAAA")
+        for blob in (classic, aes)[:1 if find_libarchive(None) is None else 2]:
+            for password, expected in ((None, [("a.txt", b"hello a")]), (b"other", [])):
+                with self.subTest(size=len(blob), password=password):
+                    warnings, lost = [], []
+                    self.assertEqual(list(archive_members(blob, "zip", 1024, password, warnings, None, lost)), expected)
+                    self.assertEqual((len(warnings), lost), (0, []) if expected else (1, ["zip"]))
+
     @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
     def test_ar_member(self):
         header = f"{'hello/':16}{0:<12}{0:<6}{0:<6}{'100644':8}{4:<10}\x60\n".encode()

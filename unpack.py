@@ -1183,6 +1183,8 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
         network_log = stage / "backends" / "unicorn" / "network.json"
         if network_log.is_file():
             network_report = json.loads(network_log.read_text(encoding="utf-8"))
+            places = list(dict.fromkeys(event.get("url") or event.get("host") for event in network_report["events"]
+                                        if event.get("url") or event.get("host")))
             report["network"] = {
                 "path": "backends/unicorn/network.json",
                 "sha256": unpack_integrity.file_digest(network_log),
@@ -1192,9 +1194,13 @@ def recover_pe(data, path, opts, output, clock, *, nested=False, reopened=False,
                 "event_count": network_report["event_count"],
                 "dropped_events": network_report["dropped_events"],
                 "captured_payload_bytes": network_report["captured_payload_bytes"],
-                "destinations": list(dict.fromkeys(event.get("url") or event.get("host") for event in network_report["events"]
-                                                   if event.get("url") or event.get("host")))[:32],
+                "destinations": places[:32],
             }
+            if len(places) > 32:
+                report["network"]["destinations_left_out"] = len(places) - 32
+            if downloads := dict.fromkeys((event["url"], event["file"]) for event in network_report["events"]
+                                          if event.get("url") and event.get("file")):
+                report["network"]["downloads"] = [{"url": url, "file": file} for url, file in list(downloads)[:32]]
 
     if source_overlay is not None:
         appended = source_overlay

@@ -1,5 +1,6 @@
 """Exercise the web interface and the job queue between the web and worker containers."""
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import http.client
@@ -108,6 +109,7 @@ class QueueTests(unittest.TestCase):
             ({"Content-Type": "text/plain"}, 415),
             ({"X-Peelback-File": "..%2Ftest.exe"}, 400),
             ({"X-Peelback-File": "C%3A%5Ctest.exe"}, 400),
+            ({"X-Peelback-Password": "a%00b"}, 400),
             ({"Content-Length": str(serve.LIMIT + 1)}, 413),
         ]:
             with self.subTest(headers=headers):
@@ -307,6 +309,19 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(len(image), 0x3000)
             self.assertEqual(image[0x1000:0x1200], source[0x200:0x400])
             self.assertEqual(record["sha256"], sha256(image).hexdigest())
+
+    def test_the_archive_password_reaches_the_worker(self):
+        locked = base64.b64decode(  # a.txt with "hello a", encrypted with "secret".
+            b"UEsDBBQAAQAAALQjml2TaIS8EwAAAAcAAAAFAAAAYS50eHRR3zRMHGNwWJegOAO/LdIgC5FFUEsBAj8DFAABAAAAtCOaXZNohLwT"
+            b"AAAABwAAAAUAJAAAAAAAAAAggKSBAAAAAGEudHh0CgAgAAAAAAABABgAPhO+AiSV3QEAAAAAAAAAAAAAAAAAAAAAUEsFBgAAAAAB"
+            b"AAEAVwAAADYAAAAAAA==")
+        for password, status in (("secret", "decoded"), ("", "partial")):
+            thread, _ = self.start_worker()
+            code, _, data = self.server.request(locked, **{"X-Peelback-File": "a.zip", "X-Peelback-Password": password})
+            thread.join(30)
+            with self.subTest(password=password), zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual((code, json.loads(archive.read("report.json"))["status"]), (200, status))
+                self.assertFalse(any(b"secret" in archive.read(name) for name in archive.namelist()))
 
     def test_bundle_and_damaged_input(self):
         thread, _ = self.start_worker()

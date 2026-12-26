@@ -79,6 +79,19 @@ PS_FOLDERS = {"startup": "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\S
 PS_MAP_TOKEN = re.compile(r"\s*(?:(0x[\da-f]+|\d+)|(-b?xor|-band|-bor|-shl|-shr|\+\+|[-+*%()\[\]])|(\[(?:byte|int|int32|char)\])"
                           r"|(\$\w+)(\.(?:length|count))?)", re.I)
 MAX_MAPPED = 1 << 20
+# A request inside a larger expression, whose answer is used right where it is made.
+PS_NESTED_REQUEST = re.compile(
+    r"(?<![\w])\(\s*(iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod)(?=\s)"
+    r"|(?:\.\s*(download(?:string|data|file)(?:taskasync|async)?|get(?:string|bytearray|stream)async|open)"
+    r"|\[(?:system\.)?net\.(?:web|httpweb)request\]\s*::\s*(create))\s*(?=\()", re.I)
+PS_WEB_PARAMETERS = ("uri", "outfile", "method", "headers", "body", "contenttype", "useragent", "credential", "timeoutsec",
+                     "proxy", "proxycredential", "maximumredirection", "websession", "sessionvariable", "infile")
+PS_WEB_SWITCHES = ("force", "asynchronous", "usebasicparsing", "passthru", "usedefaultcredentials",
+                   "proxyusedefaultcredentials", "skipcertificatecheck", "skiphttperrorcheck")
+# Windows PowerShell's curl and wget are Invoke-WebRequest. A flag of curl.exe tells that the program was meant.
+PS_WEB_ALIAS = re.compile(r"(?i)(?:curl|wget)(?=\s)(?!.*\s-(?!(?:uri|outf|useb|method|headers|body|useragent|timeoutsec)))", re.S)
+# An attribute of a parameter or of a script, such as [Parameter(Mandatory=$true)] or [CmdletBinding()].
+PS_ATTRIBUTE = r"""\[\s*[\w.]+\s*\((?:'[^']*'|"[^"]*"|\((?:[^()]|\([^()]*\))*\)|[^()'"])*\)\s*\]"""
 PS_JUMPS = {"exit", "return", "throw", "break", "continue"}
 PS_LOOP_LIMIT = 1024
 PS_TEXT_ENCODINGS = {"unicode": ("utf-16le", b"\xff\xfe"), "bigendianunicode": ("utf-16be", b"\xfe\xff"),
@@ -258,6 +271,9 @@ class PowerShell:
             size = args[0] if len(args) == 1 else None
             fits = type(size) is int and self.world.within(0 <= size <= MAX_SCRIPT) and self.world.spend(size)
             return bytearray(size) if fits else None
+        if codec := {"utf8encoding": "utf-8", "unicodeencoding": "utf-16le", "asciiencoding": "ascii"}.get(
+                kind.removeprefix("text.")):
+            return ("encoding", codec)
         if kind == "io.memorystream":
             try:
                 data = _ps_bytes(args[0]) if len(args) == 1 else b"" if not args else None
@@ -459,6 +475,31 @@ class PowerShell:
                 self.world.observation("download-url", url, guard)
         if isinstance(target, str) and target != "$unknown":
             self.write_file(target, (None,), True)
+
+    def ps_nested_requests(self, part, guard):
+        masked = _script_code(part, ".ps1", mask_strings=True)
+        depth = at = 0
+        for match in PS_NESTED_REQUEST.finditer(masked):
+            depth += masked.count("{", at, match.start()) - masked.count("}", at, match.start())
+            at = match.start()
+            if depth > 0:
+                continue  # A block is read statement by statement, with the values that it has then.
+            if not self.world.spend(len(part) - at):
+                return
+            if match[1]:
+                inside = _group(part[match.start():], "(", ")")[0].lstrip()
+                args, options, switches, unknown = _ps_parameters(
+                    self.ps_literals(inside[len(match[1]):], unknown_values=True), PS_WEB_PARAMETERS, PS_WEB_SWITCHES)
+                if "whatif" not in switches:
+                    self.ps_request(options.get("uri", args[0] if args else None), options.get("outfile"), guard or unknown)
+                continue
+            method = (match[2] or match[3]).casefold()
+            tail = _group(part[match.end():], "(", ")")[1]  # Only the arguments, not what is done with the answer.
+            values = _call_values(part[match.end():len(part) - len(tail)], ".ps1", self)
+            if method == "open":  # Of an XMLHTTP or WinHTTP object: the verb comes first.
+                values = values[1:] if values[:1] and str(values[0]).casefold() in ("get", "post", "head", "put") else []
+            if values:
+                self.ps_request(values[0], values[1] if method.startswith("downloadfile") and len(values) == 2 else None, guard)
 
     def ps_archive(self, origin, destination, force, guard):
         if not isinstance(destination, str) or not (root := shell_path(destination, self.cwd)):
@@ -681,6 +722,22 @@ class PowerShell:
     def ps_assignment_value(self, expression, depth):
         expression = expression.strip()
         expression = self.ps_head(expression)
+        expression = re.sub(r"(?i)^\[(?:ordered|pscustomobject|psobject|hashtable|system\.collections\.hashtable)\]\s*(?=@\{)",
+                            "", expression)
+        if re.match(r"(?i)@?\(\s*new-scheduledtask", expression):
+            inside, tail = _group(expression.lstrip("@"), "(", ")")
+            if not tail.strip():
+                return self.ps_assigned(inside, depth + 1)
+        if match := re.fullmatch(r"(?i)(?:get-variable|gv)\s+(?:-name\s+)?['\"]?(\w+)['\"]?(\s+-va\w*)?", expression):
+            value = self.names.get("$" + match[1].casefold())
+            return value if match[2] or value is None else {"name": match[1], "value": value}
+        if match := re.fullmatch(r"(?i)split-path\s+(.+)", expression, re.S):
+            position, options, switches, unknown = _ps_parameters(self.ps_literals(match[1]), ("path", "literalpath"),
+                                                                  ("parent", "leaf"))
+            path = options.get("literalpath", options.get("path", position[0] if position else "$unknown"))
+            if unknown or "$" in path:
+                return None
+            return (ntpath.basename if "leaf" in switches else ntpath.dirname)(path)
         if expression.casefold().startswith(("new-scheduledtaskaction ", "new-scheduledtask ")):
             return self.ps_task_action(expression)
         if expression.casefold().startswith("convertto-securestring "):
@@ -696,6 +753,14 @@ class PowerShell:
             rest = re.sub(r"(?i)^-(?:argumentlist|args)\s+", "", rest)
             if rest.startswith("(") and not _group(rest, "(", ")")[1].strip():
                 rest = _group(rest, "(", ")")[0]
+            inner = rest.strip()
+            while inner.startswith("(") and (group := _group(inner, "(", ")"))[0] and not group[1].strip():
+                inner = group[0].strip()
+            parts = list(self.world.limit(_commas(inner, ".ps1"), MAX_MENTIONS))
+            made = [re.match(r"(?i)\s*new-object\s", part) for part in parts]
+            if any(made):  # An object that is made right in the argument of another one.
+                return self.ps_construct(kind, [self.ps_assigned(part, depth + 1) if new else _value(part, ".ps1", self)
+                                                for part, new in zip(parts, made)])
             args = _call_values(rest.lstrip()[1:], ".ps1", self) if rest.lstrip().startswith(",") else (
                 _call_values(rest, ".ps1", self) if rest else [])
             return self.ps_construct(kind, args)
@@ -902,7 +967,8 @@ class PowerShell:
 
     def ps_head(self, text, uncertainty=None):
         """Resolve a cmdlet invoked through an alias, quoted name or scalar expression."""
-        call = re.match(r"(?:&\s*|\.\s+|\.(?=\())", text)
+        text = re.sub(r"(?i)^((?:&\s*|\.\s+)?)microsoft\.powershell\.\w+\\(?=\w+-)", r"\1", text)
+        call = re.match(r"(?:&\s*|\.\s+|\.(?=[($]))", text)
         rest = text[call.end():] if call else text
         word = re.match(r"[\w%-]+(?=\s|$|[({])", rest)
         if word:
@@ -939,11 +1005,13 @@ class PowerShell:
     def ps_bind(self, params, args):
         declared = []
         for part in self.world.limit(_commas(params, ".ps1"), MAX_MENTIONS):
+            part = re.sub(PS_ATTRIBUTE, "", part)
             match = re.fullmatch(r"\s*(?:\[([\w.]+(?:\[\])?)\]\s*)?(\$\w+)(?:\s*=\s*(.*))?\s*", part, re.S)
             if not match:
                 return
             declared.append((match[2].casefold(), match[1], match[3]))
         named, positional = {}, []
+        switches = {key for key, cast, _ in declared if cast and cast.casefold() == "switch"}
         values = iter(args)
         for token in values:
             if isinstance(token, str) and token.startswith("-"):
@@ -951,13 +1019,13 @@ class PowerShell:
                 keys = [key for key, _, _ in declared if key[1:].startswith(flag)]
                 key = "$" + flag if "$" + flag in keys else keys[0] if len(keys) == 1 else None
                 if key:
-                    named[key] = next(values, None)
+                    named[key] = True if key in switches else next(values, None)
                     continue
             positional.append(token)
         values = iter(positional)
         missing = object()
         for key, cast, default in declared:
-            value = named[key] if key in named else next(values, missing)
+            value = named[key] if key in named else False if key in switches else next(values, missing)
             if value is missing:
                 value = self.ps_assigned(default) if default is not None else None
             if isinstance(value, str) and cast and cast.casefold() in ("byte", "int", "int32"):
@@ -967,7 +1035,7 @@ class PowerShell:
 
     def ps_params(self, code, args):
         self.arguments = tuple(None if arg == "$unknown" else arg for arg in args)
-        if match := re.match(r"\s*param\s*(?=\()", code, re.I):
+        if match := re.match(r"\s*(?:" + PS_ATTRIBUTE + r"\s*)*param\s*(?=\()", code, re.I):
             params, code = _group(code[match.end():], "(", ")")
             self.ps_bind(params, self.arguments)
             return code
@@ -1066,6 +1134,8 @@ class PowerShell:
         names[key] = bytearray(value) if isinstance(value, bytes) else list(value) if isinstance(value, range) else value
 
     def ps_cast(self, cast, value):
+        if cast == "[hashtable]" and isinstance(value, dict) or cast in ("[string[]]", "[object[]]", "[array]") and isinstance(value, list):
+            return value
         try:
             if cast in ("[byte[]]", "[char[]]") and isinstance(value, PS_SEQUENCE):
                 return bytearray(value) if cast == "[byte[]]" else [_Value.character(item) for item in value]
@@ -1113,6 +1183,13 @@ class PowerShell:
             operand = re.sub(r"(?i)^\s*-command\s+", "", part[len(word):]).strip()
             value = self.ps_assigned(operand) if operand else pipe_value if pipe_value is not None else self.ps_assigned(piped)
             return (value if isinstance(value, str) else None), False, ()
+        if word == "invoke-command" and (group := re.match(r"(?i)\s*(?:-scriptblock\s+)?(?=\()", part[len(word):])):
+            inside, tail = _group(part[len(word) + group.end():], "(", ")")
+            value = self.ps_assigned(inside)
+            if isinstance(value, tuple) and value[0] == "scriptblock":
+                _, options, _, unknown = _ps_parameters(self.ps_literals(tail, arrays=True), ("argumentlist",), (), arrays=True)
+                args = options.get("argumentlist", ())
+                return (None if unknown else value[1]), True, args if isinstance(args, tuple) else (args,)
         if word == "invoke-command" and "{" not in _script_code(part, ".ps1", mask_strings=True):
             rest = self.ps_literals(part[len(word):], arrays=True)
             position, opts, switches, unknown = _ps_parameters(rest, ("scriptblock", "filepath", "computername", "argumentlist",
@@ -1253,7 +1330,7 @@ class PowerShell:
                 if isinstance(table, dict):
                     written = " ".join(f"-{key}:${str(value).lower()}" if type(value) is bool else
                                        f"-{key} " + _ps_quote(" ".join(map(str, value)) if isinstance(value, list)
-                                                              else "$unknown" if value is None else str(value))
+                                                              else "$unknown" if value is None or isinstance(value, tuple) else str(value))
                                        for key, value in table.items())
                     end, reader.at = name.end(), start + 2
                 elif arrays and isinstance(table, list) and table and all(isinstance(item, str) for item in table):
@@ -1493,7 +1570,11 @@ class PowerShell:
         word, *tail = text.split(None, 1)
         if word.casefold() not in ("get-item", "gi", "get-childitem", "gci", "ls"):
             return None
-        tokens = PS_TOKEN.findall(tail[0] if tail else "")
+        rest = tail[0] if tail else ""
+        pattern = "*"
+        if given := re.search(r"""(?i)(?<!\S)-filter\s+('[^']*'|"[^"]*"|[^\s'"]+)""", rest):
+            pattern, rest = _ps_value(given[1]), rest[:given.start()] + rest[given.end():]
+        tokens = PS_TOKEN.findall(rest)
         flags = {token.casefold() for token in tokens if token.startswith("-")}
         paths = [_ps_value(token) for token in tokens if not token.startswith("-")]
         if flags - {"-path", "-literalpath", "-force", "-file", "-directory"}:
@@ -1502,7 +1583,7 @@ class PowerShell:
         matches = []
         for path in self.world.limit(paths or (["."] if listing else []), MAX_MENTIONS):
             if listing and self.exists(path, directory=True) is True:
-                matches.append(self.glob(ntpath.join(path, "*"), directories="-file" not in flags))
+                matches.append(self.glob(ntpath.join(path, pattern), directories="-file" not in flags))
             elif "-literalpath" not in flags and re.search(r"[?*]", path):
                 matches.append(self.glob(path, directories="-file" not in flags))
             else:
@@ -1519,6 +1600,8 @@ class PowerShell:
             return ("task-action", options) if options.get("execute") else None
         if word.casefold() == "new-scheduledtask":
             return self.ps_task_action(_ps_task_input(rest), depth + 1)
+        if text.strip().startswith(("(", "@(")):
+            return self.ps_task_action(_group(text.strip().lstrip("@"), "(", ")")[0], depth + 1)
         value = self.names.get(text.casefold())
         return value if isinstance(value, tuple) and value[0] == "task-action" else None
 
@@ -1534,6 +1617,7 @@ class PowerShell:
         if "trap" in code.casefold():
             statements = list(statements)
             trap = any(re.match(r"trap\s*(?:\[[^\]]+\]\s*)?\{", part, re.I) for _, part in statements)
+        piping = False
         for before, part, pipes in _ps_steps(iter(statements)):
             if part.startswith("}"):
                 part = part.lstrip("} ")
@@ -1543,18 +1627,23 @@ class PowerShell:
             part = re.sub("(" + PS_HERE + r"""|'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*")|\x60(.?)""",
                           lambda m: m[1] or m[2], part, flags=re.S)
             if not part:
+                piping = piping or before == "|"  # "| & name" comes as an empty statement and the call.
                 continue
+            fed, piping = before == "|" or piping and before == "&", False
             guard = doubtful or before in ("&&", "||")
             self.ps_guard = guard or self.doubtful
-            piped, previous = previous if before == "|" else "", ""
-            pipe_value, prev_value = prev_value if before == "|" else None, None
-            pipe_assignment, prev_assignment = prev_assignment if before == "|" else None, None
+            piped, previous = previous if fed else "", ""
+            pipe_value, prev_value = prev_value if fed else None, None
+            pipe_assignment, prev_assignment = prev_assignment if fed else None, None
             uncertainty = []
             normalized = self.ps_head("& " + part if before == "&" else part, uncertainty)
             guard = guard or bool(uncertainty)
             self.ps_guard = guard or self.doubtful
             if before != "&" or normalized != "& " + part:
                 part = normalized
+            if self.ps_default_encoding == "cp1252" and (alias := PS_WEB_ALIAS.match(part)):
+                part = "invoke-webrequest" + part[alias.end():]
+            self.ps_nested_requests(part, guard)
             if ">" in part:
                 part, output, append = _ps_redirect(part)
                 if output:
@@ -1607,6 +1696,29 @@ class PowerShell:
                 self.world.note_tool(self.ps_literals(part), guard, tool=True)
             if self.ps_environment(word, part, guard):
                 continue
+            if word in ("set-variable", "sv", "new-variable", "nv"):
+                args, opts, switches, unknown = _ps_parameters(self.ps_literals(part[len(word):], unknown_values=True),
+                                                               ("name", "value", "scope", "description", "option"),
+                                                               ("force", "passthru"))
+                name = opts["name"] if "name" in opts else args.pop(0) if args else ""
+                value = opts["value"] if "value" in opts else args[0] if args else pipe_value
+                if re.fullmatch(r"\w+", name) and "whatif" not in switches:
+                    scope = opts.get("scope", "").casefold()
+                    names = self.ps_names(scope + ":") if scope else self.names
+                    names["$" + name.casefold()] = None if guard or unknown or value == "$unknown" else value
+                continue
+            if word in ("set-wmiinstance", "swmi", "new-ciminstance", "set-ciminstance") and re.search(
+                    r"(?i)__eventfilter|eventconsumer|__filtertoconsumerbinding", part):
+                self.world.note_tool(self.ps_literals(part), guard, tool=True)
+            if word in ("new-item", "ni", "set-item", "si") and PS_REGISTRY_PATH.search(self.ps_literals(part)):
+                yield "powershell " + self.ps_literals(part), guard, self.cwd
+                continue
+            if setting := re.match(r"(?i)\[(?:microsoft\.)?win32\.registry\]\s*::\s*setvalue\s*(?=\()", part):
+                values = _call_values(part[setting.end():], ".ps1", self)
+                if len(values) >= 3 and all(isinstance(value, str) for value in values[:3]):
+                    key, name, value = map(_ps_quote, values[:3])
+                    yield f"powershell set-itemproperty -path {key} -name {name} -value {value}", guard, self.cwd
+                    continue
             if word == "throw" and trap:
                 leaving, doubtful = "maybe throw", True
                 continue
@@ -1663,12 +1775,9 @@ class PowerShell:
                     "start-bitstransfer": ("source", "destination", "description", "displayname", "priority", "credential",
                                            "proxyusage", "proxylist", "proxycredential", "transferpolicy", "transfertype"),
                     "expand-archive": ("path", "literalpath", "destinationpath"),
-                }.get(word, ("uri", "outfile", "method", "headers", "body", "contenttype", "useragent", "credential", "timeoutsec",
-                             "proxy", "proxycredential", "maximumredirection", "websession", "sessionvariable", "infile"))
+                }.get(word, PS_WEB_PARAMETERS)
                 args, opts, switches, unknown = _ps_parameters(self.ps_literals(part[len(word):], unknown_values=True), parameters,
-                                                               ("force", "asynchronous", "usebasicparsing", "passthru",
-                                                                "usedefaultcredentials", "proxyusedefaultcredentials",
-                                                                "skipcertificatecheck", "skiphttperrorcheck"))
+                                                               PS_WEB_SWITCHES)
                 if "whatif" not in switches:
                     first, second = (args + [None, None])[:2]
                     if word == "expand-archive":
@@ -1738,13 +1847,16 @@ class PowerShell:
                 continue
             if word in ("register-scheduledtask", "set-scheduledtask"):
                 value = self.ps_task_action(_ps_task_input(part) or piped)
+                if value is None and (splat := re.search(r"(?<!\S)@(\w+)", part)):
+                    table = self.names.get("$" + splat[1].casefold())
+                    value = table.get("action") if isinstance(table, dict) else None
                 if xml := re.search(r"(?i)(?<!\S)-xml\s+(?=\()", _script_code(part, ".ps1", mask_strings=True)):
                     _, tail = _group(part[xml.end():], "(", ")")
                     end = len(part) - len(tail)
                     operand = part[xml.end():end]
                     text = self.ps_content(operand) or _value(operand, ".ps1", self)
                     part = part[:xml.end()] + _ps_quote(text if isinstance(text, str) else "$unknown") + tail
-                part = self.ps_literals(part)
+                part = self.ps_literals(part).replace(" -action '$unknown'", "")
                 if value:
                     options = " ".join(f"-{key} {_ps_quote(value[1][key])}" for key in ("execute", "argument", "workingdirectory")
                                        if key in value[1])
@@ -1812,12 +1924,16 @@ class PowerShell:
                     continue
                 invoked = head == "." or not head and before == "&"
                 if word in ("start-job", "start-threadjob"):
-                    _, options, _, _ = _ps_parameters(head[len(word):], ("name", "scriptblock"), ())
+                    given = re.sub(r"(?i)(?<!\S)-scr\w*\s*$", "", head[len(word):])  # The block stands after it.
+                    _, options, _, _ = _ps_parameters(self.ps_literals(given + " " + tail, arrays=True),
+                                                      ("name", "scriptblock", "argumentlist"), (), arrays=True)
+                    args = options.get("argumentlist", ())
                     identity = (assignment[2].casefold() if assignment else None, f'-name {options["name"].casefold()}'
                                 if "name" in options else None)
                     folder, locations = self.cwd, self.locations.copy()
                     with self.ps_job_scope(), self.world.background_job(identity):
                         try:
+                            body = self.ps_params(body, args if isinstance(args, tuple) else (args,))
                             yield from self.powershell(body, guard, depth + 1)
                         finally:
                             self.cwd, self.locations = folder, locations
@@ -1834,7 +1950,8 @@ class PowerShell:
                     doubtful = doubtful or bool(ended)
                     continue
                 if word == "invoke-command":
-                    operands = self.ps_literals(head[len(word):] + " " + tail, arrays=True)
+                    given = re.sub(r"(?i)(?<!\S)-scr\w*\s*$", "", head[len(word):])  # The block stands after it.
+                    operands = self.ps_literals(given + " " + tail, arrays=True)
                     _, options, switches, unknown = _ps_parameters(operands, ("scriptblock", "argumentlist", "inputobject",
                                                                              "computername", "session", "filepath",
                                                                              "credential", "configurationname"),
@@ -1858,6 +1975,8 @@ class PowerShell:
                         self.world.doubt_paths(map(_ps_value, PS_TOKEN.findall(piped)[1:]), self.cwd)
                 if loop := re.fullmatch(r"foreach\s*\(\s*(\$\w+)\s+in\s+(.+)\)", head, re.I | re.S):
                     items = self.ps_assigned(loop[2])
+                    if items is None:
+                        items = self.ps_items(loop[2].strip())
                     items = [items] if isinstance(items, (str, int)) else items
                     if isinstance(items, PS_SEQUENCE) and not items:
                         continue
@@ -2062,7 +2181,7 @@ class PowerShell:
                 if piped:
                     self.world.unknown_command(part, self.cwd, piped)
                 if PS_START.match(part):
-                    yield from self.ps_run(part, guard, self.cwd)
+                    yield "powershell " + part, guard, self.cwd
                 else:
                     line = _ps_native(self.ps_launched(statement))
                     yield from self.ps_started(line, line, guard, self.cwd)

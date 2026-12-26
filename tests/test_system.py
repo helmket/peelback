@@ -14,7 +14,7 @@ import unpack_child
 import unpack_unicorn
 from unpack import PE
 from unpack_carve import find_pes, load_image
-from unpack_loader import Child
+from unpack_loader import Child, HOSTS
 from unpack_memory import Block
 from unpack_start import Launch, Start
 from unpack_system import WindowsBasics
@@ -818,6 +818,98 @@ class ModelTests(unittest.TestCase):
                 box.win32.registry_actions(services, "create", "Start", "4", True)
                 self.assertEqual(box.win32.registry_actions(services, "create", "ImagePath", path, True), ())
                 self.assertEqual(len(box.win32.registry_actions(services, "create", "Start", "2", True)), 1)
+
+    def test_changes_to_files_that_were_there_are_named_once(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                def known(path):
+                    box.win32.disk[path.casefold()] = {"path": path, "data": bytearray(b"text"), "known": b"text"}
+
+                def write(path, data=b"new", access=0x40000000, disposition=2):
+                    handle = box._open_path(path, access, disposition)
+                    self.assertTrue(box.win32.write(box.win32.files[handle], data))
+                    box._close_file(handle)
+
+                names = [f"C:\\Work\\{name}" for name in ("gone.doc", "cfg.ini", "live.txt", "wiped.log", "temp.bat")]
+                for name in names[:4]:
+                    known(name)
+                block, listed = box._heap(64), "\0".join(names[:1]) + "\0\0"
+                box._w32(block + box.PTR, 3)
+                box._wp(block + 2 * box.PTR, self.text(box, listed))
+                self.assertEqual(box.api_SHFileOperation((block,), True), 0)
+                write(names[1] + ".tmp")
+                self.assertTrue(box.api_MoveFileEx((self.text(box, names[1] + ".tmp"), self.text(box, names[1]), 1), True))
+                write(names[2] + ".tmp")
+                self.assertTrue(box.api_ReplaceFile((self.text(box, names[2]), self.text(box, names[2] + ".tmp"),
+                                                     self.text(box, names[2] + ".bak"), 0, 0, 0), True))
+                self.assertIsNone(box.win32.created(names[2] + ".tmp"))
+                write(names[3], b"")
+                write(names[4])
+                self.assertTrue(box.api_DeleteFile((self.text(box, names[4]),), True))
+                program = box.win32.program
+                self.assertTrue(box.api_DeleteFile((self.text(box, program + ":Zone.Identifier"),), True))
+                write("C:\\Windows\\System32\\drivers\\etc\\hosts", b"0.0.0.0 av.test\r\n", 4, 3)
+                found = box.behavior()
+                self.assertEqual([tuple(change.values()) for change in found["changes"]], [
+                    ("Deleted a file", names[0]), ("Moved a file", f"{names[2]} to {names[2]}.bak"),
+                    ("Removed the mark of a downloaded file", program)])
+                written = {item["path"]: (item["size"], item.get("deleted", False)) for item in found["files_written"]}
+                hosts = written.pop("C:\\Windows\\System32\\drivers\\etc\\hosts")
+                self.assertEqual(hosts[0], len(HOSTS) + 17)  # Added at the end, after what Windows ships.
+                self.assertEqual(written, {names[1]: (3, False), names[2]: (3, False), names[3]: (0, False), names[4]: (3, True)})
+
+    def test_the_c_library_and_shutdown_calls_are_reported(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                for name in ("C:\\Work\\a.txt", "C:\\Work\\b.txt"):
+                    box.win32.disk[name.casefold()] = {"path": name, "data": bytearray(b"text"), "known": b"text"}
+                a, b, c = (self.narrow(box, f"C:\\Work\\{name}.txt") for name in "abc")
+                self.assertEqual((box.crt_rename((a, c)), box.crt_unlink((b,)), box.crt_remove((b,))), (0, 0, 0xFFFFFFFF))
+                box.api_ExitWindowsEx((6, 0))
+                box.api_InitiateSystemShutdownEx((0, 0, 0, 1, 0, 0), True)
+                self.assertEqual([tuple(item.values()) for item in box.behavior()["changes"]], [
+                    ("Moved a file", "C:\\Work\\a.txt to C:\\Work\\c.txt"), ("Deleted a file", "C:\\Work\\b.txt"),
+                    ("Told Windows to restart", "ExitWindowsEx"), ("Told Windows to shut down", "InitiateSystemShutdown")])
+
+    def test_the_tools_of_windows_can_be_started(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                path, script = "C:\\Work\\a.exe", "C:\\Work\\go.vbs"
+                for name, data in ((path, box.data), (script, f'CreateObject("WScript.Shell").Run "{path}"'.encode())):
+                    self.assertTrue(box.win32.write(box.win32.open_created(name, 0x40000000, 2), data))
+                self.assertEqual(box.api_WinExec((self.narrow(box, f"wscript.exe {script}"), 0)), 33)
+                self.assertEqual([item["run"] for item in box.started_files() if item["path"] == path], ["started"])
+                self.assertEqual(box.api_WinExec((self.narrow(box, f"schtasks /create /tn u /sc onlogon /tr {path}"), 0)), 33)
+                self.assertIn(("task", "u"), box.win32.registrations)
+                url = "https://example.test/page"
+                self.assertEqual(box.api_ShellExecute((0, 0, self.text(box, url), 0, 0, 1), True), 42)
+                found = box.behavior()
+                self.assertNotIn("starts_not_followed", found)
+                self.assertNotIn(url, str(found["commands"]))
+                self.assertEqual(found["changes"], [{"what": "Opened a web address", "detail": url}])
+
+    def test_registry_functions_that_name_their_key_are_reported(self):
+        for wide, box in _boxes():
+            with self.subTest(wide=wide):
+                key, value = self.text(box, "Software\\App"), self.text(box, "x")
+                for name in ("RegSetKeyValue", "SHSetValue"):
+                    function = getattr(box, "api_" + name)
+                    self.assertEqual(function((0x80000001, key, self.text(box, name), 1, value, 4), True), 0)
+                self.assertEqual(box.api_RegSetValue((0x80000001, key, 1, value, 2), True), 0)
+                self.assertEqual(box.api_RegDeleteKeyValue((0x80000001, key, self.text(box, "RegSetKeyValue")), True), 0)
+                self.assertEqual(box.api_SHDeleteValue((0x80000001, key, self.text(box, "SHSetValue")), True), 0)
+                self.assertEqual(box.api_SHDeleteValue((0x80000001, key, self.text(box, "absent")), True), 2)
+                service = box.api_CreateService((1, self.text(box, "u"), 0, 0, 0x10, 3, 0, self.text(box, "C:\\a.exe")), True)
+                box.api_ChangeServiceConfig((service, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, self.text(box, "C:\\b.exe")), True)
+                found = box.behavior()
+                self.assertEqual([(item["name"], item["value"]) for item in found["registry_written"]],
+                                 [("RegSetKeyValue", "x"), ("SHSetValue", "x"), ("", "x"), ("ImagePath", "C:\\a.exe"),
+                                  ("ImagePath", "C:\\b.exe")])
+                self.assertEqual([item["detail"] for item in found["changes"] if item["what"] == "Deleted a registry value"],
+                                 ["HKCU\\Software\\App\\RegSetKeyValue", "HKCU\\Software\\App\\SHSetValue"])
+                for number in range(70):
+                    box.api_RegSetKeyValue((0x80000001, key, self.text(box, str(number)), 1, value, 4), True)
+                self.assertEqual(box.behavior()["left_out"], ["the first 64 registry values written"])
 
     def test_a_program_gets_the_variables_of_the_script_that_starts_it(self):
         for wide, box in _boxes():

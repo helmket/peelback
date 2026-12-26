@@ -64,7 +64,7 @@ def endpoint(timeout):
     return conn, address
 
 
-def _http_unpack(path, stream, size):
+def _http_unpack(path, stream, size, password):
     deadline = time.monotonic() + 125
     while True:
         conn, host = endpoint(10)
@@ -77,6 +77,7 @@ def _http_unpack(path, stream, size):
                     conn.request("POST", "/api/unpack", body=_chunks(stream, size), headers={
                         "Host": host, "Origin": f"http://{host}", "Content-Type": "application/octet-stream",
                         "X-Peelback-File": urllib.parse.quote(path.name), "Content-Length": str(size),
+                        "X-Peelback-Password": urllib.parse.quote(password, safe=""),
                     })
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # A busy server can reject the request before reading the whole upload.
@@ -337,7 +338,7 @@ def unpack_file(arguments):
         size = os.fstat(stream.fileno()).st_size
         if not 0 < size <= LIMIT:
             raise ValueError("Select a nonempty regular file up to 128 MiB.")
-        data = _http_unpack(path, stream, size)
+        data = _http_unpack(path, stream, size, arguments.get("password", ""))
     folder.parent.mkdir(parents=True, exist_ok=True)
     folder = folder.parent.resolve(strict=True) / folder.name
     with tempfile.TemporaryDirectory(prefix=".peelback-", dir=folder.parent) as scratch:
@@ -524,7 +525,11 @@ def read_file(arguments):
     if 0 < count < size - offset:
         result["next_offset"] = offset + count
     if view == "strings":
-        _add_list(result, "content", _strings(data, offset), 128)
+        found = _strings(data, offset)
+        if len(found) > 128:  # The next page starts at the first string that does not fit in this one.
+            result.update(content=found[:128], length=found[128]["offset"] - offset, next_offset=found[128]["offset"])
+        else:
+            result["content"] = found
     return result
 
 
@@ -543,7 +548,9 @@ TOOLS = [
     {"name": "unpack_file", "description": "Unpack one file with the local Peelback service and summarize verified findings: what the program "
      "claims to be (about), what it did in the emulator (behavior) and what its linked functions allow (can), which is no proof of use.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "Local regular file path."},
-       "output_dir": {"type": "string", "description": "Optional empty output folder."}}, "required": ["path"]},
+       "output_dir": {"type": "string", "description": "Optional empty output folder."},
+       "password": {"type": "string", "description": "Password of the archive. The usual ones for samples, such as infected, are tried anyway."}},
+       "required": ["path"]},
      "annotations": {"readOnlyHint": False}},
     {"name": "read_report", "description": "Read verified report sections. Follow next_offset and join the pages to parse the section JSON.",
      "inputSchema": {"type": "object", "properties": {"result": {"type": "string", "description": "Result id or folder."},
@@ -604,6 +611,9 @@ def call_tool(name, arguments):
         return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=True, allow_nan=False)}]}
     except ValueError as exc:
         return error(str(exc).strip()[:500])
+    except FileNotFoundError:
+        return error("No such file or result. For unpack_file, pass the path of an existing file. For the other tools, "
+                     "pass the result ID that unpack_file returned and a path that list_files shows.")
     except (OSError, zipfile.BadZipFile, RuntimeError, TypeError, KeyError, AttributeError, NotImplementedError):
         return error("Could not complete the tool call. Check file paths, permissions and the Peelback worker logs.")
 

@@ -76,7 +76,9 @@ def _statements(text, kind):
         elif not nesting and (token != ";" or not batch):
             part = text[start:match.start()].strip()
             if token == "\n" and not batch and (
-                    part[:2].casefold() == "if" and part.endswith(")") and
+                    # An operator at the end of a line takes what the next one begins with.
+                    kind == ".ps1" and re.search(r"(?i)(?:(?<!\+)\+|[,=]|(?<!\S)-(?:f|join|replace|split|and|or|bxor|band))$", part[-12:])
+                    or part[:2].casefold() == "if" and part.endswith(")") and
                     text[match.end():match.end() + 200].lstrip().startswith("{")
                     or kind == ".ps1" and part.endswith("}") and re.match(r"do\b", part, re.I)
                     and re.match(r"\s*(?:while|until)\s*\(", text[match.end():match.end() + 200], re.I)
@@ -456,8 +458,10 @@ class _Value:
 
     def expression(self):
         value = self.concatenation()
-        while (op := self.peek().casefold()) in ("-join", "-replace", "-split"):
+        while (op := self.peek().casefold()) in ("-join", "-replace", "-split", "-ireplace", "-creplace", "-isplit", "-csplit"):
             self.take()
+            flags = 0 if op.startswith("-c") else re.I
+            op = "-" + op[2:] if op[1] in "ic" else op
             if op == "-join":
                 value = _joined(value if isinstance(value, (list, bytes, bytearray, range)) else [value],
                                 _text(self.concatenation()))
@@ -475,7 +479,7 @@ class _Value:
                 count = self.concatenation() if self.accept(",") else 0
                 if type(count) is not int or count < 0 or self.peek() == ",":
                     raise _Unknown
-                parts = re.split(pattern, value, maxsplit=min(count - 1, MAX_TOKENS) if count > 1 else MAX_TOKENS, flags=re.I)
+                parts = re.split(pattern, value, maxsplit=min(count - 1, MAX_TOKENS) if count > 1 else MAX_TOKENS, flags=flags)
                 value = [value] if count == 1 else parts
                 if not self.shell.world.within(len(value) <= MAX_TOKENS):
                     raise _Unknown
@@ -483,7 +487,7 @@ class _Value:
             new = _text(self.concatenation()) if self.accept(",") else ""
             if "$" in new or not re.fullmatch(r"[\w #@!~,;:=%&'-]+", old):
                 raise _Unknown
-            value = _replaced(_text(value), old, new, re.I)
+            value = _replaced(_text(value), old, new, flags)
         compare = {"-eq": lambda a, b: a == b, "-ne": lambda a, b: a != b, "-lt": lambda a, b: a < b,
                    "-le": lambda a, b: a <= b, "-gt": lambda a, b: a > b, "-ge": lambda a, b: a >= b}
         if (op := self.peek().casefold()) in compare:
@@ -583,7 +587,8 @@ class _Value:
                     indexes = index[0] if len(index) == 1 else index
                     if not all(type(item) is int for item in indexes):
                         raise _Unknown
-                    value = [value[i] for i in indexes]
+                    # PowerShell leaves out the places that are not there, as in $s[$s.Length..0].
+                    value = [value[i] for i in indexes if -len(value) <= i < len(value)]
                 else:
                     value = value[index[0]]
             else:
@@ -646,7 +651,8 @@ class _Value:
         start = self.tokens[self.at - 1].end()
         word = re.compile(r"\s*([\w-]+|%)(?=\s|$|\))").match(self.text, start)
         word = word[1].casefold() if word else ""
-        command = word in ("get-content", "gc", "new-object", "get-command", "gcm", "convertto-securestring")
+        command = word in ("get-content", "gc", "new-object", "get-command", "gcm", "convertto-securestring", "get-variable",
+                           "gv", "split-path")
         numbers = PS_NUMBERS.match(self.text, start)
         if not (command or numbers or word in self.shell.functions or "|" in self.text):
             return None
@@ -760,8 +766,13 @@ class _Value:
         if kind.endswith("[") and self.peek() == "]":
             self.take("]")
             kind = kind[:-1] + "[]"
-        if kind in ("char", "string", "byte", "int", "int32", "char[]", "byte[]", "wmiclass") and self.peek() != "::":
+        if kind in ("char", "string", "byte", "int", "int32", "char[]", "byte[]", "wmiclass", "uri",
+                    "io.memorystream") and self.peek() != "::":
             value = self.term()
+            if kind == "uri":
+                return _text(value)
+            if kind == "io.memorystream":
+                return self.known(self.shell.ps_construct(kind, [value]))
             if kind == "wmiclass":
                 if isinstance(value, str) and value.casefold() in ("win32_process", r"\\.\root\cimv2:win32_process"):
                     return ("win32-process",)
@@ -1348,8 +1359,12 @@ class Shell:
         if expression.casefold() in ("$true", "$false"):
             return expression.casefold().endswith("true") != negated
         test = re.fullmatch(r"""(?:Test-Path\s+(?:-LiteralPath\s+|-Path\s+)?|\[(?:System\.)?IO\.File\]::Exists\(\s*)"""
-                            r"""("[^"]*"|'[^']*'|[^\s()]+)\s*\)?""", expression, re.I)
+                            r"""("[^"]*"|'[^']*'|[^\s()]+)(?:\s+-PathType\s+(Leaf|Container|Any))?\s*\)?""", expression, re.I)
         if not test:
             return None
-        known = self.exists(test[1].strip('"\''))
+        path, kind = test[1].strip('"\''), (test[2] or "").casefold()
+        known = self.exists(path)
+        if kind == "container" or kind == "leaf" and known:
+            folder = self.exists(path, directory=True)
+            known = folder if kind == "container" else None if folder is None else not folder
         return None if known is None else known != negated

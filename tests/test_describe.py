@@ -3,6 +3,7 @@ import unittest
 
 from unpack import PE
 from unpack_describe import about, actions, capabilities, contents, plain_name
+from unpack_triage import render_summary_markdown
 
 from tests.test_recovery import CODE, DATA, build_pe
 
@@ -87,6 +88,27 @@ class DescribeTests(unittest.TestCase):
             ("Made other checks that can reveal analysis", "EnumWindows"), ("Printed text", "one\ntwo"),
             ("Tried to reach", "example.test:80")])
         self.assertEqual(actions({}), [])
+
+    def test_downloads_and_lists_that_were_cut_are_named(self):
+        report = {"format": "pe", "input": {"name": "a.exe"}, "backends": [{"backend": "unicorn", "status": "complete", "behavior": {
+            "commands": ["vssadmin x"], "starts_not_followed": ["vssadmin x"],
+            "files_written": [{"path": "C:\\t", "size": 2, "deleted": True}], "left_out": ["the first 64 files written"]}}],
+            "network": {"destinations": ["Evil.test", "http://evil.test:8080/x", "http://get.test/b"],
+                        "downloads": [{"url": "http://get.test/b", "file": "C:\\b.exe"}], "path": "network.json",
+                        "event_count": 3, "captured_payload_bytes": 0, "dropped_events": 0}}
+        report["actions"] = actions(report)
+        self.assertEqual([(item["what"], item["detail"]) for item in report["actions"]], [
+            ("Started a program that Peelback could not follow", "vssadmin x"),
+            ("Wrote a file", "C:\\t (2 bytes), and deleted it again"),
+            ("This list is not complete", "Peelback lists only the first 64 files written"),
+            ("Tried to download a file", "http://get.test/b to C:\\b.exe"), ("Tried to reach", "http://evil.test:8080/x")])
+        many = [{"what": "Wrote a file", "detail": str(number)} for number in range(103)]
+        report["actions"], report["layers"] = many, [{"id": 1, "parent": 0, "name": "b.exe", "format": "pe", "status": "complete",
+                                                      "size": 1, "pe_report": "b"}]
+        summary = render_summary_markdown(report, lambda path: {"input": {"name": "b.exe"}, "actions": many, "warnings": []})
+        self.assertEqual(summary.count("Wrote a file: `7`"), 1)
+        self.assertIn("`a.exe`, `b.exe`:", summary)
+        self.assertIn("3 more are listed in its report.json.", summary)
 
     def test_every_ability_belongs_to_an_area_with_functions(self):
         for names, area, can in ((("GetOpenFileNameW", "GetSaveFileNameA"), "Windows, mouse and keyboard", "ask for a file to open or save"),

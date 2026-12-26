@@ -142,6 +142,7 @@ test('a matching rebuild and a Windows loading test are separate results', () =>
   assert.equal(result.heading,'Executable rebuilt');
   assert.equal(result.verifiedPath,'image.exe');
   assert.match(result.messages.join(' '),/Windows is still unknown/);
+  assert.match(result.messages[0],/matches the report/);
   doc.reconstruction_quality = {normal_windows_loading_verified:true};
   doc.sections_without_file_data = [{section:'missing'}];
   const partial = engine.describeResult(doc,item);
@@ -512,6 +513,33 @@ test('the sentences about a file with no rebuild agree with the rest of the repo
   assert.match(say({layers:inside,still_packed:true}),/stores another program.*also shows signs of packing/);
   assert.match(say({still_packed:true,loader_signs:['Imports the calls that start code in another process'],
     packing_signs:{reasons:['Entry point is in the last section']}}),/: Entry point is in the last section\./);
+});
+
+test('contents behind a password, unread file types and failed batch files are named', async () => {
+  const say = doc => engine.describeResult(doc,{checks:[]});
+  const warnings = ["Skipped ZIP member a.exe: File <ZipInfo filename='a.exe'> is encrypted, password required for extraction"];
+  const locked = say({format:'zip',status:'partial',warnings});
+  assert.deepEqual([locked.heading,locked.messages.length],['Protected by a password',1]);
+  assert.match(locked.messages[0],/password\. Peelback did not open them/);
+  assert.doesNotMatch(say({format:'zip',warnings:['Skipped ZIP member password.txt over the limit']}).messages.join(' '),/protected/);
+  assert.match(say({format:'zip',status:'partial'}).messages[0],/could not open the contents/);
+  const script = say({format:'unknown',status:'unsupported',layers:[{id:0,reason:'No supported format signature'}]});
+  assert.equal(script.heading,'File type not supported');
+  assert.match(script.messages[0],/nothing in it was checked/);
+  const failed = {format:'error',input:{name:'b',sha256:''},status:'failed'};
+  const doc = {format:'batch',input:{},items:[{status:'failed',sha256:'',report:'items/1/report.json'}]};
+  const item = await engine.assess({doc,path:'report.json'},new Map([['items/1/report.json',{sha256:'x',doc:failed}]]));
+  assert.deepEqual(item.checks,[]);
+  assert.match(engine.describeResult(doc,item).messages[0],/1 of 1 file could not be unpacked/);
+});
+
+test('a partial run still says what was saved', () => {
+  const layers = [{id:0,parent:null},{id:1,parent:0,executable:true}];
+  const say = extra => engine.describeResult({format:'pe',status:'partial',...extra},{checks:[]});
+  assert.equal(say({layers}).heading,'Program found inside');
+  assert.match(say({layers}).messages.join(' '),/stores another program.*Not everything could be recovered/);
+  assert.equal(say({wrappers:{pyinstaller:{items:[{},{}]}}}).heading,'Files found inside');
+  assert.doesNotMatch(say({wrappers:{pyinstaller:{items:[{}]}}}).messages.join(' '),/saved no/);
 });
 
 function storedZip(name, extra = Buffer.alloc(0), flags = 0) {
