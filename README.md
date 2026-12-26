@@ -137,7 +137,9 @@ Licence texts are in the image under `/usr/share/licenses`. [THIRD_PARTY.md](THI
 
 ## Licence
 
-Peelback's own code is under the [MIT licence](LICENSE). The components it uses keep their own licences. Some of them, such as UPX and Unicorn, are under the GPL, so read [THIRD_PARTY.md](THIRD_PARTY.md) before you pass on a built image.
+Peelback's own code is under the [MIT + NO CLAUDE License](LICENSE) (MITNC-1.0). You can use, change, share and sell it as you could under MIT, unless you are Anthropic or act for it. That exception means the licence does not count as open source by the OSI definition.
+
+The components Peelback uses keep their own licences. Some of them, such as UPX and Unicorn, are under the GPL, which allows no extra restrictions like this one. Build the image yourself from this repository, and read [THIRD_PARTY.md](THIRD_PARTY.md) before you pass on a built one.
 
 ## Use Peelback from an AI agent
 
