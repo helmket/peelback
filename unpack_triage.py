@@ -1636,12 +1636,10 @@ def reservations(report):
     elif report.get("error") or "blocked" in (report.get("status"), extraction.get("status")):
         reason = report.get("error") or extraction.get("reason") or (layers[0].get("reason") if layers else None)
         said.append(f"Unpacking stopped: {reason or 'Peelback could not finish this file'}")
-    problems = [*(report.get("warnings") or ()), *(layer.get("reason") or "" for layer in layers)]
-    if any(re.search(r"bad password for file|incorrect passphrase|passphrase required|is encrypted, password required",
-                     problem, re.I) for problem in problems):
+    locks = {layer.get("locked") for layer in layers}
+    if "password" in locks:
         said.append("Peelback could not open some archive members without the correct password.")
-    elif any(re.search(r"(?:header|content) is encrypted|encrypted data is not supported|encryption support",
-                       problem, re.I) for problem in problems):
+    elif "unsupported" in locks:
         said.append("Peelback cannot read this type of password protection.")
     saved = final.get("retained") is not False
     if not saved:

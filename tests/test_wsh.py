@@ -358,7 +358,8 @@ s.Run(make()() + '/' + label());""": ["local/global"],
                 ("hta", "<a " + "id=a " * many), ("hta", "<script " * many), ("hta", "<a " * many), ("hta", "<!--" * many),
                 ("wsf", "<job " * many), ("wsf", "<job>" + "<resource id=a>" * many), ("wsf", "<![CDATA[<!--" * many),
                 ("jse", "#@~^AAAAAA==" * many), ("js", "/*@cc_on @*/" + "@else " * many), ("js", "x = " + "/[" * many),
-                ("js", "x = " + "function () {" * many), ("vbs", "x = " + "(" * many)):
+                ("js", "x = " + "function () {" * many), ("vbs", "x = " + "(" * many), ("vbs", "x = " + "[" * many),
+                ("vbs", "x = " + "/[" * many)):
             with self.subTest(kind=kind, source=source[:30]):
                 starts(kind, source)
         self.assertLess(time.monotonic() - started, 30)

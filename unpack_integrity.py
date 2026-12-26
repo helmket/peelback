@@ -54,6 +54,12 @@ def write_index(root, settings=None, scripts=None, environment=None):
         out.write("\n")
 
 
+def child_reports(report):
+    """The records of programs and files inside that have a report of their own, with the key of its path."""
+    for name, key in (("layers", "pe_report"), ("items", "report")):
+        yield from ((record, key) for record in report.get(name, ()) if record.get(key))
+
+
 def references(report):
     """Every file that a report says is there."""
     yield from (item for item in _references(report) if item.get("retained") is not False)
@@ -77,6 +83,9 @@ def _references(report):
     manifest = (report.get("resources") or {}).get("manifest") or {}
     if manifest.get("path") and manifest.get("sha256"):
         yield manifest
+    for record, key in child_reports(report):
+        if record.get(key + "_sha256"):
+            yield {"path": record[key], "sha256": record[key + "_sha256"]}
     for layer in report.get("layers", ()):
         if (result := layer.get("result")) and result.get("path"):
             yield result

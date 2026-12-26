@@ -6,6 +6,7 @@ from io import BytesIO
 import ntpath
 import struct
 import tarfile
+import time
 import unittest
 import zipfile
 
@@ -405,6 +406,15 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(launches, [("a.exe", "first", False, ROOT, b"zip"), ("a.exe", "second", False, ROOT, b"tar"),
                                     ("a.exe", "third", True, ROOT, b"tar"), ("b.exe", "unrelated", False, ROOT, b"b")])
         self.assertIn(("download-url", "https://example.invalid/file", False), world.observations)
+
+    def test_long_runs_of_one_character_are_read_once(self):
+        """Each of these took minutes when a pattern began anew at every character of the run."""
+        started_at = time.monotonic()
+        for line in (b" " * 200_000 + b"x", b"rem \xe9\n" + b"\t" * 200_000 + b"x",
+                     b"setlocal enabledelayedexpansion" + (b"\nif " + b"!" * 8000 + b"x==1 b.exe") * 5):
+            with self.subTest(line=line[:20]):
+                self.assertIn("a.exe", [launch[0] for launch in self.run_batch(line + b"\na.exe\n", [("a.exe", b"a")])[0]])
+        self.assertLess(time.monotonic() - started_at, 20)
 
     def test_attrib_that_hides_a_file_is_noted(self):
         _, _, world = self.run_batch("attrib +h +s a.exe\nattrib -h b.exe\n", [("a.exe", b"a"), ("b.exe", b"b")])

@@ -89,6 +89,11 @@ class DescribeTests(unittest.TestCase):
             ("Tried to reach", "example.test:80")])
         self.assertEqual(actions({}), [])
 
+    def test_an_address_that_is_not_one_is_still_reported(self):
+        places = ["evil.test:80", "https://[::1", "http://a\u2100b/", "http://evil.test:port/", "://", "http://EVIL.test:80/x"]
+        self.assertEqual(actions({"network": {"destinations": places}}),
+                         [{"what": "Tried to reach", "detail": place} for place in places])
+
     def test_downloads_and_lists_that_were_cut_are_named(self):
         report = {"format": "pe", "input": {"name": "a.exe"}, "backends": [{"backend": "unicorn", "status": "complete", "behavior": {
             "commands": ["vssadmin x"], "starts_not_followed": ["vssadmin x"],

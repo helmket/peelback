@@ -106,6 +106,7 @@ def mark_left_out(node, base, left_out):
     for key in ("pe_report", "report"):
         if isinstance(node.get(key), str) and base + node[key] in left_out:
             del node[key]
+            node.pop(key + "_sha256", None)
     if isinstance(node.get("path"), str) and base + node["path"] in left_out:
         node["retained"] = False
     for key, value in node.items():
@@ -131,7 +132,7 @@ def compact(value):
 
 def limited_reports(output, files, kept, nested, digests=None, fallback=None):
     """The reports for a result with only the kept files, by path, and the size of everything together."""
-    from unpack_integrity import file_digest, references
+    from unpack_integrity import child_reports, file_digest, references
 
     digests = digests if digests is not None else {}
     left_out = files.keys() - {*kept, "report.json", "integrity.json"}
@@ -156,7 +157,11 @@ def limited_reports(output, files, kept, nested, digests=None, fallback=None):
             report["transport_limited"] = True
             report["warnings"] = [f"Worker output limit: {len(left_out)} files were left out.", *(report.get("warnings") or [])]
         docs[relative] = report
-    reports = {relative: compact(report) for relative, report in docs.items()}
+    reports = {relative: compact(report) for relative, report in docs.items() if relative != "report.json"}
+    for record, key in child_reports(docs["report.json"]):
+        if key + "_sha256" in record:
+            record[key + "_sha256"] = sha256(reports[record[key]]).hexdigest()
+    reports["report.json"] = compact(docs["report.json"])
     for relative, report in docs.items():
         base = relative[:relative.rfind("/") + 1]
         summary = base + "summary.md"
@@ -234,7 +239,7 @@ def limited_result(bundle, output, files, input_name):
 
 def analyze(jobs, job_id, claimed, root):
     with claimed.open("rb") as stream:
-        line = stream.readline(512)
+        line = stream.readline(1024)  # A name of 240 bytes and a password of 256, each as %XX.
         name, _, password = line[:-1].decode("utf-8", "replace").partition("\t")
         if not line.endswith(b"\n") or not name or name in (".", "..") or Path(name).name != name:
             return INVALID, None

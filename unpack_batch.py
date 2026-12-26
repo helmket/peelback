@@ -19,7 +19,7 @@ from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, MAX_SHELLS, _stem, cmd_
 MAX_SCOPES = 32  # SETLOCAL inside SETLOCAL, as in cmd.exe.
 # What may stand in front of a command in cmd.exe.
 CMD_RUNS = re.compile(r'(?:"(?:[^"]*[\\/])?cmd(?:\.exe)?"|(?:[^\s"]*[\\/])?cmd(?:\.exe)?)((?:\s*/(?![ckr])[a-z](?::\w+)?)*)\s*/[ckr]\s*', re.I)
-BATCH_COMMENT = re.compile(r"\s*@?\s*(?:::|rem(?:\s|$))", re.I)
+BATCH_COMMENT = re.compile(r"\s*(?:@\s*)?(?:::|rem(?:\s|$))", re.I)
 BATCH_LABEL = re.compile(r"^[ \t]*:([^\s:;,=&|()]+)[^\n]*", re.M)
 PATH_MODIFIER = r"~(?i:[fdpnxsatz]*)(?:\$\w+:)?"
 # cmd.exe reads %names% before it splits a line, and !names! when the command runs. One pass from left to right.
@@ -27,6 +27,7 @@ BATCH_PERCENT = re.compile(r"%(?:(?P<percent>%)|(?P<star>\*)|(?P<modifier>" + PA
                            r"|(?P<name>[^%:\n]+)(?::(?P<change>[^%\n]*))?%)", re.I)
 BATCH_DYNAMIC = {"cd", "cmdcmdline", "cmdextversion", "date", "errorlevel", "highestnumanodenumber", "random", "time"}
 BATCH_DELAYED = re.compile(r"!+(?P<name>[^!:\n]+)(?::(?P<change>[^!\n]*))?!")
+BATCH_DELAYED_USE = re.compile(r"(?<!!)" + BATCH_DELAYED.pattern)  # Reads a long run of ! only once.
 BATCH_DELAY_SCAN = re.compile(r"\^(?P<escape>.)|" + BATCH_DELAYED.pattern + r"|(?P<bang>!+)")
 BATCH_CARET = re.compile(r'("[^"\n]*"?)|\^(.?)')
 BATCH_REDIRECT = re.compile(r'"[^"\n]*"|\^.|(?:(?<![^\s)])([0-9]))?(' + BATCH_DUP
@@ -270,7 +271,7 @@ class BatchFiles:
                 page = re.match(rb"\s*@?chcp\s+(\d{1,5})(?:\s*(?:>\s*nul)?\s*\r?$)", line, re.I)
                 if prologue and page:
                     encoding = BATCH_CODEPAGES.get(page[1].decode("ascii"), encoding)
-                elif not re.match(rb"\s*@?\s*(?:(?:echo\s+off|cls|rem)\b|::|$)", line, re.I):
+                elif not re.match(rb"\s*(?:@\s*)?(?:(?:echo\s+off|cls|rem)\b|::|$)", line, re.I):
                     prologue = False
             decoded = "\n".join(lines)
         program = CMD_ARGS.match(command)
@@ -620,7 +621,7 @@ class BatchFiles:
                 return self._delayed(BATCH_CARET.sub(lambda m: m[1] or m[2] or "", word))
 
             def uncertain(word):
-                return BATCH_UNRESOLVED.search(word) or self.delayed is not False and BATCH_DELAYED.search(word)
+                return BATCH_UNRESOLVED.search(word) or self.delayed is not False and BATCH_DELAYED_USE.search(word)
 
             known, tail = None, ""
             if unary:

@@ -90,11 +90,11 @@ function reviewEngine() {
     }
     for (const child of list(report.layers)) {
       if (child?.result) add('Unpacked layer', child.result);
-      if (child?.pe_report) refs.push({kind: 'Child report', path: child.pe_report, child: true, obj: child});
+      if (child?.pe_report) refs.push({kind: 'Child report', path: child.pe_report, child: child.pe_report_sha256 ?? true, obj: child});
     }
     for (const item of list(report.items)) {
       // The report of a file that could not be unpacked records that, and there is nothing to match it with.
-      if (item?.report && item.status !== 'failed') refs.push({kind: 'Child report', path: item.report, child: true, obj: item});
+      if (item?.report && item.status !== 'failed') refs.push({kind: 'Child report', path: item.report, child: item.report_sha256 ?? true, obj: item});
     }
     const log = report.network;
     if (log?.path && log.retained !== false) refs.push({kind: 'Network log', path: log.path, log: true, obj: log});
@@ -113,7 +113,9 @@ function reviewEngine() {
     if (!row.sha256) return result('Unreadable');
     if (ref.child) {
       if (!isReport(row.doc) || row.doc.status === 'failed') return result('Invalid report');
-      return result(obj.sha256 && obj.sha256 === row.doc.input?.sha256 ? 'Match' : 'Check input');
+      if (ref.child !== true) return result(ref.child === row.sha256 ? 'Match' : 'Hash mismatch');
+      // An older report does not say what the report inside held, only which file it was about.
+      return result(obj.sha256 && obj.sha256 === row.doc.input?.sha256 ? 'Input only' : 'Check input');
     }
     if (ref.log) {
       if (!isLog(row.doc)) return result('Invalid log');
@@ -134,6 +136,16 @@ function reviewEngine() {
       try { actual = await cache.get(key); } catch { return result('Unreadable'); }
     }
     return result(actual === obj.sha256.toLowerCase() ? 'Match' : 'Hash mismatch');
+  }
+
+  // Checks that found nothing wrong.
+  const fine = check => ['Match','Count only','Input only'].includes(check.state);
+
+  // The report on a layer that has its own. One that changed after the run says nothing about the program.
+  function layerReport(row, layer, rows) {
+    const path = localPath(layer?.pe_report);
+    const inner = path && rows.get(row.path.slice(0,row.path.lastIndexOf('/') + 1) + path);
+    return isReport(inner?.doc) && (layer.pe_report_sha256 ?? inner.sha256) === inner.sha256 ? inner : undefined;
   }
 
   // An internal error ended the emulator, so the run shows only what happened before it.
@@ -157,7 +169,7 @@ function reviewEngine() {
     if (q.imports?.complete === false) limitations.push('Imports marked incomplete');
     if (q.normal_windows_loading_verified === false) limitations.push('Windows loading unverified');
     if (q.image_base?.relocation_round_trip_verified === false) limitations.push('Relocation unverified');
-    const scored = checks.filter(c => c.kind !== 'Child report' &&
+    const scored = checks.filter((c,i) => refs[i].child !== true &&
       (c.kind !== 'Network log' || report.network?.sha256));
     const matched = scored.filter(c => c.state === 'Match').length;
     // This measures documented evidence, never a probability of successful execution.
@@ -170,7 +182,7 @@ function reviewEngine() {
       ['Windows load test reported', q.normal_windows_loading_verified === true],
     ];
     const score = report.rebuilt_pe || sections ? criteria.filter(([, ok]) => ok).length : null;
-    const failed = checks.some(c => !['Match', 'Count only'].includes(c.state));
+    const failed = !checks.every(fine);
     const status = report.status === 'failed' || report.error ? 'Failed' :
       failed ? 'Check files' :
       score !== null && (score < criteria.length || limitations.length) ? 'Partial' :
@@ -179,8 +191,7 @@ function reviewEngine() {
     // Programs further inside have their own reports, with warnings and errors the main report does not repeat.
     const stopped = [], nested = [];
     for (const layer of list(report.layers)) {
-      const name = localPath(layer?.pe_report);
-      const inner = name && rows.get(parent + name)?.doc;
+      const inner = layerReport(row,layer,rows)?.doc;
       if (!inner) continue;
       if (stoppedEarly(inner)) stopped.push(layer.id);
       for (const warning of list(inner.warnings)) nested.push((layer.name ?? 'Unnamed') + ': ' + warning);
@@ -258,11 +269,9 @@ function reviewEngine() {
     const gapNames = gaps.map(g => g?.section || 'unnamed').join(', ');
     const stopped = stoppedEarly(doc);
     const reason = doc.error || doc.extraction?.reason || doc.layers?.[0]?.reason;
-    const problems = list(item.checks).filter(c => !['Match','Count only'].includes(c.state));
-    // The words of Python and libarchive for a member that needs a password. A file name alone must not match.
-    const said = [...list(item.warnings ?? doc.warnings), reason].join('\n');
-    const locked = /is encrypted, password required|bad password|incorrect passphrase|passphrase required/i.test(said);
-    const unreadable = /content is encrypted|header is encrypted|encrypted data is not|encryption support/i.test(said);
+    const problems = list(item.checks).filter(c => !fine(c));
+    const locked = list(doc.layers).some(layer => layer?.locked === 'password');
+    const unreadable = list(doc.layers).some(layer => layer?.locked === 'unsupported');
     const messages = [];
     const packedStart = 'Peelback did not find where the original program starts, so the file still begins in the code of the packer.';
     // An archive that only a password stands in the way of is not a run that broke.
@@ -597,19 +606,16 @@ function reviewEngine() {
   // The report on the program that a result is about: the innermost one where Peelback analyzed it.
   function programReport(row, rows) {
     const doc = row.doc, final = doc?.final_result;
-    const path = localPath(list(doc?.layers)[final?.analysis_layer ?? final?.layer]?.pe_report);
-    const inner = path && rows.get(row.path.slice(0,row.path.lastIndexOf('/') + 1) + path);
-    return isReport(inner?.doc) ? inner : row;
+    return layerReport(row,list(doc?.layers)[final?.analysis_layer ?? final?.layer],rows) ?? row;
   }
 
   // What each program did in the emulator, grouped by kind: the input first, then the programs inside it.
   function actionLists(row, rows) {
-    const folder = row.path.slice(0,row.path.lastIndexOf('/') + 1);
     const layers = list(row.doc.layers);
     const docs = new Map([[row.doc,undefined]]);
     for (const layer of layers) {
-      const doc = rows.get(folder + localPath(layer?.pe_report))?.doc;
-      if (!docs.has(doc)) docs.set(doc,layer);
+      const doc = layerReport(row,layer,rows)?.doc;
+      if (doc && !docs.has(doc)) docs.set(doc,layer);
     }
     // The file of an archive that a layer came from.
     const branch = layer => {
@@ -917,6 +923,6 @@ function reviewEngine() {
   }
 
   return {version, sha256, isReport, isLog, isSession, isRun, inspect, group, assess, extract,
-    compare, session, restore, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
+    compare, session, restore, fine, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();

@@ -12,6 +12,8 @@ docker compose up -d --build
 
 Open [http://localhost:8275/](http://localhost:8275/). The first build downloads Python packages, UPX and the [optional analysis tools](#optional-analysis-tools), each pinned to a version, hash or commit. It compiles some of the tools, so it takes several minutes, and on amd64 much longer because of NoVmp. Run the same command again after you update the source.
 
+If another program already uses port 8275, set the environment variable `PEELBACK_PORT` before you start Peelback, for example `PEELBACK_PORT=9000 docker compose up -d --build`.
+
 ```sh
 docker compose down        # stop Peelback
 docker compose logs web    # check the web container
@@ -135,7 +137,7 @@ Licence texts are in the image under `/usr/share/licenses`. [THIRD_PARTY.md](THI
 
 ## Use Peelback from an AI agent
 
-The MCP server lets an AI agent send a local file to Peelback and inspect the report. It runs on Python 3.9 or later. Start the Peelback containers with `docker compose up -d --build` from the project folder. To change the default endpoint of `http://localhost:8275`, set `PEELBACK_URL` to a loopback HTTP address.
+The MCP server lets an AI agent send a local file to Peelback and inspect the report. It runs on Python 3.9 or later. Start the Peelback containers with `docker compose up -d --build` from the project folder. If you changed `PEELBACK_PORT`, set `PEELBACK_URL` to match, for example `http://localhost:9000`.
 
 Register it in Claude Code with `claude mcp add peelback -- python3 /path/to/unpacker/review/mcp_server.py`. In Codex, add this entry to `config.toml`.
 

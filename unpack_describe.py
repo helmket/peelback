@@ -225,6 +225,14 @@ SCRIPT_ACTIONS = {"download-url": ("A script downloads from", "A script may down
                   "hide-file": ("Hid a file", "A script or command line may hide a file")}
 
 
+def _host(url):
+    """The host that a program named in an address, or None. A program can ask for any text."""
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
 def actions(report):
     """What the code did while the emulator ran it, as (what, detail) in the order of the report."""
     found = []
@@ -263,7 +271,7 @@ def actions(report):
     downloads = network.get("downloads", ())
     found += [("Tried to download a file", f"{item['url']} to {item['file']}") for item in downloads]
     places = network.get("destinations", ())
-    named = {urlsplit(place).hostname for place in places if "://" in place}
+    named = {_host(place) for place in places if "://" in place}
     found += [("Tried to reach", place) for place in places
               if place.casefold() not in named and place not in {item["url"] for item in downloads}]
     if more := network.get("destinations_left_out"):

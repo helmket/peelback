@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from unpack_formats import (MEI_MAGIC, FormatError, Notes, archive_members, auto_base64, auto_hex, decode_stream, detect_format,
-                            find_archive, find_libarchive, passwords_to_try)
+                            find_archive, find_libarchive, lock_of, passwords_to_try, SAMPLE_PASSWORDS)
 from unpack_triage import packer_evidence
 from unpack_wrappers import extract_asar, extract_pyinstaller
 
@@ -112,19 +112,49 @@ class ContainerTests(unittest.TestCase):
             b"UEsDBDMAAQBjALQjml0AAAAAIwAAAAcAAAAFAAsAYS50eHQBmQcAAgBBRQMAAFGfC9PqVU2xi92oIyYIjZOvPtdomFRPzYBkWtPs"
             b"hOLGXS4UUEsBAj8DMwABAGMAtCOaXQAAAAAjAAAABwAAAAUALwAAAAAAAAAggKSBAAAAAGEudHh0CgAgAAAAAAABABgAPhO+AiSV"
             b"3QEAAAAAAAAAAAAAAAAAAAAAAZkHAAIAQUUDAABQSwUGAAAAAAEAAQBiAAAAUQAAAAAA")
+        # The password asked for is often that of an outer archive, so the usual ones are still tried.
         for blob in (classic, aes)[:1 if find_libarchive(None) is None else 2]:
-            for password, expected in ((None, [("a.txt", b"hello a")]), (b"other", [])):
-                with self.subTest(size=len(blob), password=password):
-                    warnings, lost = [], []
-                    self.assertEqual(list(archive_members(blob, "zip", 1024, password, warnings, None, lost)), expected)
-                    self.assertEqual((len(warnings), lost), (0, []) if expected else (1, ["zip"]))
+            for password, usual, expected in ((None, True, [("a.txt", b"hello a")]), (b"other", True, [("a.txt", b"hello a")]),
+                                              (b"other", False, []), (b"infected", False, [("a.txt", b"hello a")])):
+                with self.subTest(size=len(blob), password=password, usual=usual), \
+                        patch("unpack_formats.SAMPLE_PASSWORDS", SAMPLE_PASSWORDS if usual else ()):
+                    warnings, lost, locks = [], [], set()
+                    self.assertEqual(list(archive_members(blob, "zip", 1024, password, warnings, None, lost, locks)), expected)
+                    self.assertEqual((len(warnings), lost, locks), (0, [], set()) if expected else (1, ["zip"], {"password"}))
 
-        self.assertEqual(passwords_to_try("\u00e9".encode()), (b"\xc3\xa9", b"\x82", b"\xe9"))
+        self.assertEqual(passwords_to_try("\u00e9".encode()), (b"\xc3\xa9", b"\x82", b"\xe9", *SAMPLE_PASSWORDS))
         # A wrong password that passes the one-byte check of the format gives garbage.
         chance = next(word for word in (b"%d" % n for n in range(4096)) if zipfile._ZipDecrypter(word)(classic[35:47])[11] == 0xbc)
         warnings = []
-        self.assertEqual(list(archive_members(classic, "zip", 1024, chance, warnings)), [])
+        with patch("unpack_formats.SAMPLE_PASSWORDS", ()):
+            self.assertEqual(list(archive_members(classic, "zip", 1024, chance, warnings)), [])
         self.assertIn("bad password", warnings[0])
+
+    def test_only_encryption_makes_a_member_locked(self):
+        def members(blob, limit=1024):
+            warnings, locks = [], set()
+            self.assertEqual(list(archive_members(blob, "zip", limit, None, warnings, locks=locks)), [])
+            self.assertEqual(len(warnings), 1)
+            return warnings[0], locks
+
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("bad password, header is encrypted.iso", b"hello")
+        plain = stream.getvalue()
+        central = plain.index(b"PK\x01\x02")
+        self.assertEqual(members(plain, 2)[1], set())
+        for flags, method, locks in ((0, 97, set()), (1, 97, set()), (0x41, 0, {"unsupported"}), (1, 0, {"password"})):
+            blob = bytearray(plain)
+            for place in (6, central + 8):
+                struct.pack_into("<HH", blob, place, flags, method)
+            with self.subTest(flags=flags, method=method):
+                self.assertEqual(members(bytes(blob))[1], locks)
+        for message, lock in (("Incorrect passphrase", "password"), ("Passphrase required for this entry", "password"),
+                              ("The archive header is encrypted, but currently not supported", "unsupported"),
+                              ("Reading encrypted data is not currently supported", "unsupported"),
+                              ("RAR encryption support unavailable.", "unsupported"),
+                              ("Crypto codec not supported yet (ID: 0x6F10701)", "unsupported"), ("Truncated ZIP file data", None)):
+            self.assertEqual(lock_of(message), lock)
 
     @unittest.skipUnless(find_libarchive(None), "libarchive unavailable")
     def test_ar_member(self):

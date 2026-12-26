@@ -494,9 +494,11 @@ class Notes:
     def __init__(self, label, warnings):
         self.label, self.warnings, self.seen, self.more = label, warnings, set(), 0
         self.lost = False  # Whether a member was not delivered.
+        self.locks = set()  # Why encrypted contents stayed closed: "password" or "unsupported".
 
-    def skip(self, text):
+    def skip(self, text, lock=None):
         self.lost = True
+        self.locks |= {lock} - {None}
         self.append(text)
 
     def append(self, text):
@@ -514,8 +516,9 @@ class Notes:
             self.more = 0
 
 
-def archive_members(data, kind, limit, password, warnings, archive_library=None, lost=None):
-    """Yield the name and bytes of each member. lost gets an entry when some member could not be delivered."""
+def archive_members(data, kind, limit, password, warnings, archive_library=None, lost=None, locks=None):
+    """Yield the name and bytes of each member. lost gets an entry when some member could not be delivered, locks gets
+    "password" when the right password would open more, and "unsupported" for encryption that no password opens here."""
     notes = Notes(kind, warnings)
     try:
         yield from _archive_members(data, kind, limit, password, notes, archive_library)
@@ -523,19 +526,29 @@ def archive_members(data, kind, limit, password, warnings, archive_library=None,
         notes.close()
         if notes.lost and lost is not None:
             lost.append(kind)
+        if locks is not None:
+            locks |= notes.locks
 
 
 def passwords_to_try(password):
-    """The given password, also in the character sets that Windows programs write into a ZIP, or the usual ones."""
-    if not password:
-        return SAMPLE_PASSWORDS
-    words = [password]
-    for codec in () if password.isascii() else ("cp437", "cp850", "cp1252"):
+    """The given password, also in the character sets that Windows programs write into a ZIP, and then the usual ones.
+
+    An archive inside another one often has a password of its own.
+    """
+    words = [password] if password else []
+    for codec in ("cp437", "cp850", "cp1252") if password and not password.isascii() else ():
         try:
             words.append(password.decode().encode(codec))
         except UnicodeError:
             pass
-    return tuple(dict.fromkeys(words))
+    return tuple(dict.fromkeys((*words, *SAMPLE_PASSWORDS)))
+
+
+def lock_of(message):
+    """What the words of libarchive say about encryption. They never hold the name of a member."""
+    if re.search("passphrase", message, re.I):
+        return "password"
+    return "unsupported" if re.search("encrypt|decrypt|crypto", message, re.I) else None
 
 
 def _archive_members(data, kind, limit, password, warnings, archive_library):
@@ -580,17 +593,23 @@ def _archive_members(data, kind, limit, password, warnings, archive_library):
                 if member.compress_type == 99:
                     aes[name.encode("utf-8" if member.flag_bits & 0x800 else "cp437")] = name
                     continue
-                for guess in passwords_to_try(password) if member.flag_bits & 1 else (None,):
+                encrypted, lock = member.flag_bits & 1, None
+                for guess in passwords_to_try(password) if encrypted else (None,):
                     try:
                         with archive.open(member, pwd=guess) as stream:
                             contents = bounded_read(stream, limit)
                         break
+                    except NotImplementedError as exc:  # Another password changes nothing.
+                        problem, contents = exc, None
+                        lock = "unsupported" if member.flag_bits & 0x40 else None
+                        break
                     except ZIP_ERRORS as exc:
-                        problem = exc
-                else:
-                    if member.flag_bits & 1 and isinstance(problem, (zipfile.BadZipFile, zlib.error)):
+                        problem, contents = exc, None
+                        lock = "password" if encrypted else None
+                if contents is None:
+                    if encrypted and isinstance(problem, (zipfile.BadZipFile, zlib.error)):
                         problem = f"{problem}, probably because of a bad password"  # One in 256 passes the first check.
-                    warnings.skip(f"Skipped ZIP member {name[:200]}: {problem}")
+                    warnings.skip(f"Skipped ZIP member {name[:200]}: {problem}", lock)
                     continue
                 yield name, contents
             if aes:  # Python does not read AES encryption.
@@ -674,8 +693,9 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, o
 
     def require_ok(status):
         if status != 0:
-            message = error(reader)
-            raise FormatError(message.decode("utf-8", "replace") if message else "libarchive error")
+            message = (error(reader) or b"libarchive error").decode("utf-8", "replace")
+            warnings.locks |= {lock_of(message)} - {None}
+            raise FormatError(message)
 
     try:
         names = LIBARCHIVE_FORMATS[kind]
@@ -732,7 +752,8 @@ def libarchive_members(data, kind, limit, password, warnings, archive_library, o
                 if len(contents) > limit:
                     break
             if count == ARCHIVE_FAILED:  # Only this member cannot be read.
-                warnings.skip(f"Skipped {kind} member {name}: {(error(reader) or b'unreadable').decode('utf-8', 'replace')}")
+                problem = (error(reader) or b"unreadable").decode("utf-8", "replace")
+                warnings.skip(f"Skipped {kind} member {name}: {problem}", lock_of(problem))
                 continue
             if len(contents) > limit:
                 warnings.skip(f"Skipped {kind} member over output limit: {name}")

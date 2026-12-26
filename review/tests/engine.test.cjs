@@ -372,7 +372,7 @@ test('a run that an emulator error ended is not reported as clean or complete', 
   assert.match(say().messages.join(' '),/stopped early with an error, so more may be hidden/);
   delete doc.backends;
   const outer = {format:'zip',layers:[{id:0,parent:null},{id:1,parent:0,name:'in.exe',status:'inspected',pe_report:'pe/1/report.json'}]};
-  const rows = new Map([['run/pe/1/report.json',{doc:{backends,warnings:['cut short']}}]]);
+  const rows = new Map([['run/pe/1/report.json',{doc:{format:'pe',input:{},backends,warnings:['cut short']}}]]);
   const item = await engine.assess({doc:outer,path:'run/report.json'},rows);
   assert.deepEqual(item.warnings,['in.exe: cut short']);
   assert.equal(engine.layerRows(outer,[],item.stopped)[0].state,'Check not finished');
@@ -437,7 +437,7 @@ test('a reservation about the final result is shown with it', () => {
   assert.deepEqual(engine.references({network:{path:'network.json',retained:false}}),[]);
 });
 
-test('the report of the innermost program describes it, and every program keeps its own actions', () => {
+test('the report of the innermost program describes it, and every program keeps its own actions', async () => {
   const started = {what:'Started a program',detail:'svc.exe'};
   const outer = {format:'pe',input:{name:'loader.exe',size:10},actions:[started,{what:'Started a program',detail:'b.exe'},null,{what:1}],
     contents:[{kind:'Data',size:8},{kind:'Program code',size:0},{kind:3,size:4}],final_result:{layer:1},
@@ -454,6 +454,15 @@ test('the report of the innermost program describes it, and every program keeps 
     {name:'rebuilt.exe',groups:[['Started a program',['svc.exe']]]}]);
   assert.deepEqual(engine.makeup(row,program),[{label:'File as given',size:10,total:8,kinds:[{kind:'Data',size:8}]},
     {label:'Program inside',size:20,total:20,kinds:[{kind:'Program code',size:20}]}]);
+  // A report that changed after the run says nothing about its program.
+  outer.layers[1].pe_report_sha256 = 'a';
+  for (const [digest,used,state] of [['a',2,'Match'],['b',1,'Hash mismatch']]) {
+    rows.get('run/pe/0001/report.json').sha256 = digest;
+    outer.layers.length = 2;
+    assert.equal(engine.actionLists(row,rows).length,used);
+    assert.equal(engine.programReport(row,rows).doc,used === 2 ? inner : outer);
+    assert.deepEqual((await engine.assess(row,rows)).checks.filter(check => check.kind === 'Child report').map(check => check.state),[state]);
+  }
   inner.rebuilt_pe = {size:30,contents:[{kind:'Data',size:30}]};
   assert.deepEqual(engine.makeup(row,program).map(file => [file.label,file.size]),[['File as given',10],['Unpacked program',30]]);
   for (const bad of [{},{layers:'bad',actions:'bad',contents:7,final_result:{layer:9}}]) {
@@ -536,11 +545,10 @@ test('the sentences about a file with no rebuild agree with the rest of the repo
 
 test('contents behind a password, unread file types and failed batch files are named', async () => {
   const say = doc => engine.describeResult(doc,{checks:[]});
-  const warnings = ["Skipped ZIP member a.exe: File <ZipInfo filename='a.exe'> is encrypted, password required for extraction"];
-  const locked = say({format:'zip',status:'partial',warnings});
+  const locked = say({format:'zip',status:'partial',layers:[{id:0,parent:null,locked:'password'}]});
   assert.deepEqual([locked.heading,locked.messages.length],['Protected by a password',1]);
   assert.match(locked.messages[0],/password\. Peelback did not open them/);
-  assert.doesNotMatch(say({format:'zip',warnings:['Skipped ZIP member password.txt over the limit']}).messages.join(' '),/protected/);
+  assert.doesNotMatch(say({format:'zip',warnings:['Skipped ZIP member over output limit: bad password, content is encrypted.txt']}).messages.join(' '),/protected/);
   assert.match(say({format:'zip',status:'partial'}).messages[0],/could not open the contents/);
   const script = say({format:'unknown',status:'unsupported',layers:[{id:0,reason:'No supported format signature'}]});
   assert.equal(script.heading,'File type not supported');
@@ -564,7 +572,7 @@ test('a partial run still says what was saved', () => {
 test('an archive that needs a password is not reported as a broken run', () => {
   for (const reason of ['The file content is encrypted, but currently not supported',
     'The archive header is encrypted, but currently not supported']) {
-    const locked = engine.describeResult({format:'7z',status:'blocked',layers:[{id:0,parent:null,reason}],
+    const locked = engine.describeResult({format:'7z',status:'blocked',layers:[{id:0,parent:null,reason,locked:'unsupported'}],
       final_result_note:'Part of the contents was left out, so the final program may be missing.'},{checks:[]});
     assert.deepEqual([locked.heading,locked.messages.length],['Protected by a password',1]);
     assert.match(locked.messages[0],/^The contents are protected/);

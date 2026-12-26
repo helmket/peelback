@@ -188,7 +188,7 @@ function serve() {
       return Buffer.concat([...parts,...central,end]);
     };
     const input = {name:'locked.zip',sha256:hash(packed)};
-    const locked = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'partial',
+    const locked = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'partial',layers:[{id:0,parent:null,format:'zip',locked:'password'}],
       warnings:["Skipped ZIP member a.exe: Bad password for file 'a.exe'"]}))]]);
     const open = zip([['report.json',Buffer.from(JSON.stringify({format:'zip',input,status:'decoded',
       rebuilt_pe:{path:'a.exe',size:program.length,sha256:hash(program)}}))],['a.exe',program]]);
@@ -213,7 +213,7 @@ function serve() {
     assert.doesNotMatch(await page.locator('#view').innerText(),/Unknown/);
     // A report without its archive says how to get the password form.
     await page.click('#reset');
-    await page.setInputFiles('#files',json('report.json',{format:'zip',input,status:'partial',
+    await page.setInputFiles('#files',json('report.json',{format:'zip',input,status:'partial',layers:[{id:0,parent:null,format:'zip',locked:'password'}],
       warnings:["Skipped ZIP member a.exe: Bad password for file 'a.exe'"]}));
     await page.getByText('add the archive again and choose Unpack').waitFor();
     assert.deepEqual(errors,[]);

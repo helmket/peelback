@@ -1,6 +1,8 @@
 import base64
+from contextlib import redirect_stderr
 import gzip
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -255,13 +257,25 @@ class CliTest(unittest.TestCase):
         opts = SimpleNamespace(recursive=True, max_output=16, max_depth=6, time_limit=60, libarchive=None)
         stage = self.root / "crash"
         stage.mkdir()
-        with patch.object(unpack, "recover_pe", side_effect=IndexError("broken table")):
+        with patch.object(unpack, "recover_pe", side_effect=IndexError("broken table")), redirect_stderr(StringIO()):
             report = unpack.analyze(archive.read_bytes(), archive, "zip", None, opts, stage, None)
         self.assertEqual([(layer["name"], layer["status"]) for layer in report["layers"][1:]],
                          [("bad.exe", "partial"), ("readme.txt", "unsupported")])
         self.assertIn("IndexError: broken table", report["layers"][1]["reason"])
         self.assertEqual(report["status"], "partial")
         self.assertFalse((stage / "pe/0001").exists())
+
+        # The file itself gets a report too, whatever fails on it.
+        for number, (name, target, kind, data) in enumerate((("bad.exe", "recover_pe", "pe", bytes(pe_fixture())),
+                                                             ("contents.zip", "archive_members", "zip", archive.read_bytes()))):
+            stage = self.root / f"crash-{number}"
+            stage.mkdir()
+            with patch.object(unpack, target, side_effect=IndexError("broken table")), redirect_stderr(StringIO()):
+                report = unpack.analyze(data, Path(name), kind, None, opts, stage, None)
+            unpack.write_report(stage, report)
+            with self.subTest(name=name):
+                self.assertEqual((report["status"], report["input"]["name"]), ("failed" if kind == "pe" else "partial", name))
+                self.assertIn("Peelback failed on this file (IndexError: broken table)", (stage / "summary.md").read_text())
 
     def test_summary_keeps_each_value_from_the_file_in_its_place(self):
         name = "a.exe`\n- **Innermost program:** `evil.exe` | x\u202e"
@@ -277,10 +291,10 @@ class CliTest(unittest.TestCase):
 
     def test_summary_gives_the_reservations_of_the_report(self):
         rebuilt = {"path": "images/rebuilt.exe", "entry_unknown": True}
+        layer = {"id": 0, "parent": None, "name": "a.zip", "format": "zip", "status": "partial", "size": 1}
         cases = [
-            ({"status": "partial", "warnings": ["Skipped ZIP member a: Bad password for file 'a'"]}, "correct password"),
-            ({"warnings": ["Skipped zip member a: Incorrect passphrase"]}, "correct password"),
-            ({"warnings": ["The archive header is encrypted, but currently not supported"]}, "password protection"),
+            ({"status": "partial", "layers": [{**layer, "locked": "password"}]}, "correct password"),
+            ({"status": "blocked", "layers": [{**layer, "locked": "unsupported"}]}, "password protection"),
             ({"still_packed": True}, "signs of packing"),
             ({"rebuild_omitted": True}, "did not fit in the output limit"),
             ({"rebuild_incomplete": True}, "did not finish rebuilding"),
@@ -527,8 +541,9 @@ class CliTest(unittest.TestCase):
             header += struct.pack("<QQQBB", offset, len(image), 0, 1, len(name)) + name
         self.source.write_bytes(host + struct.pack("<Q", base + len(main) + len(library)) + BUNDLE_SIGNATURE +
                                 main + library + header)
-        _, report = self.run_unpack(self.source, "managed entry", "--recursive", "--no-backends")
-        self.assertIn("pe_report", report["layers"][1])
+        out, report = self.run_unpack(self.source, "managed entry", "--recursive", "--no-backends")
+        inner = report["layers"][1]
+        self.assertEqual(inner["pe_report_sha256"], sha256((out / inner["pe_report"]).read_bytes()).hexdigest())
         self.assertEqual(report["layers"][2]["status"], "extracted")
         self.assertEqual(report["final_result"]["layer"], 1)
 

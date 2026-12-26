@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zlib
 
 import unpack_backends
@@ -2074,12 +2075,11 @@ class LayerWalker:
         try:
             self.open_layer(entry, data, name, forced, start)
         except Exception as exc:
-            if entry["parent"] is None:
+            if entry["parent"] is None and entry["format"] == "pe":
                 raise
             # Whatever one file inside does to Peelback, what was found around it stays in the report.
-            reason = f"Peelback failed on this file ({type(exc).__name__}: {str(exc)[:200]})"
-            entry.update(status="partial", reason=reason)
-            self.warnings.append(f"{name}: {reason}")
+            entry.update(status="partial", reason=failure(exc))
+            self.warnings.append(f"{name}: {entry['reason']}")
 
     def open_layer(self, entry, data, name, forced, start):
         """Analyze the PE of one layer, or decode its container and visit what is inside."""
@@ -2115,10 +2115,14 @@ class LayerWalker:
         before = len(self.layers)
         try:
             if kind in ARCHIVE_FORMATS:
-                lost = []
+                lost, locks = [], set()
                 outputs = archive_members(data, kind, limit, self.password, self.warnings,
-                                          self.opts.libarchive, lost)
-                self.archive_children(outputs, layer_id, depth + 1, kind, lost)
+                                          self.opts.libarchive, lost, locks)
+                try:
+                    self.archive_children(outputs, layer_id, depth + 1, kind, lost)
+                finally:
+                    if locks:  # A password may help, or Peelback cannot read this kind of encryption.
+                        entry["locked"] = "password" if "password" in locks else "unsupported"
             else:
                 if kind == "upx":
                     plain = upx_decode(data, self.opts.upx, limit)
@@ -2328,6 +2332,12 @@ class LayerWalker:
         return result
 
 
+def failure(exc):
+    """What the report says about an error of Peelback itself."""
+    traceback.print_exc()
+    return f"Peelback failed on this file ({type(exc).__name__}: {str(exc)[:200]})"
+
+
 def analyze(data, path, kind, forced, opts, stage, password, *, used=0):
     """Unpack one input and everything inside it. A PE keeps its own report at the top of the output."""
     walker = LayerWalker(stage, opts, password)
@@ -2349,25 +2359,30 @@ def analyze(data, path, kind, forced, opts, stage, password, *, used=0):
     walker.layers.append(entry)
     walker.seen[entry["sha256"]] = entry
     walker.starts[entry["sha256"]] = {None: entry}
+    unread = {"format": "pe", "input": {key: entry[key] for key in ("name", "size", "sha256")}, "warnings": walker.warnings}
     try:
         report = walker.visit_pe(entry, data, path, stage, nested=False)
+        report["warnings"] += walker.warnings
+        save_partial_sections(Output(stage, folder_size(stage) + walker.output_left,
+                                    sum(1 for p in stage.rglob("*") if p.is_file()) + walker.files_left), data, report)
+        final = walker.final_result()
+        if len(walker.layers) > 1:
+            report["layers"] = walker.layers
+        if final:
+            report["final_result"] = final
+        if walker.final_note:
+            report["final_result_note"] = walker.final_note
+        finish_worker_backends(walker, report, data, final)
+        return report
     except FormatError as exc:
         if valid_pe(data):
             raise
-        return {"format": "pe", "input": {key: entry[key] for key in ("name", "size", "sha256")}, "status": "invalid",
-                "error": str(exc), "warnings": walker.warnings}
-    report["warnings"] += walker.warnings
-    save_partial_sections(Output(stage, folder_size(stage) + walker.output_left,
-                                sum(1 for p in stage.rglob("*") if p.is_file()) + walker.files_left), data, report)
-    final = walker.final_result()
-    if len(walker.layers) > 1:
-        report["layers"] = walker.layers
-    if final:
-        report["final_result"] = final
-    if walker.final_note:
-        report["final_result_note"] = walker.final_note
-    finish_worker_backends(walker, report, data, final)
-    return report
+        return {**unread, "status": "invalid", "error": str(exc)}
+    except Exception as exc:
+        # What was found before the error is saved already.
+        entry.setdefault("status", "partial")
+        return {**unread, "status": "failed", "error": failure(exc),
+                **({"layers": walker.layers} if len(walker.layers) > 1 else {})}
 
 
 def worker_backend_choices(data, pe):
@@ -2512,6 +2527,9 @@ def address(value):
 
 
 def write_report(stage, report):
+    # The reports of what is inside come first, so this one can say what they hold.
+    for record, key in unpack_integrity.child_reports(report):
+        record[key + "_sha256"] = unpack_integrity.file_digest(stage / record[key])
     unpack_integrity.assess_report(stage.resolve(), report)
     # The reports of programs further inside are written already. summary.md gives their warnings too.
     summary = unpack_triage.render_summary_markdown(
@@ -2805,6 +2823,8 @@ def main():
         print(f"{report['status']}: {report['total_files']} files processed")
     elif report["status"] == "invalid":
         print(f"Damaged executable: {report['error']}", file=sys.stderr)
+    elif report["status"] == "failed":
+        print(report["error"], file=sys.stderr)
     elif report["format"] != "pe":
         print(f"{report['status']}: {len(report['layers'])} layers identified")
     else:
@@ -2821,7 +2841,7 @@ def main():
     print(output / "summary.md")
     if report.get("extraction", {}).get("status") in {"blocked", "partial"}:
         return 1
-    if report["status"] in {"invalid", "blocked"} or any(backend["status"] == "failed" for backend in report.get("backends", ())):
+    if report["status"] in {"invalid", "blocked", "failed"} or any(backend["status"] == "failed" for backend in report.get("backends", ())):
         return 1
     return 0
 

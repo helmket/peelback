@@ -46,7 +46,7 @@ function button(name, click, cls = '') {
 }
 function tag(label) {
   const tone = ['Match','Hashes match','Verified'].includes(label) ? 'ok' :
-    ['Partial','Count only','Inspected','Archived'].includes(label) ? 'warn' : 'bad';
+    ['Partial','Count only','Input only','Inspected','Archived'].includes(label) ? 'warn' : 'bad';
   return el('span', 'tag ' + tone, label);
 }
 // Long paths wrap after each slash instead of inside a name.
@@ -703,7 +703,7 @@ function reportsView() {
       checked.append(evidence);
     }
     if (item.checks.length) {
-      const failed = item.checks.filter(c => !['Match','Count only'].includes(c.state)).length;
+      const failed = item.checks.filter(c => !engine.fine(c)).length;
       const label = failed ? 'File checks need attention (' + failed + ')' :
         item.total ? item.matched + ' of ' + item.total + (item.total === 1 ? ' hash matched' : ' hashes matched') : 'File checks';
       const verification = el('details','breakdown',el('summary','',label),

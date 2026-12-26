@@ -40,9 +40,6 @@ START = "Start Peelback with docker compose up -d --build in the project folder.
 GUIDE = ("Peelback unpacks packed Windows executables and archives in an isolated container, without running them on this computer. "
          "Call unpack_file first for a summary of the findings. Then use read_report for "
          "details, and list_files and read_file for the recovered files. ")
-# The words of Python and libarchive for contents that need a password, as in engine.js.
-LOCKED = re.compile(r"is encrypted, password required|bad password|incorrect passphrase|passphrase required", re.I)
-UNREADABLE = re.compile(r"content is encrypted|header is encrypted|encrypted data is not|encryption support", re.I)
 INTEGRITY_WARNING = "Saved files failed the integrity check. Report evidence withheld. Use list_files or unpack the input again."
 
 
@@ -57,13 +54,13 @@ def error(message):
 
 def endpoint(timeout):
     url = os.environ.get("PEELBACK_URL", "http://localhost:8275")
-    match = re.fullmatch(r"http://(localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?/?", url, re.I)
+    match = re.fullmatch(r"http://(localhost|127\.0\.0\.1)(?::([0-9]{1,5}))?/?", url, re.I)
     if not match or not 0 < int(match[2] or 80) <= 65535:
-        raise ValueError("Set PEELBACK_URL to HTTP on localhost, 127.0.0.1 or [::1].")
+        raise ValueError("Set PEELBACK_URL to HTTP on localhost or 127.0.0.1.")
     host, port = match[1].lower(), int(match[2] or 80)
     address = f"{host}:{port}"
     # Resolve localhost ourselves so the upload always goes to a loopback address.
-    conn = http.client.HTTPConnection("::1" if host == "[::1]" else "127.0.0.1", port, timeout=timeout)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     return conn, address
 
 
@@ -324,12 +321,11 @@ def _summary(folder, stage, files, mismatches, password=""):
     if behavior:
         result["behavior"] = behavior
     _add_list(result, "warnings", [clean_text(item[:500]) + ("..." if len(item) > 500 else "") for item in warnings])
-    said = "\n".join(str(item) for item in (*warnings, report.get("error"), report.get("extraction", {}).get("reason"),
-                                           *(item.get("reason") for item in layers)))
-    if LOCKED.search(said):
+    locks = {item.get("locked") for item in layers}
+    if "password" in locks:
         result["password_needed"] = (("The password did not open everything. " if password else "Encrypted contents were not opened. ")
                                      + "Ask the user for the password and call unpack_file again with it.")
-    elif UNREADABLE.search(said):
+    elif "unsupported" in locks:
         result["not_opened"] = ("Encrypted contents were not opened. Peelback reads encrypted ZIP files only, so a password "
                                 "does not help. The user has to extract this archive.")
     if ("password_needed" in result or "not_opened" in result) and result.get("final_result_note", "").startswith(

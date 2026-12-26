@@ -164,7 +164,8 @@ class QueueTests(unittest.TestCase):
                     "final_result": {"layer": 1, **described("small.exe", b"program")},
                     "layers": [{"id": 0, "parent": None, "name": "test.exe", "format": "pe", "status": "unpacked", "size": 5},
                                {"id": 1, "parent": 0, "name": "small.exe", "run": "started", "path": "small.exe",
-                                "format": "pe", "status": "inspected", "size": 7, "pe_report": "pe/0001/report.json"},
+                                "format": "pe", "status": "inspected", "size": 7, "pe_report": "pe/0001/report.json",
+                                "pe_report_sha256": sha256(json.dumps(nested).encode()).hexdigest()},
                                {"id": 2, "parent": 0, "name": "big.bin", "format": "unknown", "status": "inspected",
                                 **described("big.bin", big)}]}
 
@@ -189,7 +190,9 @@ class QueueTests(unittest.TestCase):
                 self.assertIn("output limit", report["warnings"][0])
                 self.assertTrue(report["transport_limited"])
                 self.assertEqual((report["status"], report["final_result"]), (original["status"], original["final_result"]))
-                self.assertEqual(report["layers"][:2], original["layers"][:2])
+                inner = sha256(archive.read("pe/0001/report.json")).hexdigest()
+                self.assertNotEqual(inner, original["layers"][1]["pe_report_sha256"])
+                self.assertEqual(report["layers"][:2], [original["layers"][0], {**original["layers"][1], "pe_report_sha256": inner}])
                 self.assertEqual(report["layers"][2], {**original["layers"][2], "retained": False})
                 self.assertFalse(json.loads(archive.read("pe/0001/report.json"))["analysis_image"]["retained"])
                 self.assertEqual(archive.read("small.exe"), b"program")
@@ -315,12 +318,14 @@ class QueueTests(unittest.TestCase):
             b"UEsDBBQAAQAAALQjml2TaIS8EwAAAAcAAAAFAAAAYS50eHRR3zRMHGNwWJegOAO/LdIgC5FFUEsBAj8DFAABAAAAtCOaXZNohLwT"
             b"AAAABwAAAAUAJAAAAAAAAAAggKSBAAAAAGEudHh0CgAgAAAAAAABABgAPhO+AiSV3QEAAAAAAAAAAAAAAAAAAAAAUEsFBgAAAAAB"
             b"AAEAVwAAADYAAAAAAA==")
-        for password, status in (("secret", "decoded"), ("", "partial")):
+        for password, status in (("secret", "decoded"), ("", "partial"), ("%E2%82%AC" * 85, "partial")):  # As long as allowed.
             thread, _ = self.start_worker()
-            code, _, data = self.server.request(locked, **{"X-Peelback-File": "a.zip", "X-Peelback-Password": password})
+            code, _, data = self.server.request(locked, **{"X-Peelback-File": "%C3%A9" * 118 + ".zip",
+                                                           "X-Peelback-Password": password})
             thread.join(30)
+            self.assertEqual(code, 200, data)
             with self.subTest(password=password), zipfile.ZipFile(io.BytesIO(data)) as archive:
-                self.assertEqual((code, json.loads(archive.read("report.json"))["status"]), (200, status))
+                self.assertEqual(json.loads(archive.read("report.json"))["status"], status)
                 self.assertFalse(any(b"secret" in archive.read(name) for name in archive.namelist()))
 
     def test_bundle_and_damaged_input(self):
