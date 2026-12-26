@@ -135,6 +135,10 @@ The optional analysis tools are the work of others:
 
 Licence texts are in the image under `/usr/share/licenses`. [THIRD_PARTY.md](THIRD_PARTY.md) lists every component, its source and the changes made to build it. The GPL tools run as separate programs.
 
+## Licence
+
+Peelback's own code is under the [MIT licence](LICENSE). The components it uses keep their own licences. Some of them, such as UPX and Unicorn, are under the GPL, so read [THIRD_PARTY.md](THIRD_PARTY.md) before you pass on a built image.
+
 ## Use Peelback from an AI agent
 
 The MCP server lets an AI agent send a local file to Peelback and inspect the report. It runs on Python 3.9 or later. Start the Peelback containers with `docker compose up -d --build` from the project folder. If you changed `PEELBACK_PORT`, set `PEELBACK_URL` to match, for example `http://localhost:9000`.
