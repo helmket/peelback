@@ -15,5 +15,8 @@
 !review/preview.svg
 !THIRD_PARTY.md
 !tools/fetch_vmpunpack_root.py
+!tools/jsrun/build.py
+!tools/jsrun/jsrun.c
+!tools/jsrun/prelude.js
 !tools/vmpunpack/LICENSE
 !tools/vmpunpack/vmpunpack/*.py

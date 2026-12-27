@@ -17,6 +17,7 @@ from xml.etree import ElementTree
 import zlib
 
 from unpack_formats import BUNDLE_SIGNATURE, detect_format, find_archive, installer_format, pyinstaller_cookie
+from unpack_source import SOURCE_FORMATS
 
 
 REPACKED = "unpacked executable, opened again"  # The origin of such a layer.
@@ -1749,6 +1750,8 @@ def _describe_program(report, read_report):
     else:
         program = read_report(layer["pe_report"]) if layer.get("pe_report") and read_report else {}
     lines = []
+    if program is not report and report.get("about") and report["format"] in SOURCE_FORMATS:
+        lines += ["", f"## What {_code(report['input']['name'])} is", "", " ".join(map(_text, report["about"]["text"]))]
     if program.get("about"):
         # Peelback names what it restores itself, and that name says nothing.
         name = layer["name"] if program is not report else report["input"]["name"]
@@ -1757,11 +1760,16 @@ def _describe_program(report, read_report):
                   " ".join(map(_text, program["about"]["text"]))]
     paths = dict.fromkeys(layer["pe_report"] for layer in report.get("layers") or () if layer.get("pe_report") and read_report)
     done = [item for item in (report, *map(read_report, paths)) if item.get("actions")]
-    if done:
-        lines += ["", "## What it did in the emulator"]
+    for read in (True, False):
+        some = [item for item in done if (item.get("format") in SOURCE_FORMATS) is read]
+        if not some:
+            continue
+        lines += ["", "## What the code does", "", "Files, the network and other programs were only stand-ins here, so nothing of this happened. \"May\" means that it "
+                  "depends on something Peelback does not know, or that nothing in the code starts it."] if read else [
+                  "", "## What it did in the emulator"]
         # An unpacked program that was opened again repeats itself.
         blocks = {}
-        for item in done:
+        for item in some:
             rows = [f"- {action['what']}: {_code(action['detail'], 500)}" for action in item["actions"][:100]]
             if len(item["actions"]) > 100:
                 rows.append(f"- {len(item['actions']) - 100} more are listed in its report.json.")
@@ -1770,8 +1778,9 @@ def _describe_program(report, read_report):
             lines += ["", f"{', '.join(names)}:", "", *rows]
     able = [area for area in program.get("capabilities") or () if area.get("abilities")]
     if able:
-        lines += ["", "## What it can do", "", "This comes from the Windows functions that the program links to. "
-                  "It does not prove that the program does any of it.", ""]
+        named = "libraries and functions that the code names" if program["format"] in SOURCE_FORMATS else \
+            "Windows functions that the program links to"
+        lines += ["", "## What it can do", "", f"This comes from the {named}. It does not prove that the program does any of it.", ""]
         lines += [f"- **{area['area']}** ({area['count']} function{'s' * (area['count'] != 1)}): "
                   f"{', '.join(item['can'] for item in area['abilities'])}" for area in able]
     if program.get("contents"):
@@ -1789,10 +1798,22 @@ def render_summary_markdown(report, read_report=None):
 
     read_report opens the report of a program further inside, whose warnings belong here too.
     """
+    from unpack_score import LEVEL_WORDS
+
     inner_warnings = [f"{layer['name']}: {warning}" for layer in report.get("layers") or () if layer.get("pe_report")
                       for warning in read_report(layer["pe_report"])["warnings"]] if read_report else ()
     lines = ["# Peelback Triage Summary", ""]
-    if report.get("format") == "batch":
+    if score := report.get("score"):
+        lines += [f"## How suspicious this looks: {score['value']} of 100, {LEVEL_WORDS[score['level']]}", "", score["text"], ""]
+        for reason in score["reasons"]:
+            detail = f" ({_code(reason['detail'])})" if reason["detail"] else ""
+            unit = "point" if reason["points"] == 1 else "points"
+            lines.append(f"- {reason['what']}{detail}. {reason['points']} {unit}.")
+        if score["reasons"]:
+            lines.append("")
+        if score.get("limit"):
+            lines += [score["limit"], ""]
+    if report.get("format") == "batch" and "items" in report:  # A whole folder. A batch file has the same format name.
         lines.append(f"- **Batch root:** {_code(report['input']['path'], 500)} ({report['total_files']} files)")
         lines += [f"- **Note:** {_text(warning)}" for warning in report.get("warnings", ())]
         lines.append("")

@@ -291,8 +291,11 @@ def _script_contexts(path, data, shell, command):
         if len(data) > MAX_SCRIPT:
             raw = raw[:raw.rfind(b"\n") + 1]
         if data[:2] in UTF16_BOM:
-            shell.doubtful = True
-            raw = b""
+            if b"\0" in data[2:200]:  # cmd.exe cannot run UTF-16.
+                shell.doubtful = True
+                raw = b""
+            else:  # The mark only makes editors show nonsense. cmd.exe reads past the two bytes and runs the rest.
+                raw, text = raw[2:], _script_string(raw[2:])
         caller = world.waiting_for(ntpath.basename(path))
         if caller:
             shell.batch_inherit(caller)

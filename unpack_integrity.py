@@ -70,7 +70,7 @@ def references(report):
 
 
 def _references(report):
-    for key in ("input", "analysis_image", "rebuilt_pe", "section_map", "final_result"):
+    for key in ("input", "analysis_image", "rebuilt_pe", "section_map", "final_result", "code_result"):
         item = report.get(key)
         if item and item.get("path") and (key != "input" or item.get("sha256")):
             yield item

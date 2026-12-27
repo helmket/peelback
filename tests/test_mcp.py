@@ -56,6 +56,36 @@ def make_zip(extra=None, mismatch=None, final_path="data.bin", locked=None, acti
     return stream.getvalue()
 
 
+def make_script_zip(kind, data, score):
+    """The result for a script, alone (kind "script") or inside an archive (kind "zip")."""
+    nested = kind == "zip"
+    name = "t.zip" if nested else "a.py"
+    top = "scripts/0001/" if nested else ""
+    code = b"print('clear')\n"
+    about = {"kind": "Python program", "text": ["This is a Python program.", "Stopped\x1b early."]}
+    script = {"format": "python", "input": {"name": "a.py"}, "about": about, "actions": [{"what": "May delete", "detail": "x"}],
+              "code_result": {"path": "readable.py", "size": len(code), "sha256": hashlib.sha256(code).hexdigest()}}
+    outer = 1 if nested else 0
+    layers = [{"id": 0, "parent": None, "name": name, "format": "zip" if nested else "python"}]
+    if nested:
+        layers.append({"id": 1, "parent": 0, "name": "a.py", "format": "python", "path": "layers/0001-a.py",
+                       "pe_report": "scripts/0001/report.json"})
+    layers.append({"id": outer + 1, "parent": outer, "name": "code.py", "format": "python", "path": "layers/code.py",
+                   "origin": "code that the program\x1b makes"})
+    report = {**({"format": "zip"} if nested else script), "input": {"name": name, "sha256": hashlib.sha256(data).hexdigest()},
+              "status": "decoded", "layers": layers, **({"score": score} if score is not None else {})}
+    files = {"report.json": json.dumps(report).encode(), top + "readable.py": code, "layers/code.py": b"pass\n"}
+    if nested:
+        files.update({"layers/0001-a.py": b"a\n", "scripts/0001/report.json": json.dumps(script).encode()})
+    artifacts = [{"path": path, "size": len(item), "sha256": hashlib.sha256(item).hexdigest()} for path, item in files.items()]
+    files["integrity.json"] = json.dumps({"format": "integrity-v1", "artifacts": artifacts}).encode()
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as archive:
+        for path, item in files.items():
+            archive.writestr(path, item)
+    return stream.getvalue()
+
+
 class FakeHandler(http.server.BaseHTTPRequestHandler):
     delay = 0
     busy = 0
@@ -65,6 +95,9 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
     final_path = "data.bin"
     locked = None
     actions = ()
+    script = None
+    score = None
+    uploads = []
     started = threading.Event()
 
     def do_HEAD(self):
@@ -72,7 +105,8 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        type(self).uploads.append((self.headers["X-Peelback-File"], data))
         if type(self).rejection:
             status, body = type(self).rejection
             self.send_response(status)
@@ -90,7 +124,10 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
         self.started.set()
         if type(self).delay:
             time.sleep(type(self).delay)
-        body = make_zip(type(self).extra, type(self).mismatch, type(self).final_path, type(self).locked, type(self).actions)
+        if type(self).script:
+            body = make_script_zip(type(self).script, data, type(self).score)
+        else:
+            body = make_zip(type(self).extra, type(self).mismatch, type(self).final_path, type(self).locked, type(self).actions)
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(body)))
@@ -169,6 +206,8 @@ class MCPTests(unittest.TestCase):
         FakeHandler.final_path = "data.bin"
         FakeHandler.locked = None
         FakeHandler.actions = ()
+        FakeHandler.script = FakeHandler.score = None
+        FakeHandler.uploads = []
         FakeHandler.started.clear()
         self.client = Client(self.env)
         self.assertEqual(self.client.request("initialize", {"protocolVersion": "2024-11-05"})["result"]["protocolVersion"], "2024-11-05")
@@ -187,7 +226,7 @@ class MCPTests(unittest.TestCase):
 
     def test_list_and_unpack_summary(self):
         tools = self.client.request("tools/list")["result"]["tools"]
-        self.assertEqual({item["name"] for item in tools}, {"unpack_file", "read_report", "list_files", "read_file", "peelback_status"})
+        self.assertEqual({item["name"] for item in tools}, {"unpack_file", "unpack_code", "read_report", "list_files", "read_file", "peelback_status"})
         self.assertIn("untrusted data", self.client.request("initialize", {"protocolVersion": "future"})["result"]["instructions"])
         summary = self.value("unpack_file", path=str(self.source))
         self.assertEqual(summary["format"], "pe")
@@ -209,6 +248,63 @@ class MCPTests(unittest.TestCase):
         self.client = Client(self.env)
         files = self.value("list_files", result=summary["result"])["files"]
         self.assertEqual(next(item["sha256"] for item in files if item["path"] == "data.bin"), summary["final"]["sha256"])
+
+    def test_pasted_code_is_uploaded_like_a_file(self):
+        FakeHandler.script = "script"
+        for arguments, name in (({}, "pasted.txt"), ({"language": "auto"}, "pasted.txt"), ({"language": "python"}, "pasted.py"),
+                                ({"language": "javascript"}, "pasted.js"), ({"language": "batch"}, "pasted.bat"),
+                                ({"language": "powershell"}, "pasted.ps1"), ({"language": "vbscript"}, "pasted.vbs"),
+                                ({"language": "shell"}, "pasted.sh")):
+            summary = self.value("unpack_code", code="print('é')\n", **arguments)
+            self.assertEqual(FakeHandler.uploads[-1], (name, "print('é')\n".encode()))
+            self.assertEqual(summary["format"], "python")
+        folder = Path(self.temp.name) / "pasted"
+        self.assertEqual(self.value("unpack_code", code="x", output_dir=str(folder))["folder"], str(folder.resolve()))
+        sent = len(FakeHandler.uploads)
+        for arguments, message in (({}, "required arguments: code"), ({"code": ""}, "code has to be text that is not empty"),
+                                   ({"code": " \n"}, "not empty"), ({"code": 3}, "code has to be text"),
+                                   ({"code": "x", "language": "ruby"}, "one of auto, python, javascript, batch, powershell, vbscript, shell"),
+                                   ({"code": "x", "language": 1}, "language has to be one of"),
+                                   ({"code": "x", "password": "a"}, "argument names"),
+                                   ({"code": "é" * (2 * 1024 * 1024) + "x"}, "4 MiB"), ({"code": "\udce9"}, "valid Unicode")):
+            result = self.call("unpack_code", arguments)
+            self.assertTrue(result["isError"], message)
+            self.assertIn(message, result["content"][0]["text"])
+        self.assertEqual(len(FakeHandler.uploads), sent)
+
+    def test_scripts_alone_and_in_archives(self):
+        for kind, layer, top in (("script", 0, ""), ("zip", 1, "scripts/0001/")):
+            with self.subTest(kind=kind):
+                FakeHandler.script = kind
+                summary = self.value("unpack_file", path=str(self.source))
+                self.assertEqual(summary["behavior"], {"May delete": ["x"]})
+                script, = summary["scripts"]
+                self.assertEqual((script["layer"], script["name"], script["format"]), (layer, "a.py", "python"))
+                self.assertEqual(script["hidden_code"], [{"layer": layer + 1, "path": "layers/code.py", "what": "code that the program makes"}])
+                notes = ["This is a Python program.", "Stopped early."]
+                # The notes of the script itself are at the top already when it is the input.
+                self.assertEqual(script.get("about", summary.get("about")), notes)
+                self.assertEqual("about" in script, kind == "zip")
+                self.assertEqual(script["code_result"]["path"], top + "readable.py")
+                page = self.value("read_file", result=summary["result"], path=script["code_result"]["path"])
+                self.assertEqual(page["content"], "print('clear')\n")
+                self.assertNotIn("score", summary)
+
+    def test_score_is_given_only_when_well_formed(self):
+        FakeHandler.script = "script"
+        reason = {"points": 40, "what": "Starts\x1b a program", "detail": "d" * 600}
+        score = {"value": 40, "level": "some", "text": "Worth a look.", "reasons": [reason], "limit": "Still packed."}
+        FakeHandler.score = score
+        summary = self.value("unpack_file", path=str(self.source))
+        self.assertEqual(list(summary)[:4], ["untrusted_data", "result", "folder", "score"])
+        self.assertEqual(summary["score"], {**score, "reasons": [{"points": 40, "what": "Starts a program", "detail": "d" * 500 + "..."}]})
+        FakeHandler.score = {"value": 0, "level": "low", "text": "Nothing found.", "reasons": []}
+        self.assertEqual(self.value("unpack_file", path=str(self.source))["score"], FakeHandler.score)
+        for change in ({"value": 101}, {"value": True}, {"level": "none"}, {"text": None}, {"reasons": {}}, {"limit": 3},
+                       {"reasons": [{**reason, "points": "40"}]}):
+            with self.subTest(change=change):
+                FakeHandler.score = {**score, **change}
+                self.assertNotIn("score", self.value("unpack_file", path=str(self.source)))
 
     def test_the_result_must_be_about_the_file_that_was_sent(self):
         self.source.write_bytes(b"another input")

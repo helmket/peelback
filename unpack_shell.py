@@ -3,6 +3,7 @@
 import base64
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from hashlib import shake_128
 from itertools import chain, count, islice
 import ntpath
@@ -12,6 +13,7 @@ from unpack_start import MAX_COMMAND_LINE, MAX_MENTIONS, POWERSHELL_VALUES, PS_H
 from unpack_start import _stem, shell_path, split_command_line
 
 MAX_SCRIPT = 256 * 1024
+MAX_VALUE = 16 * MAX_SCRIPT  # One text that a script builds, such as a payload that it carries.
 MAX_SCRIPT_LINES = 5000
 MAX_WORK = 4 * 1024 * 1024  # Characters that one launch may read from scripts and build from their variables.
 MAX_FILE, MAX_WRITES = 32 << 20, 64 << 20
@@ -57,7 +59,7 @@ READ_METHODS = {"exists", "fileexists", "folderexists", "getfile", "getfolder", 
                 "readallbytes", "readalllines", "readalltext", "getfiles", "getdirectories", "expandenvironmentstrings"}
 # The tokens of an expression.
 EXPRESSION = {
-    ".ps1": re.compile(SCRIPT_STRINGS[".ps1"] + r"""|\$\{[\w:]+\}|\$[\w:]+|::|\.\.|-[A-Za-z]+|0[xX][\da-fA-F]+|\d+|[A-Za-z_]\w*(?:-[A-Za-z_]\w*)*|\S""", re.S),
+    ".ps1": re.compile(SCRIPT_STRINGS[".ps1"] + r"""|\$\{[\w:]+\}|\$(?:\w+:)?\w+|::|\.\.|-[A-Za-z]+|0[xX][\da-fA-F]+|\d+|[A-Za-z_]\w*(?:-[A-Za-z_]\w*)*|\S""", re.S),
 }
 
 
@@ -78,12 +80,16 @@ def _statements(text, kind):
         elif token in closes:
             nesting = max(0, nesting - 1)
             # A block ends its statement without a separator.
-            if (token == "}" and not nesting and re.match(r"\s*(?:if|else|for|foreach|while|switch|try|function)\b", text[start:match.start()], re.I)
+            if (token == "}" and not nesting and re.match(r"\s*(?:if|else|for|foreach|while|switch|try"
+                                                          r"|function|filter|class|trap|begin|process|end|clean)\b",
+                             text[start:match.start()], re.I)
                     and not re.match(r"\s*(?:else|elseif|catch|finally)\b", text[match.end():match.end() + 200], re.I)):
                 yield before, text[start:match.end()].strip()
                 before, start = "\n", match.end()
-        elif not nesting and (token != ";" or not batch):
+        elif not nesting and (not batch or token not in ";{}"):
             part = text[start:match.start()].strip()
+            if token == "&" and kind == ".ps1" and part.endswith("="):
+                continue  # "$x = & name" calls what stands behind it.
             if token == "\n" and not batch and (
                     # An operator at the end of a line takes what the next one begins with.
                     kind == ".ps1" and re.search(r"(?i)(?:(?<!\+)\+|[,=]|(?<!\S)-(?:f|join|replace|split|and|or|bxor|band))$", part[-12:])
@@ -428,7 +434,7 @@ def _text(value):
 
 def _joined(values, separator=""):
     values = [_text(value) for value in values]
-    if sum(map(len, values)) + len(separator) * max(0, len(values) - 1) > MAX_SCRIPT:
+    if sum(map(len, values)) + len(separator) * max(0, len(values) - 1) > MAX_VALUE:
         raise _Unknown
     return separator.join(values)
 
@@ -444,9 +450,49 @@ def _replaced(value, old, new, flags=0, count=0):
         return value
     pattern = re.compile(re.escape(old), flags)
     hits = sum(1 for _ in islice(pattern.finditer(value), count or None))
-    if len(value) + hits * (len(new) - len(old)) > MAX_SCRIPT:
+    if len(value) + hits * (len(new) - len(old)) > MAX_VALUE:
         return None
     return pattern.sub(lambda _: new, value, count)
+
+
+def _regex(pattern, size):
+    """A pattern of .NET as one of Python. None when it is not understood or could take very long on a text of this size."""
+    if len(pattern) > 200 or re.search(r"\)[*+{]|\(\?[^:=!<i]", pattern):  # A repeated group can backtrack without end.
+        return None
+    repeats = len(re.findall(r"(?<!\\)(?:[*+]|\{\d*,\d*\})", pattern))
+    if repeats > 1 and size > 65536 or repeats > 2 and size > 2048:
+        return None
+    try:
+        return re.compile(re.sub(r"\(\?<(?![=!])", "(?P<", pattern))
+    except (re.error, OverflowError):
+        return None
+
+
+def _substituted(pattern, template, value, flags):
+    """-replace with a general pattern, where "$1" and "${name}" stand for what the groups found."""
+    found = _regex(pattern, len(value))
+    if found is None:
+        return None
+    found = re.compile(found.pattern, flags)
+    size = [len(value)]
+
+    def put(match):
+        def part(token):
+            name = token[1].strip("{}")
+            if name in ("$", "&"):
+                return "$" if name == "$" else match[0]
+            try:
+                return match[int(name) if name.isdigit() else name] or ""
+            except (IndexError, KeyError):
+                return token[0]
+
+        text = re.sub(r"\$(\$|&|\d+|\{\w+\})", part, template)
+        size[0] += len(text) - len(match[0])
+        if size[0] > MAX_VALUE:
+            raise _Unknown
+        return text
+
+    return found.sub(put, value)
 
 
 def _shaped(value, shape):
@@ -456,14 +502,22 @@ def _shaped(value, shape):
     return format(value, f"0{shape[1:] or 1}{'d' if shape[0] in 'dD' else shape[0]}")
 
 
+def _type_named(value):
+    """A type of .NET that a script takes by its name, as in "ScriptBlock" -as [type]."""
+    if not isinstance(value, str) or not re.fullmatch(r"(?i)[a-z][\w.]*(?:\[\])?", value):
+        raise _Unknown
+    return "type", re.sub(r"^(?:system\.)?(?:management\.automation\.)?", "", value.casefold())
+
+
 class _Value:
     """One expression of a script, read as the text, number or list that it stands for. None is an object the model does
     not know, and _Unknown says that the whole cannot be told. Length, nesting and work are bounded."""
 
     def __init__(self, text, kind, shell):
         before = shell.world.cuts
-        shell.world.within(len(text) <= MAX_SCRIPT)
-        self.text, self.kind, self.shell = text[:MAX_SCRIPT], kind, shell
+        size = getattr(shell, "ps_size", MAX_SCRIPT)
+        shell.world.within(len(text) <= size)
+        self.text, self.kind, self.shell = text[:size], kind, shell
         self.tokens = list(shell.world.limit(EXPRESSION[kind].finditer(self.text), MAX_TOKENS))
         self.complete = shell.world.cuts == before
         self.at = self.depth = 0
@@ -472,7 +526,7 @@ class _Value:
     def made(self, value):
         """Every value that is read or built comes through here, which bounds its length and the memory of all together."""
         size = len(value) if isinstance(value, (str, bytes, bytearray, list, range)) else 1
-        if not self.shell.world.within(size <= MAX_SCRIPT) or not self.shell.world.spend(size):
+        if not self.shell.world.within(size <= getattr(self.shell, "ps_size", MAX_SCRIPT)) or not self.shell.world.spend(size):
             raise _Unknown
         return value
 
@@ -493,6 +547,9 @@ class _Value:
 
     def expression(self):
         value = self.concatenation()
+        if self.peek().casefold() == "-as" and [match[0].casefold() for match in self.tokens[self.at + 1:self.at + 4]] == ["[", "type", "]"]:
+            self.at += 4
+            return _type_named(value)
         while (op := self.peek().casefold()) in ("-join", "-replace", "-split", "-ireplace", "-creplace", "-isplit", "-csplit"):
             self.take()
             flags = 0 if op.startswith("-c") else re.I
@@ -505,12 +562,18 @@ class _Value:
             if op == "-split":
                 if not isinstance(value, str) or not old:
                     raise _Unknown
+                if old in ("(..)", "(.{2})"):  # Cuts a hex text into its pairs.
+                    value = re.split("(..)", value[:MAX_SCRIPT // 4])
+                    continue
                 if old == r"\s+":
                     pattern = old
                 elif re.fullmatch(r"(?:[\w #@!~,;:=%&'/\x22-]|\\[.\[\]()+*?{}|^$\\])+", old):
                     pattern = old
                 else:
-                    raise _Unknown
+                    pattern = _regex(old, len(value))
+                    if pattern is None or not self.shell.world.spend(len(value) >> 4):
+                        raise _Unknown
+                    pattern = pattern.pattern
                 count = self.concatenation() if self.accept(",") else 0
                 if type(count) is not int or count < 0 or self.peek() == ",":
                     raise _Unknown
@@ -522,7 +585,17 @@ class _Value:
             new = _text(self.concatenation()) if self.accept(",") else ""
             shape = re.fullmatch(r"((?:[\w #@!~,;:=%&'/-]|\\[.\[\]()+*?{}|^$\\])+)(\.\*\$?)?", old)
             if "$" in new or not shape or shape[2] and new:
-                raise _Unknown
+                texts = value if isinstance(value, list) else [value]
+                results = []
+                for text in texts:
+                    text = _text(text)
+                    if not self.shell.world.spend(len(text) >> 4):
+                        raise _Unknown
+                    results.append(_substituted(old, new, text, flags))
+                    if results[-1] is None:
+                        raise _Unknown
+                value = results if isinstance(value, list) else results[0]
+                continue
             plain = re.sub(r"\\(.)", r"\1", shape[1])
             value = (re.sub(re.escape(plain) + shape[2], "", _text(value), flags=flags) if shape[2]
                      else _replaced(_text(value), plain, new, flags))
@@ -537,7 +610,8 @@ class _Value:
             if isinstance(value, str):
                 value, other = value.casefold(), other.casefold()
             value = compare[op](value, other)
-        bitwise = {"-bxor": int.__xor__, "-band": int.__and__, "-bor": int.__or__}
+        bitwise = {"-bxor": int.__xor__, "-band": int.__and__, "-bor": int.__or__,
+                   "-shl": lambda a, b: a << (b & 31) & 0xffffffff, "-shr": lambda a, b: a >> (b & 31)}
         while (op := self.peek().casefold()) in bitwise:
             self.take()
             other = self.concatenation()
@@ -614,14 +688,26 @@ class _Value:
             raise _Unknown
         value, chain = self.primary()
         while True:
-            self.made(value)
+            if self.peek() != "[":  # One element of a long list costs no more than the element.
+                self.made(value)
+            if self.peek() == "::" and isinstance(value, tuple) and value[:1] == ("type",):  # $t::New() of a type in a variable.
+                value, chain = self.static_member(value[1]), ""
+                continue
             if self.accept("."):
                 name = self.take()
+                if name == "(":  # A member whose name is worked out, as in "".("ins" + "ert").
+                    self.at -= 1
+                    name = _text(self.listed("(", ")")[0])
+                    if isinstance(value, str) and name.casefold() == "insert" and self.peek() != "(":
+                        value = "string Insert(int startIndex, string value)"
+                        continue
                 value = (self.method(value, chain, name.casefold(), self.listed("(", ")")) if self.peek() == "("
                          else self.member(value, chain, name))
                 chain = f"{chain}.{name}"
             elif self.peek() == "[" and isinstance(value, (str, list, bytes, bytearray, range, dict)):
                 index = self.listed("[", "]")
+                if not isinstance(value, dict):  # A number that was written as a text counts too.
+                    index = [int(item) if isinstance(item, str) and re.fullmatch(r"\d{1,6}", item) else item for item in index]
                 if isinstance(value, dict):
                     if len(index) != 1 or not isinstance(index[0], str):
                         raise _Unknown
@@ -632,6 +718,8 @@ class _Value:
                         raise _Unknown
                     # PowerShell leaves out the places that are not there, as in $s[$s.Length..0].
                     value = [value[i] for i in indexes if -len(value) <= i < len(value)]
+                elif self.kind == ".ps1" and type(index[0]) is int and not -len(value) <= index[0] < len(value):
+                    value = ""  # PowerShell gives $null for a place that is not there.
                 else:
                     value = value[index[0]]
             else:
@@ -658,6 +746,14 @@ class _Value:
             if number >= 1 << 63 or word.startswith("0x") and number >= 1 << 31:
                 raise _Unknown
             return number, ""
+        if token == "+" and self.peek() == "$" and [match[0] for match in self.tokens[self.at + 1:self.at + 3]] == ["(", ")"]:
+            self.at += 3
+            return 0, ""
+        if word == "-bnot":
+            value = self.term()
+            if type(value) is not int:
+                raise _Unknown
+            return ~value, ""
         if token == "-":
             value = self.term()
             if type(value) is not int:
@@ -697,7 +793,12 @@ class _Value:
         command = word in ("get-content", "gc", "new-object", "get-command", "gcm", "convertto-securestring", "get-variable",
                            "gv", "split-path", "new-guid", "get-random", "new-temporaryfile", "get-item", "gi")
         numbers = PS_NUMBERS.match(self.text, start)
-        if not (command or numbers or word in self.shell.functions or "|" in self.text):
+        # "$( )" around a loop or a choice stands for what its statements give back.
+        statements = (self.text[start - 2:start - 1] == "$"
+                      and re.compile(r"(?i)\s*(?:for|foreach|if|while|do|switch)\s*[({]").match(self.text, start) is not None)
+        # A block that is called right where its value is used, as in (&{param($x) $x}("a")).
+        statements = statements or re.compile(r"\s*[&.]\s*\{").match(self.text, start) is not None
+        if not (command or numbers or statements or word in self.shell.functions or "|" in self.text):
             return None
         if not self.shell.world.spend(len(self.text) - start):
             raise _Unknown
@@ -705,7 +806,7 @@ class _Value:
         end = len(self.text) - len(tail)
         if numbers and self.text[numbers.end():].lstrip()[:1] == ")":
             value = [int(item, 0) for item in numbers[0].split(",")]
-        elif command or word in self.shell.functions or any(before == "|" for before, _ in _statements(inside, ".ps1")):
+        elif command or statements or word in self.shell.functions or any(before == "|" for before, _ in _statements(inside, ".ps1")):
             value = self.shell.ps_assigned(inside, self.depth) if command else self.shell.ps_value_of(inside)
             if value is None:
                 raise _Unknown
@@ -729,6 +830,7 @@ class _Value:
         if quote == "'":
             return body if here else body.replace("''", "'")
         escapes = r"\x60." if here else r'\x60.|""'
+        body = re.sub(r"(?<!\x60)\$\(\s*@\{\s*\}\s*\)", "System.Collections.Hashtable", body).replace("$?", "True")
         parts = re.split(r"(" + escapes + r"|\$\((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\)|\$\{[\w:]+\}|\$(?:(?:env|script|global|local|using):)?\w+)", body, flags=re.I)
         if any("$(" in part for part in parts[::2]):
             raise _Unknown
@@ -736,7 +838,8 @@ class _Value:
             part = parts[index]
             if part[0] == "$":
                 reader = _Value(part[1:] if part.startswith("$(") else part, self.kind, self.shell)
-                reader.depth, reader.work = self.depth + 1, self.work // 2
+                # A variable alone takes little. An expression may take half of what is left.
+                reader.depth, reader.work = self.depth + 1, self.work // 2 if part.startswith("$(") else self.work
                 if not reader.complete:
                     raise _Unknown
                 value = reader.expression()
@@ -767,7 +870,11 @@ class _Value:
         if name.startswith("using:"):
             return self.known(self.shell.names.get("$" + name))
         automatic = {"null": "", "true": True, "false": False, "args": list(self.shell.arguments),
-                     "myinvocation": ("invocation",), "executioncontext": ("execution-context",)}
+                     "myinvocation": ("invocation",), "executioncontext": ("execution-context",),
+                     # Obfuscators take the letters of iex from these.
+                     "shellid": "Microsoft.PowerShell", "verbosepreference": "SilentlyContinue"}
+        automatic = {**automatic, **{key: self.shell.names["$" + key] for key in ("shellid", "verbosepreference")
+                                     if "$" + key in self.shell.names}}
         return self.known(automatic.get(name, self.shell.ps_names(name).get("$" + name.split(":")[-1])))
 
     @staticmethod
@@ -833,11 +940,18 @@ class _Value:
         if kind.endswith("[") and self.peek() == "]":
             self.take("]")
             kind = kind[:-1] + "[]"
-        if kind in ("char", "string", "byte", "int", "int32", "char[]", "byte[]", "wmiclass", "uri",
+        if kind in ("char", "string", "byte", "int", "int32", "char[]", "byte[]", "wmiclass", "uri", "type",
                     "io.memorystream") and self.peek() != "::":
+            # [byte][char] and [int][char] give the number of the character.
+            coded = (kind in ("byte", "int", "int32") and self.peek() == "["
+                     and [match[0].casefold() for match in self.tokens[self.at + 1:self.at + 3]] == ["char", "]"])
             value = self.term()
+            if coded and isinstance(value, str) and len(value) == 1:
+                value = ord(value)
             if kind == "uri":
                 return _text(value)
+            if kind == "type":
+                return _type_named(value)
             if kind == "io.memorystream":
                 return self.known(self.shell.ps_construct(kind, [value]))
             if kind == "wmiclass":
@@ -857,8 +971,17 @@ class _Value:
             if number is None or not (0 <= number <= 255 if kind == "byte" else -(1 << 31) <= number < 1 << 31):
                 raise _Unknown
             return number
+        if kind in ("type[]", "object[]") and self.peek() != "::":
+            return self.term()
+        return self.static_member(kind)
+
+    def static_member(self, kind):
+        """What stands behind "::" of a type."""
         self.take("::")
-        member = self.take().casefold()
+        member = self.take()
+        if member.startswith("$"):  # "::$name" takes the name from a variable.
+            member = _text(self.variable(member))
+        member = member.casefold()
         arguments = self.listed("(", ")") if self.peek() == "(" else None
         if kind == "text.encoding":
             if arguments is None and member in ("utf8", "unicode", "bigendianunicode", "ascii", "default"):
@@ -897,6 +1020,9 @@ class _Value:
             if not (0 <= number <= 255 if member == "tobyte" else -(1 << 31) <= number < 1 << 31):
                 raise _Unknown
             return number
+        if kind == "string" and member in ("isnullorempty", "isnullorwhitespace") and len(arguments) == 1:
+            text = _text(arguments[0])
+            return not (text.strip() if member.endswith("space") else text)
         if kind == "string" and member in ("join", "concat", "format"):
             if member == "concat":
                 return _joined(arguments[0] if len(arguments) == 1 and isinstance(arguments[0], list) else arguments)
@@ -1091,6 +1217,11 @@ def _script_string(data):
 
 def _script_code(text, kind, mask_strings=False):
     """Blank comments and optionally literals without moving positions or line breaks."""
+    # One long statement is looked at many times over, so what became of the long ones is kept.
+    return (_masked_long if len(text) > 4096 else _masked)(text, kind, mask_strings)
+
+
+def _masked(text, kind, mask_strings):
     if kind == ".ps1" and not text.isascii():  # Each character gets one in its place, so positions stay.
         def plain(match):
             if match["kept"]:
@@ -1104,6 +1235,9 @@ def _script_code(text, kind, mask_strings=False):
     def mask(match):
         return re.sub(r"[^\r\n]", " ", match[0]) if mask_strings or match.lastindex else match[0]
     return SCRIPT_LEX[kind].sub(mask, text)
+
+
+_masked_long = lru_cache(maxsize=32)(_masked)
 
 
 class Shell:

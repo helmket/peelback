@@ -28,6 +28,8 @@ import unpack_describe
 import unpack_diff
 import unpack_integrity
 import unpack_network
+from unpack_pyarmor import LIMIT as PYARMOR_LIMIT, runtime_entries, runtime_file, runtime_key, runtime_name
+import unpack_score
 import unpack_session
 import unpack_dotnet
 from unpack_carve import (
@@ -40,6 +42,8 @@ from unpack_formats import (
     FormatError, LimitError, archive_members, auto_base64, auto_hex, decode_stream, decode_text,
     detect_format, find_archive, upx_decode, zip_start,
 )
+import unpack_source
+from unpack_source import SOURCE_FORMATS
 from unpack_start import MAX_WAYS, RUN_RANK, Start, WRITTEN_TO
 import unpack_triage
 from unpack_triage import REPACKED
@@ -62,6 +66,8 @@ NOT_EMULATED = "Saved with static analysis because the emulation time budget was
 REBUILD_LIMIT = "The unpacked program did not fit in the output limit"
 LAYER_LIMIT = "The file did not fit in the output limit"
 MAX_NESTED_LIFTS = 4
+MAX_SOURCES, MAX_SOURCE_SECONDS = 40, 30  # For the scripts inside one input. The input itself has its own time.
+LIBRARY_PATHS = re.compile(r"(?:^|[\\/])(?:node_modules|site-packages|dist-packages)[\\/]", re.I)
 MAX_REGION = 128 * 1024 * 1024
 MAX_DICTIONARY = 32 * 1024 * 1024
 MAX_QML = 1024 * 1024
@@ -83,7 +89,7 @@ PROBE_SECONDS = 15
 MAX_PROBING = 40  # For all such programs of one job together.
 MAX_STARTS = 6  # Ways in which one program is analyzed when several others start it.
 # Formats that end a branch: nothing further is unpacked out of them.
-FINAL_FORMATS = {"elf", "mach-o", "wasm", "java-class", "png", "pdf", "unknown"}
+FINAL_FORMATS = {"elf", "mach-o", "wasm", "png", "pdf", "unknown"}
 QLZ_HEADER = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
 QML_START = re.compile(rb"(?:\xef\xbb\xbf)?import (?:Qt|\.)")
 GZIP_HEADER = re.compile(rb"\x1f\x8b\x08")
@@ -96,6 +102,12 @@ EMPTY_SECTIONS = {"bss", ".bss", ".tls", ".textbss"}
 # Sections a packer adds and leaves empty, mapped to the stub section that proves it did.
 PACKER_SCRATCH_SECTIONS = {".adata": ".aspack"}
 EMULATED_PACKER_PREFIXES = (".mpress", ".aspack", ".pec", ".petite", ".upack", ".enigma")
+
+
+def plain_text(data):
+    """Whether the data reads as text, as a configuration file or a list does."""
+    text = data[:65536].decode("utf-8", "replace")
+    return bool(text) and sum(c != "\ufffd" and (c.isprintable() or c in "\t\r\n\f") for c in text) >= 0.97 * len(text)
 
 
 @dataclass(frozen=True)
@@ -830,7 +842,12 @@ def automatic_mergen(pe, allow_lift, packed_entry=False):
 def resource_payloads(items, stage):
     for item in items:
         if item.get("path") and item["format"] not in FINAL_FORMATS:
-            yield Payload(Path(item["path"]).name, f"resource {item['id']}", (stage / item["path"]).read_bytes(), saved=item["path"])
+            name = Path(item["path"]).name
+            if item["format"] == "zip" and (item["id"].lower().endswith(".jar") or item["type"].casefold() in ("jar", "java_archive")):
+                name = name.removesuffix(".bin")
+                if not name.lower().endswith(".jar"):
+                    name += ".jar"
+            yield Payload(name, f"resource {item['id']}", (stage / item["path"]).read_bytes(), saved=item["path"])
 
 
 def overlay_payloads(overlay, saved, budget):
@@ -882,6 +899,7 @@ def member_payloads(wrapper, kind, stage, opts, seconds):
     """The programs among the files of a PyInstaller or ASAR archive, and archives with one. Libraries belong to its runtime."""
     label = {"asar": "ASAR", "pyinstaller": "PyInstaller"}[kind]
     files, disk, budget = [], {}, unpack_decode.Budget(MAX_SEARCH)
+    scripts, pyz, python_files = [], [], []
     budget.deadline = time.monotonic() + seconds
     for item in wrapper["items"]:
         saved = f"wrappers/{kind}/{item['path']}"
@@ -889,10 +907,32 @@ def member_payloads(wrapper, kind, stage, opts, seconds):
         path = Start.archive_path(item["name"]) if not item.get("incomplete") else ""
         if path:
             disk[path.casefold()] = Start.archive_file(path, blob)
+        if runtime_file(path, blob):
+            continue
         if is_program(blob):
             files.append((item, blob, path, saved))
+        elif kind == "pyinstaller" and item.get("type") == "s" and blob[:1] in (b"c", b"\xe3") and path:
+            name = Path(item["path"]).name
+            if not name.startswith(("pyiboot", "pyimod", "pyi_rth_")):
+                scripts.append((name if name.endswith(".pyc") else name + ".pyc", blob, saved))
+        elif kind == "pyinstaller" and path and unpack_source.ENDINGS.get(Path(item["path"]).suffix.lower()) in (
+                "python", "python-bytecode"):
+            python_files.append((item, blob, path, saved))
+        elif kind == "pyinstaller" and item.get("type") == "z":
+            if path and blob.startswith(b"PYZ\0"):
+                pyz.append(blob)
         elif not item.get("incomplete") and holds_program(blob, opts, budget):
             yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved)
+    runtimes = runtime_entries(disk) if kind == "pyinstaller" else {}
+    if scripts:
+        from unpack_pyc import bundled_python
+        for name, blob, saved in bundled_python(scripts, pyz, wrapper.get("python_version"), wrapper.get("legacy_pyz_key"),
+                                                budget.deadline):
+            yield Payload(name, "Python program in the PyInstaller archive", blob, saved=saved,
+                          start=Start.archive_member(blob, Start.archive_path(name), runtimes) if runtimes else None)
+    for item, blob, path, saved in python_files:
+        yield Payload(Path(item["path"]).name, "Python program in the PyInstaller archive", blob, saved=saved,
+                      start=Start.archive_member(blob, path, runtimes) if runtimes else None)
     for item, blob, path, saved in files:
         yield Payload(Path(item["path"]).name, f"file in the {label} archive", blob, saved=saved,
                       start=Start.archive_member(blob, path, disk))
@@ -985,8 +1025,13 @@ def network_record(stage):
             places[unpack_network.reaches_out(event)][place] = None
     downloads = dict.fromkeys((event["url"], event["file"]) for event in log["events"] if event.get("url") and event.get("file"))
     named = {*places[True], *(unpack_describe.host_of(place) for reached in places.values() for place in reached if "://" in place)}
+    connections = dict.fromkeys(event["host"] for event in log["events"] if event.get("host") and
+                                event["api"].rpartition("!")[2] in ("connect", "WSAConnect", "ConnectEx"))
     lists = {"destinations": list(places[True]),
              "prepared": [place for place in places[False] if place not in named and place.casefold() not in named],
+             "connections": list(connections),
+             "sent": list(dict.fromkeys(place for event in log["events"] if (event.get("payload") or {}).get("requested_bytes")
+                                        and (place := event.get("url") or event.get("host")))),
              "downloads": [{"url": url, "file": file} for url, file in downloads]}
     return {"path": NETWORK_LOG, "sha256": unpack_integrity.file_digest(path), "size": path.stat().st_size,
             **{key: log[key] for key in ("mode", "scope", "event_count", "dropped_events", "captured_payload_bytes")},
@@ -1761,12 +1806,35 @@ def managed_entry(data):
     return header is not None and any(data[header + 20:header + 24])
 
 
-def identify(data, opts):
-    """The format to unpack data as. A program with an archive behind it is a program, which opens the archive too."""
+def identify(data, opts, name="", outer=False):
+    """The format to unpack data as. A program with an archive behind it is a program, which opens the archive too.
+
+    Code is known by its name. Only for the outer file, which can be pasted text, does the content alone decide.
+    """
     kind = detect_format(data)
+    # A few signatures are letters that a script can begin with. A compressed stream or a program has other bytes too.
+    if kind in ("zlib", "bzip2", "pe", "tar") and not re.search(rb"[\0-\x08\x0b\x0e-\x1a\x1c-\x1f]", data[:65536]):
+        if kind == "zlib":
+            stream = zlib.decompressobj()
+            try:
+                stream.decompress(data, 1)
+                stream.decompress(stream.unconsumed_tail, 65536)
+                kind = kind if stream.eof else "unknown"
+            except zlib.error:
+                kind = "unknown"
+        elif kind == "bzip2" and data[4:10] not in (b"1AY&SY", b"\x17rE8P\x90") or \
+                kind in ("pe", "tar") and unpack_source.language_of(data, name, guess=outer):
+            kind = "unknown"
     if kind == "unknown" and zip_start(data, followed=True) is not None:
-        return "zip"
-    return "pe" if kind == "zip" and opts.recursive and data.startswith(b"MZ") and valid_pe(data) else kind
+        kind = "zip"
+    if kind == "zip":
+        if opts.recursive and data.startswith(b"MZ") and valid_pe(data):
+            return "pe"
+        from unpack_java import is_jar
+        return "java" if is_jar(data, name) else "zip"
+    if kind == "unknown":
+        return unpack_source.language_of(data, name, guess=outer) or kind
+    return kind
 
 
 class LayerWalker:
@@ -1792,6 +1860,9 @@ class LayerWalker:
         self.passed_over = 0
         self.clock = EmulationTime(opts.time_limit, opts.recursive)
         self.nested_lifts = 0
+        self.sources_left, self.source_seconds = MAX_SOURCES, MAX_SOURCE_SECONDS
+        self.contexts = {}  # What a script was started with by the one that holds it, by its digest.
+        self.source = {}  # What the report says about an input that is code itself.
 
     def visit_pe(self, entry, data, name, folder, *, nested=True, start=None):
         """Analyze a PE, then follow whatever came out of it. Returns the PE's own report."""
@@ -1847,7 +1918,7 @@ class LayerWalker:
                     and child["status"] in ("blocked", "partial") for child in self.layers):
                 entry["status"] = report["status"] = "partial"
                 changed = True
-        elif payloads and any(item.has_launch() or identify(item.data, self.opts) not in FINAL_FORMATS
+        elif payloads and any(item.has_launch() or identify(item.data, self.opts, item.name) not in FINAL_FORMATS
                               for item in payloads):
             self.limit_depth(entry)
             self.warnings.append(f"Nesting depth limit reached inside {name}")
@@ -1857,11 +1928,21 @@ class LayerWalker:
             if later.stopped:
                 entry["emulator_stopped"] = True
             changed = True
-        if changed and nested:
+        score_layers = self.subtree(entry) if nested else ()
+        if nested and (changed or len(score_layers) > 1):
             before = sum((folder / name).stat().st_size for name in REPORT_FILES)
-            write_report(folder, report)
+            write_report(folder, report, score_layers=score_layers, score_root=self.stage)
             self.output_left -= sum((folder / name).stat().st_size for name in REPORT_FILES) - before
         return report
+
+    def subtree(self, entry):
+        ids = {entry["id"]}
+        layers = [entry]
+        for layer in self.layers[entry["id"] + 1:]:
+            if layer["parent"] in ids:
+                ids.add(layer["id"])
+                layers.append(layer)
+        return layers
 
     def is_known(self, payload, layer):
         """Whether what this program was unpacked from already gave the payload, with evidence at least as strong."""
@@ -2098,6 +2179,94 @@ class LayerWalker:
         elif report.get("rebuild_omitted"):
             entry.update(status="extracted", reason=REBUILD_LIMIT)
 
+    def analyze_source(self, entry, data, name, start=None):
+        """Read a program that is code, and follow the code and the files that it holds."""
+        layer_id, kind, outer = entry["id"], entry["format"], entry["parent"] is None
+        if not outer and LIBRARY_PATHS.search(name):
+            entry.update(status="extracted", reason="Part of a library, so Peelback only saved it")
+            return
+        seconds = min(unpack_source.SECONDS if outer else min(unpack_source.SECONDS / 2, self.source_seconds),
+                      self.clock.deadline - time.monotonic())
+        if seconds < 1 or self.output_left <= 0 or self.files_left < len(REPORT_FILES) + 1 or not outer and self.sources_left <= 0:
+            entry.update(status="extracted", reason=NOT_ANALYZED)
+            return
+        before = time.monotonic()
+        inherited = self.contexts.get(entry["sha256"], {})
+        if kind in ("python", "python-bytecode") and start and start.disk:
+            runtimes = runtime_entries(start.disk).values()
+            inherited = {**inherited, "pyarmor_runtimes": [item["path"] for item in runtimes],
+                         "pyarmor_keys": [runtime_key(item["data"]) for item in runtimes]}
+        found = unpack_source.read(data, kind, name, seconds, min(self.output_left, self.remaining, MAX_MEMBER) // 2,
+                                   inherited)
+        entry["seconds"] = round(time.monotonic() - before, 1)
+        if not outer:
+            self.sources_left -= 1
+            self.source_seconds -= entry["seconds"]
+        report = {**found.report(kind), "warnings": []}
+        if found.failed:
+            entry.update(status="partial", reason=found.notes[-1] if found.notes else "Peelback could not read this code")
+        elif found.ended or "layer" in found.left_out:
+            entry.update(status="partial", reason=found.notes[-1] if found.ended else "Some of the code inside was left out")
+            report["warnings"] += [f"{name}: {entry['reason']}"]
+        elif PYARMOR_LIMIT in found.notes:
+            entry.update(status="partial", reason=PYARMOR_LIMIT)
+        else:
+            entry["status"] = "decoded" if any(item["format"] for item in found.layers) else "inspected"
+        folder = self.stage if outer else self.stage / f"scripts/{layer_id:04d}"
+        folder.mkdir(parents=True, exist_ok=True)
+        if found.readable and len(found.readable[1]) <= self.output_left:
+            report["code_result"] = write_artifact(folder, *found.readable)
+            self.output_left -= len(found.readable[1])
+            self.files_left -= 1
+        started = " ".join(item["detail"] for item in found.actions if item["action"] == "run" and not item["may"]).casefold()
+        above = [layer_id]  # The code that is being read at each level.
+        world = found.hands_on(data, name, inherited)  # For the code that this one starts.
+        java = kind in ("java", "java-class")
+        for item in found.layers:
+            if java and entry["depth"] >= self.opts.max_depth:
+                self.limit_depth(entry)
+                self.lose(layer_id)
+                break
+            if len(self.layers) >= MAX_LAYER_FILES:
+                self.warnings.append(f"Layer-count or output limit reached inside {name}. Some contents were not saved.")
+                self.lose(layer_id)
+                break
+            parent = above[min(item["level"], len(above) - 1)]
+            path, handed = item.get("path"), item.get("handed")
+            began = found.started.get(path.casefold()) if path else None  # A command of the script starts this file.
+            if item["format"] is None or item["format"] in SOURCE_FORMATS:
+                self.contexts[sha256(item["data"]).hexdigest()] = {**world, "arguments": began["arguments"] if began else []}
+            # The process has worked through code of its own language already, but not through what a command line holds.
+            walked = item["format"] == kind and not java and not handed
+            bundled_library = java and item.get("library")
+            sure = began and not began["may"] or path and path.casefold() in started
+            child = self.visit(item["data"], item["name"], parent, self.layers[parent]["depth"] + 1,
+                               forced=item["format"] or began and began["format"], member_only=walked or bundled_library,
+                               origin=WRITTEN_TO + path if path else item["what"],
+                               run=("started" if sure else "released") if path else
+                               ("released" if item["may"] else "started") if handed else None)
+            if bundled_library and child["status"] == "extracted":
+                child["reason"] = "Bundled Fabric libraries saved together"
+            if began:
+                child.setdefault("launches", [{"method": "command", "path": path, "command": began["command"], "cwd": "",
+                                               "run": None if began["may"] else "started"}])
+            if walked:
+                del above[item["level"] + 1:]
+                above.append(child["id"])
+                if "code_result" not in report and "path" in child:
+                    report["code_result"] = {key: child[key] for key in ("path", "size", "sha256")}
+        if outer:
+            self.warnings += report.pop("warnings")
+            self.source = report
+            return
+        report = {"format": kind, "input": {key: entry[key] for key in ("name", "size", "sha256")}, "status": entry["status"], **report}
+        if (report.get("code_result") or {}).get("path", "").startswith("layers/"):
+            del report["code_result"]
+        write_report(folder, report, score_layers=self.subtree(entry), score_root=self.stage)
+        self.output_left -= sum((folder / item).stat().st_size for item in REPORT_FILES)
+        self.files_left -= len(REPORT_FILES)
+        entry["pe_report"] = f"scripts/{layer_id:04d}/report.json"
+
     def archive_children(self, outputs, parent, depth, kind, lost):
         """Collect siblings before starting programs, and defer deeper archives until siblings have their slots."""
         budget = unpack_wrappers.MemberBudget(min(self.remaining, self.output_left),
@@ -2116,6 +2285,7 @@ class LayerWalker:
         self.passed_over = budget.passed_over
         full = bool(budget.limit)
         disk = {path.casefold(): Start.archive_file(path, blob) for _, blob, (_, path) in budget.kept if path}
+        runtimes = runtime_entries(disk)
         # Give programs first claim on layers, and reserve siblings' layers before opening their contents.
         budget.kept.sort(key=lambda member: not member[0])
         for programs, siblings in groupby(budget.kept, key=lambda member: member[0]):
@@ -2128,7 +2298,11 @@ class LayerWalker:
                     full = True
                     continue
                 member_only = kind == "dotnet-bundle" and not (self.opts.recursive and managed_entry(blob))
+                member_only = member_only or runtime_file(name, blob)
                 start = Start.archive_member(blob, path, disk) if self.opts.recursive and programs and not member_only else None
+                if not start and not member_only and runtimes and unpack_source.ENDINGS.get(ntpath.splitext(path)[1].lower()) in (
+                        "python", "python-bytecode"):
+                    start = Start.archive_member(blob, path, runtimes)
                 self.visit(blob, name, parent, depth, member_only=member_only, start=start, pending=pending)
             for child in pending:
                 self.open_child_layer(*child)
@@ -2147,7 +2321,9 @@ class LayerWalker:
         """
         layer_id = len(self.layers)
         digest = sha256(data).hexdigest()
-        kind = forced or identify(data, self.opts)
+        kind = forced or identify(data, self.opts, name, outer=parent is None)
+        runtime = runtime_file(name, data)
+        member_only = member_only or runtime
         entry = {
             "id": layer_id, "parent": parent, "depth": depth, "name": name,
             "format": kind, "size": len(data), "sha256": digest, "status": "inspected",
@@ -2173,7 +2349,7 @@ class LayerWalker:
                 entry["launches"] = launches
         if start and start.launch.uncertain and run not in ("started", "scheduled"):
             entry["launch_uncertain"] = True
-        if data.startswith(b"MZ") and kind != "tar":  # A TAR begins with the name of its first file.
+        if data.startswith(b"MZ") and kind != "tar" and not runtime:  # A TAR begins with the name of its first file.
             entry["executable"] = True
             if kind in ("pe", "upx") and is_dll(data):
                 entry["dll"] = True
@@ -2185,12 +2361,16 @@ class LayerWalker:
             entry.update(status="partial", retained=False, reason=LAYER_LIMIT)
             return entry
         # A program can do something else when it gets other arguments or finds other files.
-        states = [way.state() for way in (start, *start.others)] if start and (start.launch.run or start.in_archive) else [None]
+        python = kind in ("python", "python-bytecode")
+        if python:
+            states = [tuple(sorted(runtime_entries(start.disk))) if start else ()]
+        else:
+            states = [way.state() for way in (start, *start.others)] if start and (start.launch.run or start.in_archive) else [None]
         analyzed = self.starts.setdefault(digest, {}).setdefault(kind, {})
         reused = next((analyzed[state] for state in states if state in analyzed), None)
         program = not member_only and kind in ("pe", "upx")
         start_limit = program and len(analyzed) >= MAX_STARTS
-        use_prior = not program or start_limit
+        use_prior = not (program or python) or start_limit
         if use_prior or states == [None]:
             reused = reused or next(iter(analyzed.values()), None)
         if reused is None and member_only and prior is not None and prior["format"] == kind:
@@ -2227,6 +2407,8 @@ class LayerWalker:
             # A framework bundle can contain hundreds of libraries. Preserve each
             # member as data without dispatching a separate analysis for every DLL.
             entry["status"] = "extracted"
+            if runtime:
+                entry["reason"] = "Native PyArmor runtime file kept as data."
             return entry
         if pending is not None:
             pending.append((entry, data, name, forced, start))
@@ -2250,6 +2432,9 @@ class LayerWalker:
         if kind == "pe":
             self.analyze_pe(entry, data, name, start)
             return
+        if kind in SOURCE_FORMATS:
+            self.analyze_source(entry, data, name, start)
+            return
 
         limit = max(0, min(self.remaining, self.output_left, MAX_MEMBER))
         automatic = None
@@ -2265,6 +2450,8 @@ class LayerWalker:
             if kind == "unknown" and limit < MAX_MEMBER and (auto_hex(data, MAX_MEMBER) or auto_base64(data, MAX_MEMBER)):
                 entry.update(status="partial", reason="Depth or decoded-byte limit reached")
                 self.lose(layer_id)
+            elif kind == "unknown" and str(entry.get("origin", "")).startswith(WRITTEN_TO) and plain_text(data):
+                entry.update(status="extracted", reason="A text file that is not a program")
             elif kind == "unknown":
                 entry.update(status="unsupported", reason="No supported format signature")
             return
@@ -2581,7 +2768,7 @@ class LayerWalker:
             status = "partial"
         result = {
             "format": main["format"], "input": {key: main[key] for key in ("name", "size", "sha256")},
-            "status": status, "layers": self.layers, "warnings": self.warnings,
+            "status": status, **self.source, "layers": self.layers, "warnings": self.warnings,
         }
         if main["format"] in {"upx", "gzexe", "dotnet-bundle"}:
             files = [item for item in self.layers if item["parent"] == 0 and "path" in item]
@@ -2605,12 +2792,16 @@ def failure(exc):
     return f"Peelback failed on this file ({type(exc).__name__}: {str(exc)[:200]})"
 
 
-def analyze(data, path, kind, forced, opts, stage, password, *, used=0):
+def analyze(data, path, kind, forced, opts, stage, password, *, used=0, runtime_disk=None):
     """Unpack one input and everything inside it. A PE keeps its own report at the top of the output."""
     walker = LayerWalker(stage, opts, password)
     walker.output_left = max(0, walker.output_left - used)
+    if runtime_file(path.name, data):
+        walker.visit(data, path.name, forced=forced, member_only=True)
+        return walker.report()
     if kind != "pe":
-        walker.visit(data, path.name, forced=forced)
+        start = Start.first(data, path.name, runtime_disk) if runtime_disk and kind in ("python", "python-bytecode") else None
+        walker.visit(data, path.name, forced=forced, start=start)
         if walker.layers[0]["format"] != "pe":
             report = walker.report()
             if valid_pe(data):
@@ -2793,14 +2984,28 @@ def address(value):
     return number
 
 
-def write_report(stage, report):
+def write_report(stage, report, *, score_layers=None, score_root=None):
     # The reports of what is inside come first, so this one can say what they hold.
+    children = {}
     for record, key in unpack_integrity.child_reports(report):
-        record[key + "_sha256"] = unpack_integrity.file_digest(stage / record[key])
+        path = record[key]
+        data = (stage / path).read_bytes()
+        record[key + "_sha256"] = sha256(data).hexdigest()
+        children[path] = record["name"], json.loads(data)
     unpack_integrity.assess_report(stage.resolve(), report)
+    layers = report.get("layers", ()) if score_layers is None else score_layers
+    child_paths = children if score_layers is None else {
+        layer["pe_report"]: (layer["name"], json.loads((score_root / layer["pe_report"]).read_bytes()))
+        for layer in score_layers[1:] if layer.get("pe_report")}
+    script_children = ((layer, child_paths[layer["pe_report"]][1]) for layer in layers
+                       if report.get("format") in SOURCE_FORMATS and layer.get("parent") == layers[0]["id"]
+                       and layer.get("pe_report") in child_paths and layer.get("format") in SOURCE_FORMATS
+                       and (layer.get("run") in ("started", "released") or layer.get("origin", "").startswith(
+                           ("PowerShell command that the script starts", "JScript of the program", "command that the program runs",
+                            "code that the program makes", "the same file, read as another language"))))
+    report["score"] = unpack_score.score_report(report, child_paths.values(), score_layers, script_children=script_children)
     # The reports of programs further inside are written already. summary.md gives their warnings too.
-    summary = unpack_triage.render_summary_markdown(
-        report, lambda path: json.loads((stage / path).read_text(encoding="utf-8")))
+    summary = unpack_triage.render_summary_markdown(report, lambda path: children[path][1])
     for name, text in zip(REPORT_FILES, (json.dumps(report, indent=2) + "\n", summary)):
         (stage / name).write_text(text, encoding="utf-8", errors="backslashreplace")
 
@@ -2846,7 +3051,7 @@ def main():
     parser.add_argument("--xor-key", action="append", type=byte_key, default=[],
                         help="additional single-byte XOR key to check for embedded PE files")
     parser.add_argument("--decode-xor", type=byte_key, help="apply a known single-byte XOR key to the input")
-    parser.add_argument("--format", choices=INPUT_FORMATS, default="auto",
+    parser.add_argument("--format", choices=(*INPUT_FORMATS, *sorted(SOURCE_FORMATS)), default="auto",
                         help="override the outer format when signature detection is insufficient")
     parser.add_argument("--max-depth", type=int, default=6, help="maximum nested decoding depth")
     parser.add_argument("--upx", type=Path, help="path to the trusted UPX executable")
@@ -3004,6 +3209,20 @@ def main():
             if len(files) > MAX_BATCH_FILES:
                 batch_warnings.append(f"Batch input limit reached ({MAX_BATCH_FILES} files)")
                 files = files[:MAX_BATCH_FILES]
+            runtime_disk = {}
+            for candidate in files:
+                path = Start.archive_path(candidate.relative_to(opts.input).as_posix())
+                if not runtime_name(path):
+                    continue
+                try:
+                    with candidate.open("rb") as stream:
+                        signature = stream.read(4)
+                        if os.fstat(stream.fileno()).st_size > MAX_INPUT:
+                            continue
+                except OSError:
+                    continue  # The file gets its own report below.
+                if runtime_file(path, signature):
+                    runtime_disk[path.casefold()] = Start.archive_file(path, signature)
             if replay is not None:
                 saved = replay.get("inputs")
                 if not isinstance(saved, list) or any(not isinstance(item, dict) or not item.get("sha256") for item in saved):
@@ -3032,8 +3251,8 @@ def main():
                     try:
                         blob = read_input(item_path)
                         identity["sha256"] = sha256(blob).hexdigest()
-                        item_kind = forced or identify(blob, opts)
-                        sub_rep = analyze(blob, item_path, item_kind, forced, opts, sub_dir, password, used=used)
+                        item_kind = forced or identify(blob, opts, item_path.name, outer=True)
+                        sub_rep = analyze(blob, item_path, item_kind, forced, opts, sub_dir, password, used=used, runtime_disk=runtime_disk)
                     except Exception as exc:  # One file of a folder must not cost the reports of the others.
                         sub_rep = {
                             "format": "error", "input": {"name": rel_name, "size": 0, "sha256": ""},
@@ -3071,7 +3290,7 @@ def main():
             data = read_input(opts.input)
             inputs = [{"name": opts.input.name, "sha256": sha256(data).hexdigest()}]
             unpack_session.check_inputs(replay, "single", inputs)
-            kind = forced or identify(data, opts)
+            kind = forced or identify(data, opts, opts.input.name, outer=True)
             if opts.dump and kind != "pe":
                 raise FormatError("--dump applies to a Windows PE input")
             if opts.backend and kind != "pe":
@@ -3093,12 +3312,18 @@ def main():
             print(output / extracted.get("path", "layers"))
         if extracted.get("reason"):
             print(extracted["reason"], file=sys.stderr)
-    elif report.get("format") == "batch":
+    elif report.get("format") == "batch" and "items" in report:
         print(f"{report['status']}: {report['total_files']} files processed")
     elif report["status"] == "invalid":
         print(f"Damaged executable: {report['error']}", file=sys.stderr)
     elif report["status"] == "failed":
         print(report["error"], file=sys.stderr)
+    elif report["format"] in SOURCE_FORMATS:
+        inside = len(report["layers"]) - 1
+        print(f"{report['status']}: {report['about']['kind']}, {len(report['actions'])} actions, "
+              f"{inside} piece{'s' if inside != 1 else ''} of code or files inside")
+        if report.get("code_result"):
+            print(output / report["code_result"]["path"])
     elif report["format"] != "pe":
         print(f"{report['status']}: {len(report['layers'])} layers identified")
     else:

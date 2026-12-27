@@ -185,6 +185,23 @@ static void queries(void)
     value = 0x55;
     status = process((HANDLE)-1, 0x1E, &value, sizeof(value), NULL);
     check("ProcessDebugObject", status != (LONG)0xC0000353 || value, (DWORD)status);
+    /* Windows tests both places before it answers. If one is no good, the buffer keeps what it had. */
+    ULONG *nowhere = (ULONG *)1;
+    for (ULONG kind = 7; kind <= 0x1F; kind += kind == 7 ? 0x17 : 1) {
+        ULONG size = kind == 0x1F ? 4 : sizeof(value);
+        value = 0x5A5A;
+        status = process((HANDLE)-1, kind, &value, size, nowhere);
+        check("debug question, no place for the length", status != (LONG)0xC0000005 || value != 0x5A5A, (DWORD)status);
+        status = process((HANDLE)-1, kind, &value, 0, nowhere);
+        check("debug question, no room and no place", status != (LONG)0xC0000005 || value != 0x5A5A, (DWORD)status);
+        status = process((HANDLE)-1, kind, (BYTE *)&value + 1, size, NULL);
+        check("debug question, odd address", status != (LONG)0x80000002 || value != 0x5A5A, (DWORD)status);
+    }
+    value = 0x5A5A;
+    status = ((four_t)ntdll("NtQuerySystemInformation"))(0x23, &value, 2, nowhere);
+    check("system question, no place for the length", status != (LONG)0xC0000005 || value != 0x5A5A, (DWORD)status);
+    status = ((query_t)ntdll("NtQueryInformationThread"))((HANDLE)-2, 0x11, &value, 1, nowhere);
+    check("thread question, no place for the length", status != (LONG)0xC0000005 || value != 0x5A5A, (DWORD)status);
     HMODULE wudf = LoadLibraryA("wudfplatform.dll");
     const char *wudfs[] = {"WudfIsAnyDebuggerPresent", "WudfIsKernelDebuggerPresent", "WudfIsUserDebuggerPresent"};
     for (int i = 0; i < 3; i++) {

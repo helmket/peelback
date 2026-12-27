@@ -1062,7 +1062,7 @@ def conditional_compilation(text):
     """JScript in WSH runs what /*@cc_on @*/ comments hold."""
     if "@cc_on" not in text and "/*@" not in text:
         return text
-    text = re.sub(r"/\*@(?:cc_on\b)?|@\*/|//@cc_on\b|@cc_on\b", " ", text)
+    text = re.sub(r"/\*(?=@(?:if|elif|else|end|set)\b)|/\*@(?:cc_on\b)?|@\*/|//@cc_on\b|@cc_on\b", " ", text)
     # @if (@_jscript) is true here; its @else branch is not.
     text = re.sub(r"@if\s*\(\s*@_(?:jscript(?:_version\s*>=?\s*[\d.]+)?|win32|win64|x86)\s*\)", " ", text)
     text = between(text, re.compile(r"@else\b"), re.compile(r"@end\b"), lambda _: " ")

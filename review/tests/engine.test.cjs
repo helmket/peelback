@@ -684,6 +684,17 @@ test('contents behind a password, unread file types and failed batch files are n
   }
 });
 
+test('every script language counts as code, and a run over a folder does not', () => {
+  for (const format of ['batch','powershell','vbscript','shell']) {
+    assert.ok(engine.isCode(format) && engine.isCommands(format));
+    const said = engine.describeResult({format,status:'inspected',input:{},about:{kind:'batch file',text:[]},layers:[{id:0,parent:null,format}]},
+      {checks:[]});
+    assert.equal(said.heading,'No hidden code');
+  }
+  assert.ok(engine.isCode('java-class') && !engine.isCommands('python'));
+  assert.equal(engine.describeResult({format:'batch',input:{},items:[]},{checks:[]}).heading,'Batch results');
+});
+
 test('a file goes to the server under a name that it takes', () => {
   for (const [name,sent] of [['a b.exe','a b.exe'],['what?*.exe','what__.exe'],['a\\b/c','a_b_c'],['NUL.txt','_NUL.txt'],['com1','_com1'],
     ['end. .','end'],['..','file'],['\u00e9'.repeat(200) + '.dll','\u00e9'.repeat(118) + '.dll'],['x'.repeat(300),'x'.repeat(240)]]) {
@@ -805,4 +816,89 @@ test('a JSON file that does not parse is still checked by its hash', async () =>
   const doc = {format:'zip',input:{},layers:[{path:'layers/tsconfig.json',size:file.size,sha256:await engine.sha256(file)}]};
   const rows = new Map([['run/layers/tsconfig.json',await engine.inspect(file,'tsconfig.json')]]);
   assert.equal((await engine.assess({doc,path:'run/report.json'},rows)).checks[0].state,'Match');
+});
+
+// A run on a script, checked the way the page checks it.
+async function scriptRun(doc, files = {'readable.py':'print(1)'}) {
+  const rows = new Map();
+  for (const [name,content] of Object.entries(files)) rows.set('run/' + name,await engine.inspect(new Blob([content]),'run/' + name));
+  const row = {path:'run/report.json',doc:{format:'python',input:{name:'tool.py'},about:{kind:'Python program'},...doc}};
+  rows.set(row.path,row);
+  const item = await engine.assess(row,rows);
+  return {rows,row,item,shown:engine.describeResult(row.doc,item)};
+}
+const fileAt = async (path, content) => ({path,size:content.length,sha256:await engine.sha256(new Blob([content]))});
+
+test('a script with nothing hidden is described without packer words', async () => {
+  const {item,shown} = await scriptRun({status:'inspected'},{});
+  assert.equal(shown.heading,'No hidden code');
+  assert.match(shown.messages.join(' '),/read this Python program and found no code hidden in it/);
+  assert.doesNotMatch(shown.messages.join(' '),/pack/i);
+  assert.equal(item.status,'Inspected');
+});
+
+test('hidden code is counted, and the readable code is offered only when it matches', async () => {
+  const doc = {status:'decoded',code_result:await fileAt('readable.py','print(1)'),layers:[
+    {id:0,parent:null,format:'python'},{id:1,parent:0,format:'python',status:'extracted'},
+    {id:2,parent:1,format:'python',status:'extracted'},{id:3,parent:2,format:'python',status:'duplicate'}]};
+  const {shown,item} = await scriptRun(doc);
+  assert.equal(shown.heading,'Hidden code opened');
+  assert.match(shown.messages[0],/opened 2 pieces of hidden code/);
+  assert.equal(shown.readable,'readable.py');
+  assert.equal(item.checks.find(c => c.kind === 'Readable code').state,'Match');
+  const changed = await scriptRun(doc,{'readable.py':'print(2)'});
+  assert.equal(changed.shown.readable,null);
+  assert.match(changed.shown.messages.join(' '),/Some file checks failed/);
+  assert.deepEqual(engine.layerRows(doc,item.checks).map(row => row.state),
+    ['Read with the code around it','Read with the code around it','Same as an earlier layer']);
+  doc.layers.push({id:4,parent:2,depth:3,format:'pe',run:'started'});
+  assert.equal(engine.layerRows(doc,item.checks).at(-1).origin,'started by the code');
+});
+
+test('code that was not read says why', async () => {
+  const stopped = await scriptRun({status:'partial',layers:[{id:0,parent:null,format:'python',reason:'The time limit was reached'}]},{});
+  assert.equal(stopped.shown.heading,'Code could not be read');
+  assert.equal(stopped.shown.messages[0],'The time limit was reached.');
+  const some = await scriptRun({status:'partial',warnings:['tool.py: Some of the code inside was left out'],
+    code_result:await fileAt('readable.py','print(1)')});
+  assert.equal(some.shown.heading,'Code not fully read');
+  assert.equal(some.shown.messages[0],'tool.py: Some of the code inside was left out.');
+});
+
+test('a program found inside a script comes with the readable code', async () => {
+  const program = await fileAt('rebuilt.exe','MZ');
+  const {shown} = await scriptRun({status:'decoded',code_result:await fileAt('readable.py','print(1)'),
+    final_result:{layer:1,status:'decoded',...program},layers:[{id:0,parent:null,format:'python'},
+      {id:1,parent:0,depth:1,format:'pe',name:'a.exe',run:'started',unpacked:true}]},{'readable.py':'print(1)','rebuilt.exe':'MZ'});
+  assert.equal(shown.heading,'Program found inside');
+  assert.match(shown.messages[0],/carries a Windows program, and Peelback saved it\. The code starts it\. The program was packed/);
+  assert.deepEqual([shown.verifiedPath,shown.saveLabel,shown.readable],['rebuilt.exe','Save unpacked program','readable.py']);
+});
+
+test('scripts in an archive have their own words, lists and reports', async () => {
+  const doc = {format:'zip',input:{name:'a.zip'},layers:[{id:0,parent:null},
+    {id:1,parent:0,depth:1,format:'python',name:'run.py',status:'inspected',pe_report:'scripts/0001/report.json'},
+    {id:2,parent:0,depth:1,format:'javascript',name:'a.js',status:'decoded'},
+    {id:3,parent:0,depth:1,format:'python',name:'lib.py',status:'extracted',reason:'Part of a library'},
+    {id:4,parent:0,depth:1,format:'python',name:'slow.py',status:'partial'}]};
+  assert.deepEqual(engine.layerRows(doc).map(row => row.state),
+    ['Nothing hidden','Hidden code opened','Saved, not analyzed','Not fully read']);
+  const inner = {path:'scripts/0001/report.json',doc:{format:'python',input:{name:'run.py'},
+    actions:[{what:'May send data to',detail:'https://example.invalid'}]}};
+  const rows = new Map([['run/' + inner.path,{...inner,path:'run/' + inner.path,sha256:'0'.repeat(64)}]]);
+  assert.deepEqual(engine.actionLists({path:'run/report.json',doc},rows),
+    [{name:'run.py',groups:[['May send data to',['https://example.invalid']]],code:true}]);
+  assert.ok(engine.workingFile('run/scripts/0001/readable.py') && engine.workingFile('run/scripts/0001/report.json'));
+  assert.ok(!engine.workingFile('run/readable.py'));
+});
+
+test('a score is shown only when it is complete', () => {
+  const score = {value:72,level:'very-high',text:'It sends data away.',
+    reasons:[{points:40,what:'Sends data',detail:'https://example.invalid'}]};
+  assert.equal(engine.suspicion({score}).level,'very high');
+  assert.equal(engine.suspicion({score:{...score,value:0,reasons:[],limit:'The program is still packed.'}}).limit,
+    'The program is still packed.');
+  for (const broken of [undefined,null,'72',{...score,value:101},{...score,value:-1},{...score,value:1.5},{...score,level:'extreme'},
+    {...score,level:'toString'},{...score,text:''},{...score,reasons:null},{...score,reasons:[{points:'4',what:'a',detail:''}]},
+    {...score,reasons:[{points:4,what:'a'}]},{...score,limit:3}]) assert.equal(engine.suspicion({score:broken}),null);
 });

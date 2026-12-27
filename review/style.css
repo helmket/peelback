@@ -20,7 +20,7 @@ header { background:white; border-bottom:1px solid var(--border) }
 .bar,.line { justify-content:space-between; gap:16px }
 .bar { padding-block:12px }
 .brand { font-size:17px; font-weight:650; letter-spacing:-.5px }
-button,select,input {
+button,select,input,textarea {
   max-width:100%; min-height:44px; padding:8px 16px;
   font:inherit; font-size:14px; color:inherit; background:var(--paper);
   border:1px solid #979ca5; border-radius:4px;
@@ -48,6 +48,14 @@ p,small,label { color:var(--muted) }
 .drop p { font-size:16px; margin:12px 0 28px; max-width:50ch; text-wrap:pretty }
 .drop .actions { gap:12px }
 .unpack { margin-top:8px }
+#paste { margin-top:16px; padding:32px clamp(32px,5vw,64px); background:var(--paper); border:1px solid var(--border); border-radius:4px }
+#paste label { margin-top:16px }
+#code { display:block; width:100%; min-height:160px; margin-top:4px; padding:12px; resize:vertical; font:14px/1.6 var(--mono); tab-size:4 }
+#code[aria-invalid="true"] { border-color:#a72e2a }
+#codeError { margin-top:8px; color:#a72e2a; font-weight:600 }
+#paste .line { align-items:flex-end; margin-top:16px }
+#paste .line label { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:0 }
+#paste select { width:auto; margin:0 }
 .output { margin-block:16px }
 #recent { margin-top:32px }
 #sessions { list-style:none; padding:0; margin:16px 0 }
@@ -106,6 +114,8 @@ li { margin-block:4px }
   button { padding-inline:12px }
   #welcome { margin:0 auto }
   .drop { padding:32px 24px }
+  #paste { padding:24px }
+  #code { font-size:16px }
   h1 { font-size:clamp(24px,5.8vw,30px); letter-spacing:-.75px }
   .drop p { font-size:15px; margin:12px 0 24px }
   .drop .actions { gap:8px }
@@ -122,6 +132,9 @@ li { margin-block:4px }
 @media(max-width:400px) {
   .wrap { width:calc(100% - 32px) }
   .drop { padding:28px 20px }
+  #paste { padding:20px }
+  #paste .line button { flex:1 1 100% }
+  .reasons li { grid-template-columns:1fr; gap:4px }
   .drop .actions button { flex:auto }
   .title .actions { width:100% }
   .title button { flex:auto; padding-inline:8px }
@@ -175,6 +188,16 @@ li { margin-block:4px }
 .facts dd { margin:0; grid-column:2; overflow-wrap:anywhere }
 .facts .printed { font:13px/1.6 var(--mono); white-space:pre-wrap; max-height:240px; overflow:auto }
 .panel > p { max-width:72ch }
+.score { font-size:16px }
+.score strong { font-size:26px; line-height:1.25; color:var(--ink); font-variant-numeric:tabular-nums }
+.scale { max-width:480px; height:12px; margin-block:8px 16px; border:1px solid #7d838d; border-radius:2px; background:var(--paper) }
+.scale span { display:block; height:100%; background:var(--ink) }
+.reasons { list-style:none; max-width:72ch; margin:16px 0; padding:0 }
+.reasons li { display:grid; grid-template-columns:80px minmax(0,1fr); align-items:baseline; gap:16px;
+  margin:0; padding-block:12px; border-top:1px solid var(--border) }
+.reasons .points { font-size:14px; font-variant-numeric:tabular-nums }
+.reasons strong { display:block; font-weight:600 }
+.reasons .detail { display:block; color:var(--muted); font-size:14px; white-space:pre-wrap }
 .abilities { margin-block:16px }
 .ability { margin:0; border-top:1px solid var(--border) }
 .ability > summary {

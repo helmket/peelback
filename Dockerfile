@@ -54,6 +54,14 @@ PY
 fi
 SH
 
+# The JavaScript engine that unpack_javascript.py starts. jsrun.c is Peelback's own, the engine is QuickJS-ng.
+FROM ${BASE} AS jsrun
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev
+COPY tools/jsrun/build.py tools/jsrun/jsrun.c /src/
+RUN python /src/build.py /build \
+    && install -D -s /build/jsrun /out/opt/peelback/tools/jsrun/jsrun \
+    && install -D -m 0644 /build/LICENSE /out/usr/share/licenses/quickjs-ng/LICENSE
+
 # Mergen and the sogen emulator need LLVM 18, which Debian bookworm does not carry.
 FROM ${BASE} AS llvm
 RUN python - <<'PY'
@@ -234,6 +242,7 @@ with tarfile.open(fileobj=io.BytesIO(data)) as archive:
     license.joinpath('COPYING').write_bytes(archive.extractfile(f'{package}/COPYING').read())
 PY
 COPY --from=ilspy /out/ /
+COPY --from=jsrun /out/ /
 COPY --from=mergen /out/ /
 COPY --from=novmp /out/ /
 COPY --from=vmpunpack /out/ /

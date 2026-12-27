@@ -39,6 +39,7 @@ MAX_LOOP_EXITS = 12  # Possible early exits kept for one loop.
 MAX_WARPS = 3
 MAX_STARTS = 256  # Commands of one script.
 MAX_MATCHING = 3  # Seconds for all regular expressions of one script.
+SAME_AGAIN = {"replace", "trim", "ltrim", "rtrim", "ucase", "lcase", "cstr"}  # Twice gives what once gave, or nearly.
 START_METHODS = {"run", "exec", "shellexecute", "create"}
 CLASSES = {
     "wscript.shell": "wsh", "shell.application": "shellapp", "scripting.filesystemobject": "fso", "adodb.stream": "adodb",
@@ -379,6 +380,15 @@ class Runner:
                 names[:] = value
                 continue
             value = values[0] if all(same(values[0], other) for other in values[1:]) else UNKNOWN
+            if value is UNKNOWN:  # The answer of a server, or nothing: what is used later is the answer.
+                answers = [other for other in values if hasattr(other, "url") or isinstance(other, Obj) and other.kind == "exec"]
+                if answers and all(other in answers or other in (None, NULL, UNKNOWN, "", MISSING) for other in values):
+                    value = answers[0]
+                # A long text on one way and a word on the other: the text is what the script carries, the word is a decoy.
+                long = {other for other in values if type(other) is str and len(other) >= 200}
+                if len(long) == 1 and all(other in long or other is UNKNOWN or other is MISSING or other is None
+                                          or isinstance(other, str) and len(other) < 40 for other in values):
+                    value = long.pop()
             if value is MISSING:
                 continue
             if old is MISSING:
@@ -635,8 +645,10 @@ class Runner:
             yield from self.either(scope, self.body(statements, scope), iter(()))
             return
         started = self.left
-        if not statements and all(type(bound) is int for bound in (value, end, stride)) and stride:
-            value += max(0, (end - value) // stride + 1) * stride
+        if all(type(bound) is int for bound in (value, end, stride)) and stride:
+            turns = max(0, (end - value) // stride + 1)
+            if not statements or turns > 10_000 and (yield from self.tally(statements, name, turns, scope)):
+                value += turns * stride
         while value <= end if stride >= 0 else value >= end:
             self.step()
             self.assign_name(name, value, scope)
@@ -647,6 +659,36 @@ class Runner:
                 return
             value = whole(current + stride)
         self.assign_name(name, value, scope)
+
+    def tally(self, statements, counter, turns, scope):
+        """Take all turns of a long loop at once that only counts: v = v + 2. False when it does anything else.
+
+        Junk that gives the same every turn, such as a = Replace(a, "x", "y") or a = "text", is run once.
+        """
+        sums, once = [], []
+        for statement in statements:
+            value = statement[2]
+            if statement[0] != "expr" or value[0] != "assign" or value[2] != "=" or value[1][0] != "name":
+                return False
+            target, made = value[1], value[3]
+            if made[0] == "lit" or made[0] == "call" and made[1][0] == "name" and made[1][1] in SAME_AGAIN and all(
+                    part == target or part[0] == "lit" for part in made[2]):
+                once.append(statement)
+                continue
+            if made[0] != "chain" or made[1] != target or target[1] == counter or len(made[2]) != 1 or made[2][0][0] not in "+-":
+                return False
+            sign, by = made[2][0]
+            before = self.lookup(target[1], scope) if self.find(target[1], scope) else None  # Unset is zero.
+            if by[0] != "lit" or type(by[1]) is not int or before is not None and type(before) is not int:
+                return False
+            sums.append((target[1], (before or 0) + (turns * by[1] if sign == "+" else -turns * by[1])))
+        if not sums:
+            return False
+        for statement in once:
+            yield from self.execute(statement, scope)
+        for name, total in sums:
+            self.assign_name(name, total, scope)
+        return True
 
     def each(self, node, scope):
         _, _, target, collection, statements, keys = node
@@ -822,8 +864,12 @@ class Runner:
         if kind == "cond":
             test = self.truth((yield from self.value(node[1], scope)), scope.vbs)
             if test is None:
-                yield from self.either(scope, self.value(node[2], scope), self.value(node[3], scope))
-                return UNKNOWN
+                values = []
+
+                def way(part):
+                    values.append((yield from self.value(part, scope)))
+                yield from self.either(scope, way(node[2]), way(node[3]))
+                return next((value for value in values if hasattr(value, "url")), UNKNOWN)  # A server's answer, or else.
             return (yield from self.value(node[2] if test else node[3], scope))
         if kind == "seq":
             yield from self.value(node[1], scope)
@@ -1215,6 +1261,9 @@ class Runner:
             if isinstance(target, Builtin):
                 values = yield from self.arguments(nodes, scope)
                 return (yield from self.method(target.owner, target.name, values, scope))
+            me = self.lookup("me", scope) if scope.vbs else None
+            if isinstance(me, Obj) and me.kind == "instance" and name in me.props["methods"]:  # A method of its own class.
+                return (yield from self.call(me.props["methods"][name], nodes, scope, me))
             function = self.function_named(name, scope.vbs)
             if function:
                 return (yield from self.call(function, nodes, scope))

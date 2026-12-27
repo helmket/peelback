@@ -37,6 +37,7 @@ function serve() {
     await page.goto(pathToFileURL(path.resolve(__dirname,'../index.html')).href);
     await page.getByText('Start Peelback with Docker').waitFor();
     assert.ok(await page.locator('header .actions').isHidden());
+    assert.ok(await page.locator('#paste').isHidden());
     await page.goto(origin + '/');
     assert.equal(await page.title(),'Peelback');
     const hash = bytes => require('node:crypto').createHash('sha256').update(bytes).digest('hex');
@@ -413,8 +414,104 @@ function serve() {
     }),'none');
     await page.click('#cancel');
     await page.getByText('Cancelled. Previous results retained.').waitFor();
+    await page.unroute('**/api/unpack');
+    await page.setViewportSize({width:1280,height:820});
+    await page.click('#reset');
+    // Pasted code is checked at once, and an empty or oversized box says so beside it.
+    const sent = [];
+    const source = 'print(1)\n';
+    const readable = about('readable.py',Buffer.from(source));
+    const score = {value:72,level:'high',text:'This code sends data away.',limit:'Some of the code is still hidden.',
+      reasons:[{points:40,what:'Sends data',detail:'https://example.invalid/hook'},{points:1,what:'Hides code',detail:''}]};
+    let scored = score;
+    await page.route('**/api/unpack',route => {
+      const request = route.request(), body = request.postDataBuffer();
+      sent.push([request.headers()['x-peelback-file'],body.toString()]);
+      route.fulfill({contentType:'application/zip',body:zip([['report.json',Buffer.from(JSON.stringify({format:'python',
+        input:{name:request.headers()['x-peelback-file'],sha256:hash(body)},status:'decoded',score:scored,code_result:readable,
+        about:{kind:'Python program',text:['This is a Python program.']},
+        actions:[{what:'May send data to',detail:'https://example.invalid/hook'}],
+        capabilities:[{area:'Network',count:1,abilities:[{can:'send web requests'}],functions:['requests.post']}],
+        layers:[{id:0,parent:null,format:'python'},{id:1,parent:0,depth:1,format:'python',name:'code.py',status:'extracted',
+          origin:'code that the program makes and runs',path:'layers/0001-code.py',size:source.length,sha256:readable.sha256}]}))],
+        ['readable.py',Buffer.from(source)],['layers/0001-code.py',Buffer.from(source)]])});
+    });
+    const check = page.getByRole('button',{name:'Check this code'});
+    await check.click();
+    await page.getByRole('alert').filter({hasText:'Paste some code first.'}).waitFor();
+    assert.ok(await page.locator('#code').evaluate(box => document.activeElement === box && box.getAttribute('aria-invalid') === 'true'));
+    await page.locator('#code').evaluate(box => { box.value = 'x'.repeat(4 * 1024 * 1024 + 1); });
+    await check.click();
+    await page.getByRole('alert').filter({hasText:'more than 4 MiB'}).waitFor();
+    assert.equal(sent.length,0);
+    // By keyboard: the box, the language, the button.
+    await page.locator('#code').fill(source);
+    assert.ok(await page.locator('#codeError').isHidden());
+    await page.keyboard.press('Tab');
+    assert.equal(await page.evaluate(() => document.activeElement.id),'language');
+    await page.locator('#language').selectOption('py');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    await page.getByRole('heading',{name:'Hidden code opened'}).waitFor();
+    assert.deepEqual(sent,[['pasted.py',source]]);
+    await page.getByText('Peelback opened 1 piece of hidden code.').waitFor();
+    assert.deepEqual(await page.locator('#view .panel h2').evaluateAll(all => all.slice(0,2).map(h => h.textContent)),
+      ['Hidden code opened','How suspicious this looks']);
+    assert.equal(await page.locator('.score').innerText(),'72 of 100, high suspicion');
+    const filled = () => page.locator('.scale span').evaluate(bar => bar.getBoundingClientRect().width / bar.parentElement.clientWidth);
+    assert.ok(Math.abs(await filled() - .72) < .005);
+    assert.deepEqual(await page.locator('.reasons .points').allTextContents(),['40 points','1 point']);
+    for (const words of ['This code sends data away.','Some of the code is still hidden.','This is an indicator, not a verdict.']) {
+      await page.getByText(words).waitFor();
+    }
+    await page.getByRole('heading',{name:'What the code does'}).waitFor();
+    assert.equal(await page.getByRole('heading',{name:'What it did in the emulator'}).count(),0);
+    await page.getByText('libraries and functions that the code names').waitFor();
+    await page.getByText('Read with the code around it').waitFor();
+    await saves(page.getByRole('button',{name:'Save readable code'}),'pasted.readable.py',Buffer.from(source));
+    await page.getByRole('button',{name:'Preview code'}).click();
+    await page.locator('#previewBody').filter({hasText:'print(1)'}).waitFor();
+    assert.ok(!await page.locator('#previewBody').evaluate(body => body.classList.contains('hex')));
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({width:375,height:844});
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.ok(Math.abs(await filled() - .72) < .005);
+    // A score that is not complete is not shown, and the box fits a narrow screen.
+    await savedLocally();
+    await page.click('#reset');
+    const fits = () => page.evaluate(() => {
+      const box = document.querySelector('#paste').getBoundingClientRect();
+      return document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('#paste :is(textarea,select,button)')]
+        .every(part => {
+          const at = part.getBoundingClientRect();
+          return at.left >= box.left && at.right <= box.right && at.height >= 44;
+        });
+    });
+    assert.ok(await fits());
+    assert.deepEqual(await page.locator('#language option').evaluateAll(all => all.map(o => [o.value,o.textContent])),
+      [['txt','Detect it'],['py','Python'],['js','JavaScript'],['bat','Batch'],['ps1','PowerShell'],['vbs','VBScript'],['sh','Shell']]);
+    if (process.env.REVIEW_SHOTS) {
+      for (const [width,height] of [[1280,820],[375,844]]) {
+        await page.setViewportSize({width,height});
+        await page.locator('#language').selectOption('ps1');
+        await page.screenshot({path:process.env.REVIEW_SHOTS + '/paste-' + width + '.png'});
+        await page.locator('#paste button').scrollIntoViewIfNeeded();
+        await page.screenshot({path:process.env.REVIEW_SHOTS + '/button-' + width + '.png'});
+        console.log(width,await page.evaluate(() => JSON.stringify(['#paste','#language','#code','#intro'].map(id => {
+          const box = document.querySelector(id).getBoundingClientRect();
+          return [id,Math.round(box.left),Math.round(box.right),Math.round(box.height)];
+        }).concat([['scroll',document.documentElement.scrollWidth]]))));
+      }
+    }
+    scored = {value:'72'};
+    await page.locator('#language').selectOption('txt');
+    await page.locator('#code').fill(source);
+    await check.click();
+    await page.getByRole('heading',{name:'Hidden code opened'}).waitFor();
+    assert.equal(sent[1][0],'pasted.txt');
+    assert.equal(await page.getByRole('heading',{name:'How suspicious this looks'}).count(),0);
     assert.deepEqual(errors,[]);
-    console.log('Passed local file, folder, drop, report, comparison, network, session and mobile checks');
+    console.log('Passed local file, folder, drop, report, comparison, network, session, pasted code, score and mobile checks');
   } finally {
     await browser.close();
     server.close();

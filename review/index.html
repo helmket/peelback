@@ -41,6 +41,18 @@
         </div>
       </div>
     </div>
+    <form id="paste" hidden novalidate aria-labelledby="pasteHeading">
+      <h2 id="pasteHeading">Or paste code</h2>
+      <label for="code">Code to check</label>
+      <textarea id="code" rows="8" spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="codeError"></textarea>
+      <p id="codeError" role="alert" hidden></p>
+      <div class="line">
+        <label>Language <select id="language">
+          <option value="txt">Detect it</option><option value="py">Python</option><option value="js">JavaScript</option><option value="bat">Batch</option>
+          <option value="ps1">PowerShell</option><option value="vbs">VBScript</option><option value="sh">Shell</option></select></label>
+        <button class="primary">Check this code</button>
+      </div>
+    </form>
     <section id="recent" hidden aria-labelledby="recentHeading">
       <h2 id="recentHeading">Recent sessions</h2>
       <ul id="sessions"></ul>

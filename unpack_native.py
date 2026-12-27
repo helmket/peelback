@@ -17,7 +17,7 @@ INVALID_CLASS, INVALID_HANDLE, END_OF_FILE = 0xC0000003, 0xC0000008, 0xC0000011
 WRONG_SIZE, ACCESS_DENIED, TOO_SMALL, NOT_FOUND = 0xC0000004, 0xC0000022, 0xC0000023, 0xC0000034
 NOT_SUPPORTED, INVALID_PARAMETER = 0xC00000BB, 0xC000000D
 TYPE_MISMATCH, NAME_EXISTS, NOT_OWNED = 0xC0000024, 0x40000000, 0xC0000046
-HANDLE_NOT_CLOSABLE, MISALIGNED = 0xC0000235, 0x80000002
+HANDLE_NOT_CLOSABLE, MISALIGNED, ACCESS_VIOLATION = 0xC0000235, 0x80000002, 0xC0000005
 FILE_ATTRIBUTE = 0x20
 # FILE_INFORMATION_CLASS
 BASIC, STANDARD, RENAME, DISPOSITION, POSITION, ALLOCATION, END = 4, 5, 10, 13, 14, 19, 20
@@ -58,6 +58,15 @@ class NativeCalls:
 
     api_RtlReAllocateHeap = api_HeapReAlloc
 
+    def _refused(self, buffer, room, returned, alignment=4):
+        """Windows looks at both places before it looks at the question, and writes nothing if one of them is no good."""
+        room &= DWORD
+        if room and buffer % alignment:
+            return MISALIGNED
+        if room and not self._usable(buffer, room, write=True) or returned and not self._usable(returned, 4, write=True):
+            return ACCESS_VIOLATION
+        return 0
+
     def _answer(self, buffer, room, returned, answer, status=0):
         """Give the answer to a question, and its size."""
         if room & DWORD >= len(answer):
@@ -82,6 +91,8 @@ class NativeCalls:
     def nt_QueryInformationProcess(self, a):
         child, kind, buffer = self._child(a[0]), a[1] & DWORD, a[2]
         room, returned = a[3:5]
+        if refused := self._refused(buffer, room, returned):
+            return refused
         if child is None and a[0] != self.CURRENT_PROCESS or self.objects.get(a[0], {}).get("kind") == "process thread":
             return INVALID_HANDLE
         if kind == 0:  # Exit status, PEB, affinity, priority, process and parent.
@@ -92,8 +103,6 @@ class NativeCalls:
         elif kind in (7, 0x1E, 0x1F):
             self._check({7: "ProcessDebugPort", 0x1E: "ProcessDebugObjectHandle", 0x1F: "ProcessDebugFlags"}[kind])
             size = 4 if kind == 0x1F else self.PTR
-            if buffer & 3:
-                return MISALIGNED
             if room & DWORD != size:
                 return WRONG_SIZE
             answer = int(kind == 0x1F).to_bytes(size, "little")
@@ -117,6 +126,8 @@ class NativeCalls:
     def nt_QuerySystemInformation(self, a):
         kind, buffer, room, returned = a[:4]
         kind &= DWORD
+        if refused := self._refused(buffer, room, returned, 1 if kind == 0x23 else 4):
+            return refused
         if kind == 0:  # Timer, page size, memory, granularity, addresses, processors.
             answer = struct.pack("<7I", 0, 156250, 0x1000, 0x3FD5F1, 1, 0x43FFFF, 0x10000).ljust(24 + self.PTR, b"\0")
             answer += self._words(0x10000, self.USER_END - 1, ALL_PROCESSORS) + struct.pack("<B", PROCESSORS).ljust(self.PTR, b"\0")
@@ -289,6 +300,8 @@ class NativeCalls:
         """What kind of object a handle stands for, and how many of them there are."""
         handle, kind, buffer, room, returned = a[:5]
         kind &= DWORD
+        if refused := self._refused(buffer, room, returned):
+            return refused
         if kind not in (0, 2, 3, 4):
             return INVALID_CLASS
         self._check("NtQueryObject")
@@ -365,14 +378,14 @@ class NativeCalls:
 
     def nt_QueryInformationThread(self, a):
         thread, kind = self._thread_of(a[0]), a[1] & DWORD
+        if refused := self._refused(*a[2:5]):
+            return refused
         if thread is None:
             return INVALID_HANDLE
         if kind == 0:  # Exit status, TEB, process and thread, affinity, priorities.
             words = 259, thread["teb"], unpack_win32io.PROCESS_ID, self._thread_id(thread), ALL_PROCESSORS
             answer = struct.pack("<5I2i" if self.PTR == 4 else "<5Q2i", *words, 8, 8)
         elif kind == HIDE_FROM_DEBUGGER:
-            if a[2] & 3:
-                return MISALIGNED
             if a[3] & DWORD != 1:
                 return WRONG_SIZE
             answer = bytes((thread.get("hidden", False),))

@@ -10,6 +10,21 @@ function reviewEngine() {
   const isReport = doc => typeof doc?.format === 'string' && typeof doc.input === 'object' && !!doc.input;
   const isSession = doc => ['peelback-review/1','unpacker-review/1'].includes(doc?.schema);
   const isRun = doc => doc?.schema === 'peelback-session/1' && Array.isArray(doc.inputs);
+  // Formats that are code themselves. Peelback reads them instead of running them in the emulator.
+  // The scripts of these formats are made of commands rather than of calls into libraries.
+  const isCommands = format => ['batch','powershell','vbscript','shell'].includes(format);
+  const isCode = format => isCommands(format) || ['python','python-bytecode','javascript','java','java-class'].includes(format);
+  const levels = {low:'low', some:'some', high:'high', 'very-high':'very high'};
+
+  // How suspicious the program looks, or nothing when the report does not say it in full.
+  function suspicion(doc) {
+    const score = doc?.score;
+    if (!Number.isInteger(score?.value) || score.value < 0 || score.value > 100 || !Object.hasOwn(levels,score.level) ||
+        typeof score.text !== 'string' || !score.text || !(score.limit === undefined || typeof score.limit === 'string') ||
+        !Array.isArray(score.reasons) || !score.reasons.every(reason => Number.isInteger(reason?.points) &&
+          typeof reason.what === 'string' && typeof reason.detail === 'string')) return null;
+    return {value:score.value, level:levels[score.level], text:score.text, reasons:score.reasons, limit:score.limit};
+  }
 
   async function sha256(blob, inspectBytes) {
     if (blob.size > maxBytes) throw Error('Exceeds the 512 MiB hashing limit');
@@ -137,6 +152,7 @@ function reviewEngine() {
     if (report.rebuilt_pe) add('Rebuilt file', report.rebuilt_pe);
     if (report.final_result) add('Innermost program', report.final_result);
     if (report.analysis_image?.path) add('Analysis image', report.analysis_image);
+    if (report.code_result?.path) add('Readable code', report.code_result);
     if (report.section_map?.path) add('Section map', report.section_map);
     for (const section of list(report.recovered_sections)) {
       if (section?.retained !== false) refs.push({kind:'Section ' + (section?.section ?? '?'),
@@ -331,7 +347,7 @@ function reviewEngine() {
     if (!Number.isInteger(at)) return null;
     const name = String(list(doc.layers)[at]?.name ?? 'A program inside');
     // A sentence stays readable with a long name. The layer list shows it in full.
-    const who = at === 0 ? 'The loader' : name.length > 60 ? name.slice(0,57) + '...' : name;
+    const who = at === 0 ? isCode(doc.format) ? 'The code' : 'The loader' : name.length > 60 ? name.slice(0,57) + '...' : name;
     return {run: final.uncertain_run ?? 'released', who};
   }
 
@@ -399,6 +415,7 @@ function reviewEngine() {
       heading = problems.length ? 'Some files need attention' : item.total ? 'All recorded files match' : 'No files to check';
       messages.push('This index checks the files saved during the run. Select the main report for unpacking results.');
     } else if (output?.[0] === 'Innermost program') {
+      const script = isCode(doc.format);
       const count = own?.depth ?? 1;
       const run = own?.origin === reopened ? undefined : own?.run;
       if (final.not_emulated) {
@@ -432,6 +449,10 @@ function reviewEngine() {
       } else if (final.entry_unknown) {
         heading = 'Sections recovered';
         messages.push('Peelback reached the program inside this file and recovered its sections.');
+      } else if (script) {
+        heading = 'Program found inside';
+        messages.push('This code carries a Windows program, and Peelback saved it.' + (run === 'started' ? ' The code starts it.' : '') +
+          (unpacked ? ' The program was packed, and Peelback unpacked it.' : ''));
       } else {
         heading = plain ? 'Program extracted' : unpacked ? 'Program unpacked' : 'Inner program found';
         messages.push(count > 1 && final.analysis_layer === undefined ? 'Peelback followed the program through ' + count + ' layers.' :
@@ -456,7 +477,7 @@ function reviewEngine() {
         messages.push('This program is set to run later. Peelback did not see it run.');
       }
       if (own?.launch_uncertain) {
-        messages.push('The loader may start this program, but Peelback could not tell whether it does.');
+        messages.push('The ' + (script ? 'code' : 'loader') + ' may start this program, but Peelback could not tell whether it does.');
       }
       if (final.entry_unknown) messages.push(packedStart);
       messages.push(final.dll ? 'It is a DLL, so it runs inside another program and does not start by itself.' :
@@ -468,6 +489,23 @@ function reviewEngine() {
       heading = 'Rebuild exceeded the output limit';
       messages.push('Peelback analyzed the program, but the rebuild did not fit within the output limit.');
       if (output?.[0] === 'Analysis image') messages.push('You can save the analysis image for inspection.');
+    } else if (isCode(doc.format) && !doc.items) {  // A run over a folder is also called batch.
+      const pieces = list(doc.layers)
+        .filter(layer => isCode(layer?.format) && layer.parent !== null && layer.status !== 'duplicate').length;
+      if (doc.status === 'partial') {
+        const why = String(doc.layers?.[0]?.reason ?? list(doc.warnings)[0] ?? 'Some of it uses something Peelback does not read')
+          .replace(/\.$/,'');
+        heading = doc.code_result || pieces ? 'Code not fully read' : 'Code could not be read';
+        messages.push(why + '.', 'Something may be hidden in the part that was not read.');
+      } else if (doc.status === 'decoded') {
+        heading = 'Hidden code opened';
+        messages.push(pieces ? 'Peelback opened ' + pieces + (pieces === 1 ? ' piece' : ' pieces') + ' of hidden code.' :
+          'Peelback opened something that was hidden in this code.');
+      } else {
+        heading = 'No hidden code';
+        messages.push('Peelback read this ' + (doc.about?.kind ?? 'code') + ' and found no code hidden in it.');
+        if (list(doc.actions).length) messages.push('What it does is listed below.');
+      }
     } else if (doc.status === 'payload-extracted') {
       heading = 'Payload extracted';
       messages.push('This file is a loader. Peelback saved the data it released while it ran in the emulator.');
@@ -570,7 +608,7 @@ function reviewEngine() {
         'Select a report below to see what happened to each file.');
     } else if (doc.format === 'unknown' && doc.status === 'unsupported') {
       heading = 'File type not supported';
-      messages.push('Peelback opens Windows programs and archives. It does not read this kind of file, scripts included, ' +
+      messages.push('Peelback opens Windows programs, archives and scripts (Python, JavaScript, Java, batch, PowerShell, VBScript and shell). It does not read this kind of file, ' +
         'so nothing in it was checked.');
     } else {
       // Count the files themselves, not the archive levels around them or what Peelback made from them.
@@ -600,10 +638,10 @@ function reviewEngine() {
     if (extracted && (locked || unreadable || full)) messages.push('Open Files to see what was saved.');
     if (!['pe','batch','unknown'].includes(doc.format)) {
       const scripts = list(doc.layers).filter(layer => layer?.status === 'unsupported' &&
-        /\.(bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|hta|lnk|sh|reg|py)$/i.test(layer.name));
+        /\.(bat|cmd|ps1|psm1|vbs|vbe|jse|wsf|hta|lnk|sh|reg)$/i.test(layer.name));
       if (scripts.length) {
-        messages.push('Peelback does not read or run scripts, so ' + (scripts.length === 1 ? scripts[0].name + ' was' :
-          scripts.length + ' scripts, such as ' + scripts[0].name + ', were') + ' not checked.');
+        messages.push((scripts.length === 1 ? scripts[0].name + ' was' : scripts.length + ' scripts, such as ' + scripts[0].name + ', were') +
+          ' not checked, because Peelback could not read ' + (scripts.length === 1 ? 'it.' : 'them.'));
       }
     }
     // A password already says why something is missing, and so does a full output where no program is on offer.
@@ -628,10 +666,13 @@ function reviewEngine() {
     messages.push(...list(doc.resources?.left_out).filter(note => typeof note === 'string'));
     if (doc.transport_limited) messages.push('The full results exceeded the output limit. This report lists the results that fit.');
     if (problems.length) messages.push('Some file checks failed. See the file checks below for details.');
+    const code = doc.code_result?.retained === false ? null : doc.code_result?.path;
+    const readable = code && item.checks?.some(c => c.kind === 'Readable code' && c.path === code && c.state === 'Match') ?
+      localPath(code) : null;
     return {heading, messages, partial:output?.[0] === 'Innermost program' ? rebuiltPart : partial,
       extension:output?.[0] === 'Innermost program' && (final.dll || own?.dll || own?.mapped_dll) ? '.dll' : undefined,
       verifiedPath:output && !failed ? localPath(output[1].path) : null,
-      outputKind:output?.[0], saveLabel:output?.[2], locked};
+      outputKind:output?.[0], saveLabel:output?.[2], locked, readable};
   }
 
   // How another program started a file, and with which command line.
@@ -676,13 +717,16 @@ function reviewEngine() {
       const analyzed = layers[layer.duplicate_of] ?? layer;
       const result = analyzed.result;
       const endedEarly = list(stopped).includes(analyzed.id);
+      // Code that a script makes is read along with that script, so it has no result of its own.
+      const along = isCode(layer.format) && layers[layer.parent]?.format === layer.format && !layer.reason;
       const launches = launchLines(layer.launches);
+      const starter = isCode(layers[layer.parent]?.format) ? 'code' : 'loader';
       return {
         name:String(layer.name ?? 'Unnamed'), depth:Math.min(validSize(layer.depth) ? layer.depth : 1,8),
         inside:String(layers[layer.parent]?.name ?? ''),
         origin:[layer.origin,...(launches.length ? [] : [
-          layer.run === 'started' && layer.origin !== reopened && 'started by the loader',
-          layer.run === 'scheduled' && 'set to run later',layer.launch_uncertain && 'may be started by the loader'])]
+          layer.run === 'started' && layer.origin !== reopened && 'started by the ' + starter,
+          layer.run === 'scheduled' && 'set to run later',layer.launch_uncertain && 'may be started by the ' + starter])]
           .filter(Boolean).map(String).join(', '),
         launches,
         state:changed.has(layer.path) || changed.has(result?.path) ? 'Could not verify the file' :
@@ -694,9 +738,13 @@ function reviewEngine() {
           endedEarly && !result && !parents.has(analyzed.id) ? 'Check not finished' :
           analyzed.status === 'partial' && layer.executable && !result && !parents.has(analyzed.id) ?
             (analyzed.still_packed ? 'Possibly still packed' : 'Not fully analyzed') :
-          analyzed.status === 'partial' && !layer.executable && !parents.has(analyzed.id) ? 'Could not unpack' :
+          analyzed.status === 'partial' && !layer.executable && !isCode(analyzed.format) && !parents.has(analyzed.id) ? 'Could not unpack' :
           analyzed.status === 'payload-extracted' && !parents.has(analyzed.id) ? 'Loader' :
           analyzed.still_packed && layer.status === 'duplicate' ? 'Same as an earlier layer, possibly still packed' :
+          along && layer.status === 'extracted' ? 'Read with the code around it' :
+          isCode(analyzed.format) && analyzed.status === 'inspected' ? 'Nothing hidden' :
+          isCode(analyzed.format) && analyzed.status === 'decoded' ? 'Hidden code opened' :
+          isCode(analyzed.format) && analyzed.status === 'partial' ? 'Not fully read' :
           states[layer.status] ?? (analyzed.still_packed ? 'Possibly still packed' :
             parents.has(analyzed.id) ? 'Contains other files' : 'No packing found'),
         size:layer.size, path:layer.retained === false ? null : file(layer.path), result:file(result?.path),
@@ -737,14 +785,14 @@ function reviewEngine() {
         if (!groups.has(action.what)) groups.set(action.what,[]);
         groups.get(action.what).push(String(action.detail ?? ''));
       }
-      return {name:String(doc?.input?.name ?? 'Unnamed'), groups:[...groups], layer};
+      return {name:String(doc?.input?.name ?? 'Unnamed'), groups:[...groups], layer, code:isCode(doc?.format)};
     }).filter(({name,groups,layer}) => {
       const key = JSON.stringify([name,groups,branch(layer)]);  // An unpacked program that was opened again repeats itself.
       return groups.length && !seen.has(key) && seen.add(key);
     });
-    return found.map(({name,groups,layer}) => {
+    return found.map(({name,groups,layer,code}) => {
       const from = layers[layer?.parent]?.name;
-      return {name:from && found.filter(item => item.name === name).length > 1 ? name + ' in ' + from : name, groups};
+      return {name:from && found.filter(item => item.name === name).length > 1 ? name + ' in ' + from : name, groups, ...code && {code}};
     });
   }
 
@@ -771,7 +819,8 @@ function reviewEngine() {
 
   // Reports, records and working copies of the run, next to the files that Peelback found.
   // What a bundle held keeps its own names, which can be the same.
-  const workingFile = path => !/(^|\/)wrappers\//.test(path) && /(^|\/)((report|integrity|network|session)\.json|summary\.md|scripts\.zip|backend\.log|unpacked\.(meta|bin)|(annotations|sections)\/.*)$/.test(path);
+  const workingFile = path => !/(^|\/)wrappers\//.test(path) &&
+    /(^|\/)((report|integrity|network|session)\.json|summary\.md|scripts\.zip|backend\.log|unpacked\.(meta|bin)|(annotations|sections|scripts\/\d{4})\/.*)$/.test(path);
 
   function hexLines(bytes, offset = 0, columns = 8) {
     const lines = [];
@@ -1031,6 +1080,7 @@ function reviewEngine() {
   }
 
   return {version, sha256, isReport, isLog, isSession, isRun, uploadName, inspect, dropForeign, reports, isText, group, assess, extract,
-    compare, session, restore, fine, distrust, archived, unreadLayers, describeResult, layerRows, programReport, actionLists, abilityRows, makeup, workingFile, hexLines, logSummary, localPath, safePath, list, references};
+    compare, session, restore, fine, distrust, archived, unreadLayers, describeResult, layerRows, programReport, actionLists, abilityRows, makeup,
+    workingFile, hexLines, logSummary, localPath, safePath, list, references, isCode, isCommands, suspicion};
 }
 if (typeof module !== 'undefined') module.exports = reviewEngine();

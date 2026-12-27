@@ -182,6 +182,13 @@ class BatchFiles:
     extensions = True
     argument_tail = ""
     error_output = None
+    max_lines = MAX_SCRIPT_LINES  # A batch file that is the input itself may be longer.
+
+    def read_ahead(self, parts, index):
+        """A reader that wants to know how cmd.exe saw each statement overrides this."""
+
+    def redirect_path(self, name):
+        return shell_path(name, self.cwd)
 
     def _batch_expand(self, text, pattern=BATCH_PERCENT):
         """Replace %names% or !names! in one pass. What is not known stays as written."""
@@ -249,9 +256,9 @@ class BatchFiles:
         """Follow labels and the common built-ins that govern execution."""
         code = re.sub(r"(?<!\^)((?:\^\^)*)\^\r?\n", r"\1", code)
         code = "\n".join(line if not BATCH_COMMENT.match(line) and self.world.within(len(line) <= MAX_COMMAND_LINE) else ""
-                         for line in self.world.limit(code.split("\n"), MAX_SCRIPT_LINES))
+                         for line in self.world.limit(code.split("\n"), self.max_lines))
         code = BATCH_LABEL.sub(r":\1", code)
-        parts = list(self.world.limit(_statements(code, ".bat"), MAX_SCRIPT_LINES))
+        parts = list(self.world.limit(_statements(code, ".bat"), self.max_lines))
         labels = {label[1].casefold(): index for index, (_, part) in enumerate(parts) if (label := BATCH_LABEL.match(part))}
         frame = self._batch_frame(parts, labels, False, depth)
         while True:
@@ -260,6 +267,11 @@ class BatchFiles:
             except StopIteration as end:
                 return end.value
             yield part, doubtful or guard, folder
+
+    assumed = False  # Whether the last exit status is only the likely one, so that the other way is worth reading too.
+
+    def aside(self, code, parts, labels, depth):
+        """Read commands that the likely way leaves out. Only a report of the file itself shows them."""
 
     def batch_source(self, raw, decoded, command):
         """Read declared OEM or ANSI pages. Preserve the existing decoding for an undeclared page."""
@@ -316,7 +328,7 @@ class BatchFiles:
             masks = tuple(self.world.limit(_cmd_arguments(values), MAX_MENTIONS))
             if root and self.exists(root, directory=True) is True and all(
                     not ntpath.dirname(mask.strip('"')) and re.search(r"[*?]", mask) for mask in masks):
-                elements = ((path,) for path, directory in self.world.limit(self.entries(root), MAX_SCRIPT_LINES)
+                elements = ((path,) for path, directory in self.world.limit(self.entries(root), self.max_lines)
                             if not directory and any(
                     mask.strip('"') in ("*", "*.*") or fnmatchcase(ntpath.basename(path).casefold(), mask.strip('"').casefold())
                     for mask in masks))
@@ -324,7 +336,7 @@ class BatchFiles:
                 elements = () if root and self.exists(root, directory=True) is False else (None,)
         else:
             elements = (None,)
-        for row in self.world.limit(elements, MAX_SCRIPT_LINES):
+        for row in self.world.limit(elements, self.max_lines):
             if not self.step(body):
                 break
             bindings = {chr(ord(variable) + index): value for index, value in enumerate(row or ())}
@@ -345,7 +357,7 @@ class BatchFiles:
             if command.startswith("("):
                 flow = yield from self._batch_statement(command, doubtful or row is None, depth + 1, parts, labels)
             else:
-                commands = list(self.world.limit(_statements(command, ".bat"), MAX_SCRIPT_LINES))
+                commands = list(self.world.limit(_statements(command, ".bat"), self.max_lines))
                 flow = yield from self._batch_list(commands, labels, doubtful or row is None, depth + 1, root=parts)
             if flow:
                 return "?" + flow.lstrip("?") if row is None else flow
@@ -353,7 +365,7 @@ class BatchFiles:
             return "?:eof"
 
     def _batch_for_words(self, values, directories):
-        for value in self.world.limit(_cmd_arguments(values), MAX_SCRIPT_LINES):
+        for value in self.world.limit(_cmd_arguments(values), self.max_lines):
             if "*" not in value and "?" not in value:
                 yield (value,)
                 continue
@@ -361,7 +373,7 @@ class BatchFiles:
             if paths is None:
                 yield None
                 continue
-            for path in self.world.limit(paths, MAX_SCRIPT_LINES):
+            for path in self.world.limit(paths, self.max_lines):
                 if directories:
                     if self.exists(path, directory=True) is not True:
                         continue
@@ -423,7 +435,7 @@ class BatchFiles:
                 rows.append(None)
                 continue
             data = raw if isinstance(raw, str) else raw.decode(getattr(self, "batch_encoding", "cp1252"), "replace")
-            for index, line in enumerate(self.world.limit(StringIO(data), MAX_SCRIPT_LINES)):
+            for index, line in enumerate(self.world.limit(StringIO(data), self.max_lines)):
                 line = line.rstrip("\r\n")
                 if index < int(skip):
                     continue
@@ -436,7 +448,7 @@ class BatchFiles:
                 if remainder:
                     offset = fields[min(max(wanted), len(fields)) - 1].end() if wanted else 0
                     row.append(line[offset:].lstrip(delimiters))
-                if not self.world.within(len(rows) < MAX_SCRIPT_LINES):
+                if not self.world.within(len(rows) < self.max_lines):
                     return rows
                 rows.append(row)
         return rows
@@ -462,6 +474,8 @@ class BatchFiles:
                     while end < len(parts) and parts[end][0] in ("&", "&&", "||", "|"):
                         end += 1
                     expanded = {index: self._batch_expand(parts[index][1]) for index in range(position, end)}
+                    for index in range(position, end):
+                        self.read_ahead(parts, index)
                 part = expanded.get(position, part)
             position += 1
             part = part.lstrip("@ ")
@@ -469,6 +483,8 @@ class BatchFiles:
                 continue
             gated = before in ("&&", "||")
             if gated and self.ok in (True, False) and self.ok != (before == "&&"):
+                if self.assumed:
+                    self.aside(part, parts if root is None else root, labels, depth)
                 continue
             guard = doubtful or gated and (self.ok is None or self.ok == "assumed" and before == "||")
             outgoing = position < len(parts) and parts[position][0] == "|"
@@ -476,11 +492,17 @@ class BatchFiles:
             outer = self.output
             if piped:
                 own = self.batch_state()
+                if "%" in part:  # A cmd.exe of its own reads each side once more, as it reads a line that is typed.
+                    path, self.path = self.path, ""
+                    try:
+                        part = self._batch_expand(part)
+                    finally:
+                        self.path = path
             if outgoing:
                 self.output = _Output(min(MAX_FILE, max(0, self.world.work)))
             try:
                 source = parts if root is None else root
-                children = list(self.world.limit(_statements(part, ".bat"), MAX_SCRIPT_LINES)) if (
+                children = list(self.world.limit(_statements(part, ".bat"), self.max_lines)) if (
                     root is None and part != parts[position - 1][1].lstrip("@ ") and re.search(r"[&|]", part)) else ()
                 if len(children) > 1:
                     flow = yield from self._batch_list(children, labels, guard, depth + 1, root=source)
@@ -570,7 +592,7 @@ class BatchFiles:
                 name = self._delayed(name)
                 target = None
                 if name.strip('"').casefold() not in ("nul", "con", "prn", "aux"):
-                    target = shell_path(name, self.cwd)
+                    target = self.redirect_path(name)
                     if target:
                         if (self.exists(ntpath.dirname(target) or ".", directory=True) is False
                                 or self.exists(target, directory=True) is True or not self.world.may_write(target)):
@@ -596,7 +618,7 @@ class BatchFiles:
         finished = False
         try:
             if body is not None:
-                group = list(self.world.limit(_statements(body, ".bat"), MAX_SCRIPT_LINES))
+                group = list(self.world.limit(_statements(body, ".bat"), self.max_lines))
                 flow = yield from self._batch_list(group, labels, doubtful, depth + 1, root=parts)
             else:
                 flow = (yield from self._batch_command(line, doubtful, depth, parts, labels, stdin, assignment_guard)) if line else None
@@ -668,11 +690,13 @@ class BatchFiles:
             possible_flow = None
             for result, block in ((True, yes), (False, no)):
                 if block and (known is None or known == result):
-                    group = list(self.world.limit(_statements(block, ".bat"), MAX_SCRIPT_LINES))
+                    group = list(self.world.limit(_statements(block, ".bat"), self.max_lines))
                     flow = yield from self._batch_list(group, labels, doubtful or known is None, depth + 1, root=parts)
                     if flow:
                         possible_flow = flow if known is not None else (
                             "?" + flow.lstrip("?") if possible_flow in (None, "?" + flow.lstrip("?")) else "?")
+                elif block and self.assumed:
+                    self.aside(block, parts, labels, depth)
             return possible_flow
         if verb == "for":
             return (yield from self._batch_for(rest, doubtful, depth, parts, labels))
@@ -794,13 +818,18 @@ class BatchFiles:
             self.result(True if not rest or rest in BATCH_CODEPAGES else None, doubtful)
             return
         if verb in ("ver", "timeout") or verb == "ping" and re.search(r"\s(?:127\.0\.0\.1|localhost)\b", line, re.I):
-            self._batch_output(None, doubtful)
+            # Scripts ask VER whether they are on Windows 10 or later.
+            self._batch_output("\r\nMicrosoft Windows [Version 10.0.19045.0]\r\n" if verb == "ver" else None, doubtful)
             self.result(True, doubtful)
             waiting = re.search(r"(?i)(?:^|\s)[/-]t(?:\s|$)", rest) if verb == "ping" else (
                 verb == "timeout" and re.search(r"(?:^|\s)-1(?:\s|$)", rest))
             return "?:eof" if waiting else None
         if verb == "type" or _stem(verb) in ("findstr", "more"):
             self._batch_text(_stem(verb), rest, stdin, doubtful)
+            return
+        # FIND looks for one quoted string as it stands. Its other forms count or number lines.
+        if _stem(verb) == "find" and (quoted := re.fullmatch(r'((?:/[iv]\s+)*)"([^"]+)"(.*)', rest, re.I | re.S)):
+            self._batch_text("findstr", f'/l {quoted[1]}/c:"{quoted[2]}"{quoted[3]}', stdin, doubtful)
             return
         if verb == "dir":
             args = _cmd_arguments(rest)
@@ -1001,7 +1030,9 @@ class BatchFiles:
             if word.endswith("$"):
                 opts.add("/e")
                 word = word[:-1]
-        if (data is None or not word or not literal and not re.fullmatch(r"[\w:/=%#\x22-]+", word)
+        if not literal and len(word.split()) == 1:
+            word = word.split()[0]  # Spaces part the search strings, so one with a space behind it is one string.
+        if (data is None or not word or not literal and not re.fullmatch(r"[\w:/=%#'\x22-]+", word)
                 or opts - {"/v", "/i", "/l", "/r", "/b", "/e", "/x"} or not self.world.spend(len(data))):
             self._batch_output(None, doubtful)
             self.status = self.ok = None
@@ -1049,7 +1080,7 @@ class BatchFiles:
             try:
                 if mode == "-decode":
                     data = data.strip()
-                    if header := re.search(rb"(?m)^-----BEGIN ([A-Z0-9 ]{1,64})-----\r?$", data):
+                    if header := re.search(rb"(?m)^[ \t]*-----BEGIN ([A-Z0-9 ]{1,64})-----[ \t]*\r?$", data):
                         body, close, _ = data[header.end():].partition(b"-----END " + header[1] + b"-----")
                         if not close:
                             raise ValueError

@@ -1107,7 +1107,8 @@ class Win32IO:
                 not_followed(line, target_dir, registration)
             if state == "changed":
                 continue
-            wide_batch = item["path"].casefold().endswith((".bat", ".cmd")) and item["data"][:2] in UTF16_BOM
+            wide_batch = (item["path"].casefold().endswith((".bat", ".cmd")) and item["data"][:2] in UTF16_BOM
+                          and b"\0" in item["data"][2:200])  # Without NULs it is only the mark, and cmd.exe runs the rest.
             doubtful = doubtful or not runnable or state is not True or wide_batch
             kind = None if doubtful else kind
             passed = {} if scheduled else dict(islice(world.environment().items(), 64))

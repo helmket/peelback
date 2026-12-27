@@ -3,7 +3,9 @@ const engine = reviewEngine();
 const $ = id => document.getElementById(id);
 const unpackEndpoint = document.documentElement.dataset.unpack;
 if (unpackEndpoint) {
-  $('intro').textContent = 'Select a suspicious program or archive, then choose Unpack. Open an output folder to check a previous run.';
+  $('intro').textContent = 'Select a suspicious program, archive or script, then choose Unpack. Peelback reads Java programs and scripts in Python, JavaScript, batch, PowerShell, VBScript and shell. ' +
+    'Open an output folder to check a previous run.';
+  $('paste').hidden = false;
 } else {
   // Peelback only runs from its containers. A copy opened from disk shows how to start it.
   document.querySelector('#welcome h1').textContent = 'Start Peelback with Docker';
@@ -455,6 +457,26 @@ function unpackLocal(row, password = '', spent) {
   });
 }
 
+// Pasted code becomes a file like a chosen one, and is unpacked at once.
+$('paste').onsubmit = async event => {
+  event.preventDefault();
+  const value = $('code').value;
+  const problem = !value.trim() ? 'Paste some code first.' : new Blob([value]).size > 4 * 1024 * 1024 ?
+    'This is more than 4 MiB of text. Save it as a file and choose Select files.' : '';
+  codeProblem(problem);
+  if (problem) return $('code').focus();
+  const name = 'pasted.' + $('language').value;
+  await work('Opening files', () => add([{file:new File([value],name),path:name}]));
+  const row = rows.get(name);
+  if (row?.sha256) unpackLocal(row);
+};
+function codeProblem(message) {
+  $('codeError').textContent = message;
+  $('codeError').hidden = !message;
+  $('code').setAttribute('aria-invalid',String(!!message));
+}
+$('code').oninput = () => codeProblem('');
+
 // What a report calls each file, by path.
 function fileLabels() {
   const labels = new Map();
@@ -575,7 +597,8 @@ function previewFile(row, folder = '') {
     const json = !!current.doc || /\.json$/i.test(current.path);
     const head = new Uint8Array(await file.slice(0,4096).arrayBuffer());
     if (token !== revision) return;
-    const binary = !json && (ranges.length > 0 || !engine.isText(head)) && !/\.(txt|md|csv|log|ini|py|js|xml|html?|yara?|asm|yaml|yml|toml|jsonl|css|c|h|bat|cmd|ps1|psm1|vbs|jse|wsf|hta|sct|reg|inf|url|sh)$/i.test(current.path);
+    const binary = !json && (ranges.length > 0 || !engine.isText(head)) && !/\.(txt|md|csv|log|ini|py|js|mjs|cjs|pyw|py3)$/i.test(current.path) &&
+      !/\.(xml|html?|yara?|asm|yaml|yml|toml|jsonl|css|c|h|bat|cmd|ps1|psm1|vbs|vbe|jse|wsf|hta|sct|reg|inf|url|sh|bash|zsh|command)$/i.test(current.path);
     const pageSize = binary ? 4096 : 128 * 1024;
     const pages = Math.max(1,Math.ceil(file.size / pageSize));
     body.classList.toggle('hex',binary);
@@ -681,7 +704,8 @@ function reportsView() {
   // What a changed report says is left to its raw view.
   const doc = item.altered ? {input:row.doc.input} : row.doc;
   const folder = item.path.slice(0, item.path.lastIndexOf('/') + 1);
-  const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension, locked} = engine.describeResult(doc,{...item,alone:results.length < 2});
+  const {heading, messages, verifiedPath, outputKind, saveLabel, partial, extension, locked, readable} =
+    engine.describeResult(doc,{...item,alone:results.length < 2});
   const header = panel(title(heading),text(messages.join(' ')));
   header.classList.add('outcome');
   if (results.length > 1 && doc.input?.name && doc.input.name !== rows.keys().next().value.split('/')[0]) {
@@ -693,7 +717,8 @@ function reportsView() {
   const name = String(doc.input?.name || 'output');
   const actions = el('div','actions output');
   if (result?.file) {
-    const stem = name.replace(programName,'').replace(/\.(zip|7z|gz|tgz|rar)$/i,'');
+    const stem = engine.isCode(doc.format) ? name.replace(/\.\w{1,7}$/,'') :
+      name.replace(programName,'').replace(/\.(zip|7z|gz|tgz|rar)$/i,'');
     const suffix = extension ?? programName.exec(result.file.name)?.[0] ?? '.exe';
     let filename = result.file.name;
     if (outputKind === 'Section map') filename = stem + '.sections.bin';
@@ -712,6 +737,14 @@ function reportsView() {
       actions.append(button('Preview sections', () => previewFile(result,folder),'link'));
     }
   }
+  const code = readable && rows.get(folder + readable);
+  if (code?.file) {
+    // A program that was found inside comes first, and the readable code after it.
+    const filename = name.replace(/\.\w{1,7}$/,'') + '.readable' + (/\.\w+$/.exec(readable)?.[0] ?? '.txt');
+    if (!result?.file) header.append(el('div','result-file',el('strong','',filename),el('span','',size(code.size))));
+    actions.append(button('Save readable code', () => download(filename,code.file),result?.file ? '' : 'primary'),
+      button('Preview code', () => previewFile(code,folder),'link'));
+  }
   if (row.bundle) actions.append(button('Download all (.zip)', () => download(name+'.results.zip',row.bundle),'link'));
   if (actions.childElementCount) header.append(actions);
   const source = locked && unpackEndpoint && all().find(r => r.file && r.sha256 === doc.input?.sha256);
@@ -722,7 +755,8 @@ function reportsView() {
     header.append(text('To enter the password, add the archive again and choose Unpack.'));
   }
   const checked = panel(title('Checks and details'));
-  const output = el('div','',header,...item.altered ? [] : programPanels(row));
+  const score = engine.suspicion(doc);
+  const output = el('div','',header,score ? scorePanel(score) : '',...item.altered ? [] : programPanels(row));
   const made = engine.list(doc.backends).flatMap(run => Object.hasOwn(TOOL_FILES,run?.backend) ?
     engine.list(run.artifacts).map(file => [rows.get(folder + file?.path),TOOL_FILES[run.backend]]).filter(([file]) => file) : []);
   if (made.length) {
@@ -804,66 +838,102 @@ function reportsView() {
   return output;
 }
 
-// What the program on offer is, did and can do, in the words of its own report.
+function scorePanel({value,level,text:sentence,reasons,limit}) {
+  const bar = el('div','scale',el('span'));
+  bar.firstChild.style.width = value + '%';
+  bar.setAttribute('aria-hidden','true');
+  const out = panel(title('How suspicious this looks'),
+    el('p','score',el('strong','',value + ' of 100'),', ' + level + ' suspicion'),bar,text(sentence));
+  if (reasons.length) out.append(el('ul','reasons',...reasons.map(({points,what,detail}) =>
+    el('li','',el('span','points',points + (Math.abs(points) === 1 ? ' point' : ' points')),
+      el('div','',el('strong','',what),detail ? el('span','detail',detail) : '')))));
+  if (limit) out.append(text(limit));
+  out.append(text('This is an indicator, not a verdict.'));
+  out.classList.add('suspicion');
+  return out;
+}
+
+function aboutPanel(doc) {
+  if (!Array.isArray(doc.about?.text)) return '';
+  const name = doc.input?.name;
+  const about = panel(title('About ' + (!name || /^(rebuilt|unpacked)\.\w+$/.test(name) ? 'the unpacked program' : name)),
+    text(doc.about.text.join(' ')));
+  const facts = el('dl','facts');
+  const fact = (label, value) => { if (value) facts.append(el('dt','',label),el('dd','',value)); };
+  const hosts = [...new Set(engine.list(doc.iocs?.urls).map(url => {
+    try { return new URL(url).host; } catch { return null; }
+  }).filter(Boolean))];
+  const some = (items, count, kind) => {
+    const more = items.length - count;
+    const partial = engine.list(doc.iocs?.incomplete).includes(kind);
+    if (!items.length) return partial ? 'None found, but only a part of the file was searched' : '';
+    return items.slice(0,count).join(', ') +
+      (more > 0 ? ' and ' + (partial ? 'at least ' : '') + more + ' more' : partial ? ' and possibly more' : '');
+  };
+  fact('Date in the file',doc.about.built);
+  fact('Copyright',doc.about.version_info?.LegalCopyright);
+  fact('Built with',builtWith(doc).join(', '));
+  fact('Functions it offers by name',doc.exports?.exports?.length ? fmt(doc.exports.exports.length) : '');
+  fact('Web addresses in its text',some(hosts,12,'urls'));
+  fact('Registry paths in its text',some(engine.list(doc.iocs?.registry),6,'registry'));
+  if (facts.childElementCount) about.append(facts);
+  return about;
+}
+
+// What the program on offer is, did and can do, in the words of its own report. Code that carries a program
+// has both: what the code itself is and names, and then the program.
 function programPanels(row) {
   const program = engine.programReport(row,rows);
   const doc = program.doc;
-  const panels = [];
-  if (Array.isArray(doc.about?.text)) {
-    const name = doc.input?.name;
-    const about = panel(title('About ' + (!name || /^(rebuilt|unpacked)\.\w+$/.test(name) ? 'the unpacked program' : name)),
-      text(doc.about.text.join(' ')));
-    const facts = el('dl','facts');
-    const fact = (label, value) => { if (value) facts.append(el('dt','',label),el('dd','',value)); };
-    const hosts = [...new Set(engine.list(doc.iocs?.urls).map(url => {
-      try { return new URL(url).host; } catch { return null; }
-    }).filter(Boolean))];
-    const some = (items, count, kind) => {
-      const more = items.length - count;
-      const partial = engine.list(doc.iocs?.incomplete).includes(kind);
-      if (!items.length) return partial ? 'None found, but only a part of the file was searched' : '';
-      return items.slice(0,count).join(', ') +
-        (more > 0 ? ' and ' + (partial ? 'at least ' : '') + more + ' more' : partial ? ' and possibly more' : '');
-    };
-    fact('Date in the file',doc.about.built);
-    fact('Copyright',doc.about.version_info?.LegalCopyright);
-    fact('Built with',builtWith(doc).join(', '));
-    fact('Functions it offers by name',doc.exports?.exports?.length ? fmt(doc.exports.exports.length) : '');
-    fact('Web addresses in its text',some(hosts,12,'urls'));
-    fact('Registry paths in its text',some(engine.list(doc.iocs?.registry),6,'registry'));
-    if (facts.childElementCount) about.append(facts);
-    panels.push(about);
-  }
-  const lists = engine.actionLists(row,rows);
+  const docs = engine.isCode(row.doc.format) && program !== row ? [row.doc,doc] : [doc];
+  const panels = docs.map(aboutPanel).filter(Boolean);
+  const all = engine.actionLists(row,rows);
   const unread = engine.unreadLayers(row,rows);
   const emulated = !doc.emulator_stopped && engine.list(doc.backends).some(b => b?.backend === 'unicorn' && b.arch && !b.emulator_error);
+  const code = all.filter(item => item.code), lists = all.filter(item => !item.code);
+  if (code.length) {
+    panels.push(actionPanel('What the code does','Peelback read the code without giving it your files, the network or other programs, ' +
+      'so nothing here happened on your computer. "May" means it depends on something unknown or nothing in the code leads there.',
+      code,row.doc));
+  }
   if (lists.length || unread || (emulated && doc.about)) {
-    const did = panel(title('What it did in the emulator'),lists.length ?
-      text('Peelback ran the code without Windows and without a network. Nothing here happened on your computer.') : unread ? '' :
-      text('Peelback ran the code without Windows and without a network. Until the run ended, it saw no written files, no changes ' +
-        'to the registry or to services, no started programs and no network contacts.'));
-    if (unread) did.append(text('Reports on some programs inside are missing or changed, so what those are and did is not shown here.'));
-    for (const {name,groups} of lists.slice(0,12)) {
-      if (lists.length > 1 || name !== doc.input?.name) did.append(el('h3','',name));
-      const facts = el('dl','facts');
-      for (const [what,items] of groups) {
-        facts.append(el('dt','',what),...items.slice(0,40).map(item => what === 'Printed text' ?
-          el('dd','printed',item.replace(/^\s*\n|\s+$/g,'')) : el('dd','',item)));
-        if (items.length > 40) facts.append(el('dd','',fmt(items.length - 40) + ' more in the raw report'));
-      }
-      did.append(facts);
-    }
-    if (lists.length > 12) did.append(text(fmt(lists.length - 12) + ' more programs have actions in their own reports.'));
+    const did = actionPanel('What it did in the emulator',lists.length ?
+      'Peelback ran the code without Windows and without a network. Nothing here happened on your computer.' : unread ? '' :
+      'Peelback ran the code without Windows and without a network. Until the run ended, it saw no written files, no changes ' +
+        'to the registry or to services, no started programs and no network contacts.',lists,doc,unread);
     panels.push(did);
   }
-  const {rows:areas, basics} = engine.abilityRows(doc);
-  if (areas.length) panels.push(abilitiesPanel(areas,basics,doc));
+  for (const each of docs) {
+    const {rows:areas, basics} = engine.abilityRows(each);
+    if (areas.length) panels.push(abilitiesPanel(areas,basics,each));
+  }
   const files = doc.about ? engine.makeup(row,program) : [];
   if (files.length) panels.push(makeupPanel(files));
   return panels;
 }
 
+function actionPanel(heading, intro, lists, doc, unread) {
+  const did = panel(title(heading),intro ? text(intro) : '');
+  if (unread) did.append(text('Reports on some programs inside are missing or changed, so what those are and did is not shown here.'));
+  for (const {name,groups} of lists.slice(0,12)) {
+    if (lists.length > 1 || name !== doc.input?.name) did.append(el('h3','',name));
+    const facts = el('dl','facts');
+    for (const [what,items] of groups) {
+      facts.append(el('dt','',what),...items.slice(0,40).map(item => what === 'Printed text' || what === 'Prints text' ?
+        el('dd','printed',item.replace(/^\s*\n|\s+$/g,'')) : el('dd','',item)));
+      if (items.length > 40) facts.append(el('dd','',fmt(items.length - 40) + ' more in the raw report'));
+    }
+    did.append(facts);
+  }
+  if (lists.length > 12) did.append(text(fmt(lists.length - 12) + ' more programs have actions in their own reports.'));
+  return did;
+}
+
 function abilitiesPanel(areas, basics, doc) {
+  const code = engine.isCode(doc.format);
+  const unit = code ? ['name','names'] : ['function','functions'];
+  const named = engine.isCommands(doc.format) ? 'commands, objects and functions that the script names' :
+    code ? 'libraries and functions that the code names' : 'Windows functions the program links to';
   const chart = el('div','abilities');
   for (const {area,count,share,can,functions} of areas) {
     const bar = el('span','fill');
@@ -872,11 +942,12 @@ function abilitiesPanel(areas, basics, doc) {
     const row = el('details','ability',el('summary','',el('span','area',area),el('span','track',bar),
       el('span','count',fmt(count)),words ? el('span','can',words[0].toUpperCase() + words.slice(1)) : ''),
       text(functions.join(', ') + (count > functions.length ? ' and ' + fmt(count - functions.length) + ' more' : '')));
-    row.title = area + ': ' + fmt(count) + (count === 1 ? ' function' : ' functions');
+    row.title = area + ': ' + fmt(count) + ' ' + unit[count === 1 ? 0 : 1];
     chart.append(row);
   }
-  return panel(title('What it can do'),text('The bars count the Windows functions the program links to, by purpose. ' +
-    'That shows what it is able to do, and does not prove that it does it. Open a row to see the functions.' +
+  return panel(title(code ? 'What the code can use' : 'What it can do'),text('The bars count the ' +
+    named + ', by purpose. ' +
+    'That shows what it is able to do, and does not prove that it does it. Open a row to see the ' + unit[1] + '.' +
     (doc.still_packed ? ' This file still looks packed, so the list may cover only the code of the packer.' : '')),chart,
     basics ? text(fmt(basics) + ' more functions do basic jobs such as memory, text and timing.') : '');
 }
@@ -1125,7 +1196,10 @@ async function collect(entry, items, prefix = '') {
     }
   }
 }
+// Text that is dragged into the paste box stays the browser's business.
+const textDrag = event => event.target === $('code') && !event.dataTransfer.types.includes('Files');
 window.ondragover = event => {
+  if (!busy && textDrag(event)) return;
   event.preventDefault();
   // A drop during other work would be ignored without a word, so refuse it where the pointer shows that.
   if (busy) event.dataTransfer.dropEffect = 'none';
@@ -1133,6 +1207,7 @@ window.ondragover = event => {
 };
 window.ondragleave = event => { if (!event.relatedTarget) $('overlay').hidden = true; };
 window.ondrop = event => {
+  if (textDrag(event)) return;
   event.preventDefault();
   $('overlay').hidden = true;
   if (!unpackEndpoint) return;

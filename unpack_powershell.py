@@ -1,8 +1,9 @@
 """PowerShell files and commands, read without running them."""
 
 import base64
+import hashlib
 from collections import ChainMap
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
@@ -16,7 +17,7 @@ import uuid
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 import zlib
 
-from unpack_shell import MAX_NESTING, MAX_SCRIPT, MAX_SCRIPT_LINES, MAX_SCRIPT_STARTS, MAX_TOKENS, MODELED_TOOLS, PS_NUMBERS
+from unpack_shell import MAX_NESTING, MAX_SCRIPT, MAX_SCRIPT_LINES, MAX_SCRIPT_STARTS, MAX_TOKENS, MAX_VALUE, _regex, MODELED_TOOLS, PS_NUMBERS
 from unpack_shell import READ_METHODS, WINDOWS_TOOLS
 from unpack_shell import _Drawn, _Unknown, _Value, _branches, _call_values, _commas, _group, _launcher, _method_command
 from unpack_shell import _script_code, _script_string, _statements, _unknown_start, _unread_target, _value
@@ -59,9 +60,24 @@ PS_ALIASES = {"iex": "invoke-expression", "icm": "invoke-command", "sal": "set-a
 PS_COMMANDS = tuple(sorted(set(PS_ALIASES.values()) | set(PS_FILES) | set(PS_REGISTRY) | {
     "start-process", "invoke-item", "start-job", "add-type", "new-object", "get-content", "get-item",
     "get-childitem", "write-output", "out-null", "test-path", "convertto-securestring", "start-bitstransfer"}))
+@lru_cache(maxsize=32)
+def _ps_outer(part):
+    """The statement with its texts and the insides of its blocks blanked: a call in a block is not a call of the statement."""
+    masked = list(_script_code(part, ".ps1", mask_strings=True))
+    opened = []
+    for at, char in enumerate(masked):
+        if char == "{":
+            opened.append(at)
+        elif char == "}" and opened:
+            start = opened.pop()
+            if not opened:
+                masked[start + 1:at] = " " * (at - start - 1)
+    return "".join(masked)
+
+
 PS_SIDE_METHOD = re.compile(r"(?:\.\s*(copyto|downloadfile|downloaddata|downloadstring|openread)|"
-                            r"\[(?:system\.)?(array|io\.compression\.zipfile|runtime\.interopservices\.marshal)\]\s*::"
-                            r"(reverse|extracttodirectory|copy)|\.\s*(save))\s*(?=\()", re.I)
+                            r"\[(?:system\.)?(array|buffer|io\.compression\.zipfile|runtime\.interopservices\.marshal)\]\s*::"
+                            r"(reverse|extracttodirectory|blockcopy|copy)|\.\s*(save))\s*(?=\()", re.I)
 # A method that starts a program: of WScript.Shell, Shell.Application, WMI and .NET.
 PS_METHOD = re.compile(r"(?:\.(run|exec|shellexecute|create|start)|::(start))\s*(?=\()", re.I)
 PS_NATIVE_THREAD = re.compile(r"::\s*(?:createthread|createremotethread|ntcreatethreadex)\s*(?=\()", re.I)
@@ -79,7 +95,7 @@ PS_FOLDERS = {"startup": "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\S
               "templates": "%APPDATA%\\Microsoft\\Windows\\Templates", "windows": "%WINDIR%", "system": "%WINDIR%\\System32",
               "programfiles": "%PROGRAMFILES%"}
 # A decoding loop over bytes: the arithmetic of one element, which a bounded loop would be too slow to follow.
-PS_MAP_TOKEN = re.compile(r"\s*(?:(0x[\da-f]+|\d+)|(-b?xor|-band|-bor|-shl|-shr|\+\+|[-+*%()\[\]])|(\[(?:byte|int|int32|char)\])"
+PS_MAP_TOKEN = re.compile(r"\s*(?:(0x[\da-f]+|\d+)|(\[(?:byte|int|int32|char)\])|(-bnot|-b?xor|-band|-bor|-shl|-shr|\+\+|[-+*%()\[\]])"
                           r"|(\$\w+)(\.(?:length|count))?)", re.I)
 MAX_MAPPED = 1 << 20
 # A request inside a larger expression, whose answer is used right where it is made.
@@ -96,15 +112,27 @@ PS_WEB_ALIAS = re.compile(r"(?i)(?:curl|wget)(?=\s)(?!.*\s-(?!(?:uri|outf|useb|m
 # An attribute of a parameter or of a script, such as [Parameter(Mandatory=$true)] or [CmdletBinding()].
 PS_ATTRIBUTE = r"""\[\s*[\w.]+\s*\((?:'[^']*'|"[^"]*"|\((?:[^()]|\([^()]*\))*\)|[^()'"])*\)\s*\]"""
 PS_JUMPS = {"exit", "return", "throw", "break", "continue"}
-PS_STREAM_METHOD = re.compile(r"(?i)\.\s*(write|writeline|writeasync|flush|close|dispose|seek)\s*(?=\()")
+PS_STREAM_METHOD = re.compile(r"(?i)\.\s*(write|writeline|writeasync|flushfinalblock|flush|close|dispose|seek)\s*(?=\()")
 # Cmdlets whose answer a script leaves to chance.
 PS_CHANCE = ("get-random", "new-guid", "new-temporaryfile")
 # A wildcard or a simple pattern, which cannot take long to match.
 PS_PLAIN_PATTERN = re.compile(r"\^?(?:[\w #@!~,;:=%&'/-]|\\[\W dws]|\.|(?<=[\w.\]])[*+?])*\$?")
 PS_LOOP_LIMIT = 1024
+# Variables that PowerShell has from the start, with their values where a script could take letters from them.
+PS_PART = r"@\(\s*(?:(?:0[xX][\da-fA-F]{1,2}|\d{1,3})\s*(?:,\s*(?=\d)|(?=\))))*\)"
+PS_JOINED = re.compile(rf"\(\s*{PS_PART}(?:\s*\+\s*{PS_PART})+\s*\)|{PS_PART}(?:\s*\+\s*{PS_PART})*")
+PS_BARE_NUMBER = re.compile(r"(?i)0x[\da-f]{1,8}|\d{1,18}")
+PS_VARIABLES = {"MaximumDriveCount": 4096, "MaximumAliasCount": 4096, "MaximumErrorCount": 256, "MaximumFunctionCount": 4096,
+                "MaximumHistoryCount": 4096, "MaximumVariableCount": 4096, "VerbosePreference": "SilentlyContinue",
+                "DebugPreference": "SilentlyContinue", "ErrorActionPreference": "Continue", "ShellId": "Microsoft.PowerShell",
+                "ExecutionContext": None, "PSHOME": None, "PSCulture": "en-US"}
 PS_TEXT_ENCODINGS = {"unicode": ("utf-16le", b"\xff\xfe"), "bigendianunicode": ("utf-16be", b"\xfe\xff"),
                      "utf8": ("utf-8", b"\xef\xbb\xbf"), "utf8nobom": ("utf-8", b""), "utf8bom": ("utf-8", b"\xef\xbb\xbf"),
                      "default": ("cp1252", b""), "ascii": ("ascii", b"")}
+PS_SHUFFLE = re.compile(r"(?i)\(\s*get-random\s+(?:-inputobject\s+)?(\$\w+)\s+-count\s+\(?\1\.(?:count|length)\)?\s*\)")
+PS_ASSIGNED_CALL = re.compile(r"\(\s*\$\w+\s*=\s*([\w-]+)\s+[^()|;{}]*\)")
+PS_HASHES = {"md5": "md5", "sha1": "sha1", "sha256": "sha256", "sha384": "sha384", "sha512": "sha512",
+             "sha1managed": "sha1", "sha256managed": "sha256", "sha512managed": "sha512"}
 PS_CIPHERS = {"aes": "aes", "aescryptoserviceprovider": "aes", "rijndaelmanaged": "aes", "aesmanaged": "aes",
               "tripledes": "tripledes", "tripledescryptoserviceprovider": "tripledes"}
 
@@ -142,8 +170,8 @@ def _ps_decompress(data, mode):
     if data is None:
         return None
     stream = zlib.decompressobj(mode)
-    result = stream.decompress(data, MAX_SCRIPT + 1)
-    return result if len(result) <= MAX_SCRIPT and stream.eof and not stream.unused_data else None
+    result = stream.decompress(data, MAX_VALUE + 1)
+    return result if len(result) <= MAX_VALUE and stream.eof and not stream.unused_data else None
 
 
 @lru_cache(maxsize=1)
@@ -281,7 +309,9 @@ class PowerShell:
 
     ps_home = r"C:\Windows\System32\WindowsPowerShell\v1.0"
     ps_default_encoding = "cp1252"
+    ps_loop_limit = PS_LOOP_LIMIT
     ps_guard = False
+    quiet = False  # Set while a value is only looked at, so that nothing changes.
     ps_results = None
     ps_expression_depth = 0
     ps_doubted = None  # What an uncertain block has assigned, to be forgotten when it ends.
@@ -289,9 +319,14 @@ class PowerShell:
 
     def ps_construct(self, kind, args):
         kind = kind.removeprefix("system.")
+        if kind == "object[]" and len(args) == 1 and type(args[0]) is int:
+            return [None] * args[0] if self.world.within(0 <= args[0] <= 64) else None
+        if kind == "char[]" and len(args) == 1 and type(args[0]) is int:
+            fits = self.world.within(0 <= args[0] <= self.ps_size) and self.world.spend(args[0])
+            return ["\0"] * args[0] if fits else None
         if kind == "byte[]":
             size = args[0] if len(args) == 1 else None
-            fits = type(size) is int and self.world.within(0 <= size <= MAX_SCRIPT) and self.world.spend(size)
+            fits = type(size) is int and self.world.within(0 <= size <= self.ps_size) and self.world.spend(size)
             return bytearray(size) if fits else None
         if codec := {"utf8encoding": "utf-8", "unicodeencoding": "utf-16le", "asciiencoding": "ascii"}.get(
                 kind.removeprefix("text.")):
@@ -310,7 +345,20 @@ class PowerShell:
                     mark = {"utf-8": b"\xef\xbb\xbf", "utf-16le": b"\xff\xfe"}.get(encoding[1], b"")
                     stream.data, stream.position = None if stream.data is None else bytearray(mark), len(mark)
             return stream
+        if kind == "io.binaryreader" and args and isinstance(args[0], _PSStream):
+            return args[0]
+        if kind == "security.cryptography.rfc2898derivebytes" and len(args) in (2, 3, 4):
+            password, salt = args[0].encode() if isinstance(args[0], str) else args[0], args[1]
+            rounds = args[2] if len(args) > 2 else 1000
+            if password is None or salt is None or type(rounds) is not int or not 0 < rounds <= 1_000_000:
+                return None
+            name = str(args[3]).casefold() if len(args) > 3 else "sha1"
+            if name not in PS_HASHES.values():
+                return None
+            return "derive", name, _ps_bytes(password), _ps_bytes(salt), rounds, [0]
         if kind == "io.memorystream":
+            if len(args) == 2 and type(args[1]) is bool:  # Whether it can be written to.
+                args = args[:1]
             try:
                 data = _ps_bytes(args[0]) if len(args) == 1 else b"" if not args else None
             except (TypeError, ValueError):
@@ -320,6 +368,14 @@ class PowerShell:
             stream, mode = args[:2]
             if isinstance(mode, str) and mode.casefold() == "decompress" and isinstance(stream, _PSStream):
                 return ("inflate", stream, 31 if kind.endswith(".gzipstream") else -15)
+        if kind == "security.cryptography.cryptostream" and len(args) == 3:
+            stream, decryptor, mode = args
+            opened = isinstance(decryptor, tuple) and decryptor[0] == "decryptor" and str(mode).casefold() == "read"
+            if isinstance(stream, _PSStream) and opened:
+                return ("decrypted", stream, decryptor)
+            written = isinstance(decryptor, tuple) and decryptor[0] == "decryptor" and str(mode).casefold() == "write"
+            if isinstance(stream, _PSStream) and written:
+                return ("encrypted", stream, decryptor, [bytearray()])
         if kind == "io.streamreader" and len(args) in (1, 2):
             encoding = ("encoding", "utf-8") if len(args) == 1 else args[1]
             if isinstance(encoding, tuple) and encoding[0] == "encoding":
@@ -334,6 +390,18 @@ class PowerShell:
         return None
 
     def ps_static(self, kind, member, arguments):
+        if kind == "security.cryptography.hashalgorithmname" and arguments is None:
+            return member
+        if kind.removeprefix("security.cryptography.") in PS_HASHES and member in ("create", "new") and arguments == []:
+            return "hasher", PS_HASHES[kind.removeprefix("security.cryptography.")]
+        if kind == "bitconverter" and member in ("toint32", "toint16", "touint32", "touint16") and len(arguments or []) == 2:
+            data, at = _ps_bytes(arguments[0]) if arguments[0] is not None else None, arguments[1]
+            size = 4 if member.endswith("32") else 2
+            if data is None or type(at) is not int or not 0 <= at <= len(data) - size:
+                return None
+            return int.from_bytes(data[at:at + size], "little", signed=not member.startswith("tou"))
+        if kind == "enum" and member == "parse" and len(arguments or []) in (2, 3) and isinstance(arguments[1], str):
+            return arguments[1]
         if arguments is not None and (member == "new" or member == "create"
                                       and kind.removeprefix("security.cryptography.") in ("aes", "tripledes")):
             return self.ps_construct(kind, arguments)
@@ -342,10 +410,10 @@ class PowerShell:
                 data = _ps_bytes(arguments[0])
             except (TypeError, ValueError):
                 return None
-            if data is None or not self.world.spend(len(data)) or not self.world.within(len(data) <= MAX_SCRIPT // 4 * 3):
+            if data is None or not self.world.spend(len(data)) or not self.world.within(len(data) <= self.ps_size // 4 * 3):
                 return None
             return base64.b64encode(data).decode()
-        if kind in ("io.filemode", "io.fileaccess", "io.fileshare") and arguments is None:
+        if kind in ("io.filemode", "io.fileaccess", "io.fileshare", "security.cryptography.cryptostreammode") and arguments is None:
             return member
         if kind == "io.file" and member in ("create", "openwrite", "open", "createtext", "appendtext") and arguments:
             mode = {"create": "create", "openwrite": "openorcreate", "createtext": "create", "appendtext": "append",
@@ -386,6 +454,25 @@ class PowerShell:
             parts = re.split(r"(%\w+%)", folder)
             parts[1::2] = map(self.expand, parts[1::2])
             return "".join(parts)
+        if kind in ("regex", "text.regularexpressions.regex") and member == "matches" and len(arguments or []) == 2:
+            text, pattern = arguments
+            found = _regex(pattern, len(text)) if isinstance(text, str) and isinstance(pattern, str) else None
+            if found is None or not self.world.spend(len(text) >> 2):
+                return None
+            matches = [{"value": match[0]} for match in islice(found.finditer(text), MAX_TOKENS + 1)]
+            return matches if self.world.within(len(matches) <= MAX_TOKENS) else None
+        if kind in ("regex", "text.regularexpressions.regex") and member == "matches" and len(arguments or []) == 3:
+            text, pattern, option = arguments
+            if isinstance(text, str) and pattern == "." and str(option).casefold() == "righttoleft":
+                return list(text[::-1])
+            return None
+        if kind == "runtime.interopservices.marshal" and len(arguments or []) == 1 and isinstance(arguments[0], tuple):
+            # A SecureString that was made from a known text, on its way back to that text.
+            tag = arguments[0][0]
+            if tag == "secure-string" and member.startswith("securestringto"):
+                return ("bstr", arguments[0][1])
+            if tag == "bstr" and member.startswith("ptrtostring"):
+                return arguments[0][1]
         if kind == "string" and member == "empty" and arguments is None:
             return ""
         if kind in ("scriptblock", "management.automation.scriptblock") and member == "create" and len(arguments or []) == 1:
@@ -446,6 +533,8 @@ class PowerShell:
                 return value[1]
             if (tag, name) == ("assembly", "entrypoint"):
                 return ("assembly-method",)
+        if name in ("psobject", "baseobject") and value is not None:
+            return value
         if isinstance(value, dict):
             return value.get(name)
         if isinstance(value, _PSStream) and name in ("length", "position"):
@@ -459,19 +548,65 @@ class PowerShell:
             if self.ps_guard:
                 stream.data = None
                 return None
-            return stream.read()
+            position = stream.position
+            data = stream.read()
+            if self.quiet:
+                stream.position = position
+            return data
         if isinstance(stream, tuple) and stream[0] == "inflate":
             try:
                 return _ps_decompress(self.ps_stream(stream[1]), stream[2])
             except zlib.error:
                 return None
+        if isinstance(stream, tuple) and stream[0] == "decrypted":
+            data = self.ps_stream(stream[1])
+            if data is not None and self.world.spend(len(data) * 16):
+                return _ps_decrypt(*stream[2][1:], data)
         return None
 
     def ps_method(self, value, chain, name, args):
+        if isinstance(value, _PSStream) and name in ("readint32", "readint16", "readbyte", "readbytes", "readuint32"):
+            size = args[0] if name == "readbytes" and len(args) == 1 else {"readint16": 2, "readbyte": 1}.get(name, 4)
+            if value.data is None or type(size) is not int or not 0 <= size <= self.ps_size or name != "readbytes" and args:
+                return None
+            chunk = value.data[value.position:value.position + size]
+            if not self.ps_quiet():
+                value.position += len(chunk)
+            if name == "readbytes":
+                return bytearray(chunk)
+            return int.from_bytes(chunk, "little", signed=name.startswith("readint")) if len(chunk) == size else None
+        if isinstance(value, tuple) and value[0] == "hasher" and name == "computehash" and len(args) in (1, 3):
+            data = _ps_bytes(args[0]) if args[0] is not None else None
+            if data is not None and len(args) == 3:
+                data = data[args[1]:args[1] + args[2]] if type(args[1]) is int and type(args[2]) is int else None
+            if data is None or not self.world.spend(len(data) >> 6):
+                return None
+            return bytearray(hashlib.new(value[1], bytes(data)).digest())
+        if isinstance(value, tuple) and value[0] == "derive" and name == "getbytes" and len(args) == 1:
+            _, algorithm, password, salt, rounds, used = value
+            if password is None or salt is None or type(args[0]) is not int or not 0 < args[0] <= 256 - used[0]:
+                return None
+            if not self.world.spend(rounds >> 3):
+                return None
+            result = hashlib.pbkdf2_hmac(algorithm, bytes(password), bytes(salt), rounds, used[0] + args[0])[used[0]:]
+            if not self.ps_quiet():
+                used[0] += args[0]
+            return bytearray(result)
         if isinstance(value, _PSStream) and name == "toarray" and not args:
             return value.data
         if not isinstance(value, tuple):
             return None
+        if value[0] == "type" and name == "getmethod" and args and isinstance(args[0], str):
+            return ("method", value[1], args[0].casefold())
+        if value[0] == "type" and name == "getconstructor":
+            return ("constructor", value[1])
+        if value[0] == "constructor" and name == "invoke" and len(args) == 1 and isinstance(args[0], (list, tuple)):
+            return self.ps_construct(value[1], list(args[0]))
+        if value[0] == "method" and name == "invoke" and len(args) == 2 and isinstance(args[1], (list, tuple)):
+            return self.ps_static(value[1], value[2], list(args[1]))
+        if value == ("invoke-command",) and len(args) == 1 and isinstance(args[0], str):
+            if name in ("newscriptblock", "expandstring"):
+                return ("scriptblock", args[0]) if name == "newscriptblock" else self.ps_expand(args[0])
         if value == ("wscript.shell",) and name == "createshortcut" and len(args) == 1 and isinstance(args[0], str):
             return ("shortcut", args[0], {})
         if value[0] == "regkey" and name in ("opensubkey", "createsubkey") and args and isinstance(args[0], str):
@@ -488,11 +623,11 @@ class PowerShell:
                 return _ps_text(data, value[2])
         if value[0] == "cipher" and name == "createdecryptor" and len(args) in (0, 2):
             _, kind, fields = value
-            if set(fields) - {"key", "iv", "mode", "padding"}:
+            if set(fields) - {"key", "iv", "mode", "padding", "blocksize", "keysize"}:
                 return None
             key, iv = args if args else (fields.get("key"), fields.get("iv"))
             key, iv = _ps_bytes(key), _ps_bytes(iv)
-            mode, padding = fields.get("mode", "cbc"), fields.get("padding", "pkcs7")
+            mode, padding = str(fields.get("mode", "cbc")).casefold(), str(fields.get("padding", "pkcs7")).casefold()
             sizes, block = ((16, 24, 32), 16) if kind == "aes" else ((16, 24), 8)
             if key and len(key) in sizes and iv and len(iv) == block and mode in ("cbc", "ecb") and padding in ("none", "pkcs7"):
                 if kind == "tripledes":
@@ -533,7 +668,7 @@ class PowerShell:
         if (data is None and absolute and self.path and absolute.casefold() == self.path.casefold()
                 and self.world.state(absolute, "original") == "original"):
             data = getattr(self, "ps_source", None)
-        if data is not None and self.world.within(len(data) <= MAX_SCRIPT) and self.world.spend(len(data)):
+        if data is not None and self.world.within(len(data) <= self.ps_size) and self.world.spend(len(data)):
             return data
         return None
 
@@ -584,7 +719,7 @@ class PowerShell:
             with ZipFile(BytesIO(data)) as archive:
                 entries = archive.infolist()
                 size = sum(item.file_size for item in entries)
-                if not self.world.within(len(entries) <= MAX_SCRIPT_LINES and size <= MAX_SCRIPT) or not self.world.spend(size):
+                if not self.world.within(len(entries) <= MAX_SCRIPT_LINES and size <= self.ps_size) or not self.world.spend(size):
                     self.world.affect(root, tree=True)
                     return
                 self.mkdir(root, guard, force=True)
@@ -701,11 +836,25 @@ class PowerShell:
 
     def ps_stream_call(self, part, guard):
         """Write, WriteLine, Flush, Close or Dispose of a stream that writes a file. True when the statement was one."""
-        method = PS_STREAM_METHOD.search(_script_code(part, ".ps1", mask_strings=True))
+        method = PS_STREAM_METHOD.search(_ps_outer(part))
         stream = method and self.ps_assigned(re.sub(r"(?i)^\s*\[void\]\s*", "", part[:method.start()]))
+        name = method and method[1].casefold()
+        if isinstance(stream, tuple) and stream[0] == "encrypted":
+            # What is written into a decrypting stream comes out in the clear behind it, when the last block is closed.
+            _, target, decryptor, held = stream
+            if name == "write":
+                args = _call_values(part[method.end():], ".ps1", self)
+                chunk = _ps_bytes(args[0]) if args else None
+                if chunk is None or guard or len(args) == 3 and not (type(args[1]) is int and type(args[2]) is int):
+                    held[0] = None
+                elif held[0] is not None:
+                    held[0] += chunk[args[1]:args[1] + args[2]] if len(args) == 3 else chunk
+            elif name in ("flushfinalblock", "close", "dispose") and held[0] and self.world.spend(len(held[0]) * 16):
+                data = _ps_decrypt(*decryptor[1:], bytes(held[0]))
+                target.data, held[0] = data, bytearray()
+            return True
         if not isinstance(stream, (_PSFile, _PSStream)):
             return False
-        name = method[1].casefold()
         if isinstance(stream, _PSStream):
             if name == "seek":  # Back to where the reading starts, after the stream was filled.
                 args = _call_values(part[method.end():], ".ps1", self)
@@ -801,12 +950,15 @@ class PowerShell:
         for line in self.world.limit(lines, MAX_SCRIPT_STARTS):
             yield f"powershell register-wmiconsumer -name {_ps_quote(name)} -command {_ps_quote(line)}", guard, self.cwd
 
+    def ps_see(self, part, before, piped):
+        """Each statement as it is reached. The reader of a script that is the input itself names its steps."""
+
     def ps_hosted(self, engine, code):
         """The starts of a script for Windows Script Host. The reader of every kind of script knows how."""
         return ()
 
     def ps_side_method(self, part, guard):
-        method = PS_SIDE_METHOD.search(_script_code(part, ".ps1", mask_strings=True))
+        method = PS_SIDE_METHOD.search(_ps_outer(part))
         if not method:
             return False
         args = _call_values(part[method.end():], ".ps1", self)
@@ -820,6 +972,17 @@ class PowerShell:
                 else:
                     value.reverse()
                 return True
+        if (kind == "buffer" and name == "blockcopy" or kind == "array" and name == "copy") and len(args) in (3, 5):
+            source, start, target, at, length = args if len(args) == 5 else (args[0], 0, args[1], 0, args[2])
+            if not isinstance(target, (list, bytearray)):
+                return False
+            fits = (isinstance(source, PS_SEQUENCE) and all(type(number) is int and number >= 0 for number in (start, at, length))
+                    and start + length <= len(source) and at + length <= len(target) and self.world.spend(length))
+            if guard or not fits:
+                self.ps_invalidate(target)
+            else:
+                target[at:at + length] = source[start:start + length]
+            return True
         if kind == "io.compression.zipfile" and name == "extracttodirectory" and len(args) in (2, 3):
             self.ps_archive(args[0], args[1], len(args) == 3 and args[2] is True, guard or len(args) == 3 and type(args[2]) is not bool)
             return True
@@ -874,7 +1037,7 @@ class PowerShell:
                 pass
         if method.endswith("lines") and isinstance(value, list) and all(isinstance(item, str) for item in value):
             size = sum(map(len, value)) + 2 * len(value)
-            value = "".join(item + "\r\n" for item in value) if self.world.within(size <= MAX_SCRIPT) else None
+            value = "".join(item + "\r\n" for item in value) if self.world.within(size <= self.ps_size) else None
         append = method.startswith("append")
         if method.endswith(("text", "lines")) and isinstance(value, str):
             encoding = ("encoding", "utf-8") if len(values) == 2 else values[2]
@@ -974,8 +1137,8 @@ class PowerShell:
 
         value = re.sub(PS_HERE + r"""|'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|\x60.|\$(?:\{[\w:]+\}|[\w:]+)[\\/\w.-]*""",
                        token, text, flags=re.S)
-        self.world.within(len(value) <= MAX_SCRIPT)
-        return value[:MAX_SCRIPT]
+        self.world.within(len(value) <= self.ps_size)
+        return value[:self.ps_size]
 
     def ps_assigned(self, expression, depth=0):
         """What an assignment stores: a text, a number, a list or a table. None when a command gives it or it is unknown."""
@@ -988,6 +1151,8 @@ class PowerShell:
 
     def ps_assignment_value(self, expression, depth):
         expression = expression.strip()
+        if expression.startswith(","):  # ",x" hands an array on as one thing.
+            expression = expression[1:].lstrip()
         expression = self.ps_head(expression)
         expression = re.sub(r"(?i)^\[(?:ordered|pscustomobject|psobject|hashtable|system\.collections\.hashtable)\]\s*(?=@\{)",
                             "", expression)
@@ -995,9 +1160,23 @@ class PowerShell:
             inside, tail = _group(expression.lstrip("@"), "(", ")")
             if not tail.strip():
                 return self.ps_assigned(inside, depth + 1)
-        if match := re.fullmatch(r"(?i)(?:get-variable|gv)\s+(?:-name\s+)?['\"]?(\w+)['\"]?(\s+-va\w*)?", expression):
-            value = self.names.get("$" + match[1].casefold())
-            return value if match[2] or value is None else {"name": match[1], "value": value}
+        if match := re.fullmatch(r"(?i)(?:get-variable|gv|variable|get-item\s+variable:|gi\s+variable:)"
+                                 r"\s*(?:-name\s+)?['\"]?([\w*?]+)['\"]?(\s+-va\w*)?",
+                                 expression):
+            name = match[1]
+            if "*" in name or "?" in name:  # Obfuscators spell a command with letters of the name of a variable.
+                fits = [known for known in PS_VARIABLES if fnmatchcase(known.casefold(), name.casefold())]
+                name = fits[0] if len(fits) == 1 else ""
+            value = self.names.get("$" + name.casefold(), PS_VARIABLES.get(name))
+            return value if match[2] or value is None else {"name": name, "value": value}
+        if match := re.fullmatch(r"\+\+\s*(\$\w+)", expression):
+            key = match[1].casefold()
+            if type(self.names.get(key)) is int:
+                value = self.names[key] + 1
+                if not self.quiet:
+                    self.names[key] = value
+                return value
+            return None
         if match := re.fullmatch(r"(?i)split-path\s+(.+)", expression, re.S):
             position, options, switches, unknown = _ps_parameters(self.ps_literals(match[1]), ("path", "literalpath"),
                                                                   ("parent", "leaf"))
@@ -1026,13 +1205,18 @@ class PowerShell:
         if content is not None:
             return content
         if match := re.fullmatch(r"(?i)new-object\s+(?:(-comobject|-typename)\s+)?"
-                                 r"""('(?:''|[^'])*'|"[^"]*"|[\w.]+(?:\[\])?)(.*)""", expression, re.S):
-            kind, rest = _ps_value(match[2]).casefold(), match[3].strip()
+                                 r"""('(?:''|[^'])*'|"[^"]*"|\$\w+|[\w.]+(?:\[\])?)(.*)""", expression, re.S):
+            kind, rest = match[2], match[3].strip()
+            kind = self.names.get(kind.casefold()) if kind.startswith("$") else _ps_value(kind)
+            if not isinstance(kind, str):
+                return None
+            kind = kind.casefold()
             if match[1] and match[1].casefold() == "-comobject":
                 return (kind,) if kind in ("wscript.shell", "shell.application") and not rest else None
             rest = re.sub(r"(?i)^-(?:argumentlist|args)\s+", "", rest)
-            if rest.startswith("(") and not _group(rest, "(", ")")[1].strip():
-                rest = _group(rest, "(", ")")[0]
+            opened = rest.removeprefix("@")
+            if opened.startswith("(") and not _group(opened, "(", ")")[1].strip():
+                rest = _group(opened, "(", ")")[0]
             inner = rest.strip()
             while inner.startswith("(") and (group := _group(inner, "(", ")"))[0] and not group[1].strip():
                 inner = group[0].strip()
@@ -1073,8 +1257,12 @@ class PowerShell:
                     return None
                 table[key] = self.ps_assigned(entry[2], depth + 1)
             return table if cuts == self.world.cuts else None
-        if PS_NUMBERS.fullmatch(expression) and self.world.spend(len(expression)):
-            return [int(item, 0) for item in expression.split(",")]
+        if PS_JOINED.fullmatch(expression) and self.world.spend(len(expression)):  # One long list, written in parts.
+            return [int(item, 0) for item in re.findall(r"0[xX][\da-fA-F]+|\d+", expression)]
+        listed = expression.lstrip("@")
+        listed = listed[1:-1].strip() if listed.startswith("(") and listed.endswith(")") else expression
+        if PS_NUMBERS.fullmatch(listed) and self.world.spend(len(listed)):  # Too long to be read token by token.
+            return [int(item, 0) for item in listed.split(",")]
         value = _value(expression, ".ps1", self) if expression else None
         cuts = self.world.cuts
         parts = list(self.world.limit(_commas(expression, ".ps1"), MAX_TOKENS)) if value is None else ()
@@ -1103,6 +1291,7 @@ class PowerShell:
         """A function of one element and its position for the arithmetic of a decoding loop, and whether it gives
         characters. None when the expression is anything else. element and position are patterns."""
         text, chars = expression.strip().rstrip(";"), False
+        text = re.sub(r"\[\s*\(([^()\[\]]*%[^()\[\]]*)\)\s*\]", r"[\1]", text)  # $k[($i % $k.Length)]
         if len(text) > 400:
             return None
         if cast := re.match(r"(?i)\[char\]\s*(?=\()", text):
@@ -1146,7 +1335,7 @@ class PowerShell:
             if not match:
                 return None
             at = match.end()
-            number, sign, cast, name, length = match.groups()
+            number, cast, sign, name, length = match.groups()
             if number:
                 tokens.append(("n", int(number, 0)))
             elif sign:
@@ -1176,6 +1365,9 @@ class PowerShell:
                         raise ValueError
                     cursor[0] += 1
                     return inner
+                if kind == "-bnot":
+                    inner = parse(level, depth + 1)
+                    return lambda e, i, a=inner: ~a(e, i)
                 if kind == "n":
                     return lambda e, i, value=value: value
                 if kind == "e":
@@ -1214,7 +1406,12 @@ class PowerShell:
 
     def ps_decode_loop(self, variable, count, body, guard):
         """A loop whose variable runs from 0 to count and whose one statement decodes an element. True when applied."""
-        body = body.strip().rstrip(";").strip()
+        body = self.ps_member_names(body.strip().rstrip(";").strip())
+        # The length of a key is often kept in a variable of its own.
+        body = re.sub(r"%\s*(\$\w+)(?![\w.])", lambda m: f"% {value}" if type(value := self.names.get(m[1].casefold())) is int else m[0], body)
+        # A place in a key that is worked out first, as in "$p = $i % $key.Length; $d[$i] = $c[$i] -bxor $key[$p]".
+        if first := re.match(r"(\$\w+)\s*=\s*([^;=\n\[]+%[^;=\n\[]+?)\s*[;\n]\s*(?=\$)", body):
+            body = re.sub(re.escape(first[1]) + r"(?!\w)", lambda _: first[2], body[first.end():], flags=re.I)
         match = re.fullmatch(r"(\$\w+)\s*(?:\[\s*" + re.escape(variable) + r"\s*\]\s*=|(\+=))\s*(.+)", body, re.I | re.S)
         if guard or not match or "\n" in body:
             return False
@@ -1244,6 +1441,59 @@ class PowerShell:
         else:
             return False
         return True
+
+    def ps_emitting_loop(self, variable, count, body, guard):
+        """A loop that gives back one decoded element for each place, as in $(for(...){[char]($d[$i] -bxor 7)})."""
+        body = body.strip().rstrip(";").strip()
+        if guard or self.ps_results is None or re.search(r"[\n;|]|^\s*\$[\w:]+(?:\s*\[[^\]]*\])?\s*[-+]?=", body):
+            return False
+        body = self.ps_inline(body)
+        source = re.search(r"(?i)(\$\w+)\s*\[\s*" + re.escape(variable) + r"\s*\]", body)
+        data = source and self.names.get(source[1].casefold())
+        if not isinstance(data, (str, *PS_SEQUENCE)):
+            return False
+        mapping = self.ps_map(body, re.escape(source[1]) + r"\s*\[\s*" + re.escape(variable) + r"\s*\]",
+                              re.escape(variable) + r"(?!\w)", count)
+        result = mapping and self.ps_mapped(data, mapping, count)
+        if result is None:
+            return False
+        self.ps_results.extend(result)
+        return True
+
+    def ps_inline(self, text):
+        """Calls of a function that is one expression, written as that expression, so that a decoding loop can be read."""
+        for name, (body, _, params) in list(self.functions.items()):
+            body = body.strip().rstrip(";").strip()
+            if name not in text.casefold() or not params.startswith("(") or len(body) > 200 or re.search(r"[\n;{}|=]", body):
+                continue
+            declared = [re.sub(r"\[[\w.\[\]]+\]", "", part).strip() for part in _group(params, "(", ")")[0].split(",")]
+            for _ in range(8):
+                call = re.search(r"(?i)(?<![\w$-])" + re.escape(name) + r"(?=\s)", text)
+                if not call:
+                    break
+                rest, values = text[call.end():], []
+                for _ in declared:
+                    rest = rest.lstrip()
+                    if rest.startswith("("):
+                        inside, rest = _group(rest, "(", ")")
+                        values.append(f"({inside})")
+                    elif word := re.match(r"\$\w+|\d+", rest):
+                        values.append(word[0])
+                        rest = rest[word.end():]
+                if len(values) != len(declared) or not all(re.fullmatch(r"\$\w+", key) for key in declared):
+                    break
+                table = dict(zip((key.casefold() for key in declared), values))
+                written = re.sub(r"\$\w+", lambda m: table.get(m[0].casefold(), m[0]), body)
+                text = f"{text[:call.start()]}({written}){rest}"
+        return text
+
+    def ps_member_names(self, part):
+        """A member whose name sits in a variable, and a method reached through itself, written the plain way."""
+        def named(match):
+            value = self.names.get(match[1].casefold())
+            return "." + value if isinstance(value, str) and re.fullmatch(r"[A-Za-z_]\w{0,40}", value) else match[0]
+        part = re.sub(r"(?<=[\w)\]}])\.\(\s*(\$\w+)\s*\)", named, part)
+        return re.sub(r"(?i)\.invoke\.invoke\(\s*\$null\s*,\s*@\(\s*\)\s*\)", ".Invoke()", part)
 
     def ps_head(self, text, uncertainty=None):
         """Resolve a cmdlet invoked through an alias, quoted name or scalar expression."""
@@ -1282,6 +1532,61 @@ class PowerShell:
             return "& " + _ps_quote(aliases) + rest[end:]
         return text
 
+    def ps_inner_calls(self, rest, guard, depth):
+        """Run the calls of functions that stand in parentheses as arguments, and put variables with the answers there."""
+        for number in range(8):
+            masked = _ps_outer(rest)
+            found = next((match for match in re.finditer(r"(?<![\w$)\]])@?\(\s*([\w-]+)(?=\s)", masked)
+                          if match[1].casefold() in self.functions), None)
+            if found is None:
+                break
+            inside, tail = _group(rest[found.start():].lstrip("@"), "(", ")")
+            with self.ps_scope(True), self.ps_result() as result:
+                yield from self.powershell(inside, guard, depth + 1)
+            name = f"ps_answer{depth}_{number}"
+            self.names["$" + name] = self.ps_result_value(result)
+            rest = f"{rest[:found.start()]}${name}{tail}"
+        return rest
+
+    def ps_arguments(self, rest):
+        """The values of the arguments that stand behind the name of a function."""
+        held = []
+
+        def hold(match):  # Bytes and objects cannot be written out as text, so they are handed over as they are.
+            value = self.ps_assigned(match[0]) if "." in match[0] else self.names.get(match[0].casefold())
+            if value is None or isinstance(value, (str, int)) or match.string.count('"', 0, match.start()) % 2:
+                return match[0]
+            held.append(value)
+            return f"'\ue000{len(held) - 1}'"
+
+        rest = re.sub(r"(?<!\S)\$\w+(?:\.\w+)?(?!\S)", hold, rest)
+        start = 0
+        for _ in range(16):  # A list or bytes written in parentheses stay one argument.
+            if not (found := re.compile(r"(?<!\S)@?\(").search(_ps_outer(rest), start)):
+                break
+            _, tail = _group(rest[found.end() - 1:], "(", ")")
+            end = len(rest) - len(tail)
+            value = self.ps_assigned(rest[found.start():end]) if not tail or tail[0].isspace() else None
+            start = end
+            if isinstance(value, (list, bytes, bytearray)):
+                held.append(value)
+                rest = f"{rest[:found.start()]}'\ue000{len(held) - 1}'{rest[end:]}"
+                start = found.start() + 1
+        tokens = PS_TOKEN.findall(self.ps_literals(rest, unknown_values=True, arrays=True, numbers=True))
+        # A number written bare is a number for the function too.
+        values = [None if token == "$unknown" else int(token, 0) if PS_BARE_NUMBER.fullmatch(token) else _ps_value(token)
+                  for token in tokens]
+        return [held[int(value[1:])] if isinstance(value, str) and value[:1] == "\ue000" else value for value in values]
+
+    def ps_block_args(self, tail):
+        """The arguments behind a block that is called where it stands."""
+        tail = tail.strip()
+        if tail.startswith("("):
+            inside, after = _group(tail, "(", ")")
+            if not after.strip():
+                return [self.ps_assigned(inside)]
+        return self.ps_arguments(tail) if tail else []
+
     def ps_bind(self, params, args):
         declared = []
         for part in self.world.limit(_commas(params, ".ps1"), MAX_MENTIONS):
@@ -1308,8 +1613,11 @@ class PowerShell:
             value = named[key] if key in named else False if key in switches else next(values, missing)
             if value is missing:
                 value = self.ps_assigned(default) if default is not None else None
-            if isinstance(value, str) and cast and cast.casefold() in ("byte", "int", "int32"):
+            if isinstance(value, str) and cast and cast.casefold() in ("byte", "int", "int32", "char[]", "byte[]"):
                 value = _value(f"[{cast}]" + _ps_quote(value), ".ps1", self)
+            elif (cast and cast.casefold() == "char[]" and isinstance(value, PS_SEQUENCE) and len(value) <= self.ps_size
+                    and all(type(item) is int and 0 <= item < 0x10000 for item in value)):
+                value = [chr(item) for item in value]
             self.names[key] = value
         self.arguments = tuple(values)
 
@@ -1377,14 +1685,16 @@ class PowerShell:
             prior = old[at]
         else:
             prior = old
-        if op != "=" and not guard:
+        if op == "+=" and not guard and key not in names and not index and isinstance(value, (str, int)):
+            pass  # Nothing was there before, so the sum is what is added.
+        elif op != "=" and not guard:
             if type(prior) is int and (type(value) is int or op in ("++", "--")):
                 value = prior + (1 if op == "++" else -1 if op == "--" else value if op == "+=" else -value)
             elif op == "+=" and isinstance(prior, str) and isinstance(value, str):
-                value = prior + value if self.world.within(len(prior) + len(value) <= MAX_SCRIPT) else None
+                value = prior + value if self.world.within(len(prior) + len(value) <= self.ps_size) else None
             elif op == "+=" and isinstance(prior, PS_SEQUENCE) and value is not None:
                 more = value if isinstance(value, PS_SEQUENCE) else [value]
-                value = [*prior, *more] if self.world.within(len(prior) + len(more) <= MAX_SCRIPT) else None
+                value = [*prior, *more] if self.world.within(len(prior) + len(more) <= self.ps_size) else None
             else:
                 value = None
         if cast:
@@ -1451,7 +1761,8 @@ class PowerShell:
 
     def ps_emitted(self, value, guard, piped=False):
         if self.ps_results is not None and not piped:
-            self.ps_results.extend([None] if guard else value if isinstance(value, PS_SEQUENCE) else [value])
+            # Bytes stay together: what takes them gets them back as bytes, however many they are.
+            self.ps_results.extend([None] if guard else value if isinstance(value, (list, range)) else [value])
 
     def ps_result_value(self, items):
         if None in items:
@@ -1459,11 +1770,28 @@ class PowerShell:
         return items[0] if len(items) == 1 else items
 
     def ps_function_call(self, text):
-        if match := re.match(r"(?:\.\s+)?([\w-]+)(?=\s|$)", text):
+        if match := re.match(r"(?:\.\s+)?([\w-]+)(?=[\s(]|$)", text):
             name = match[1].casefold()
             if name in self.functions:
                 return name, text[match.end():]
+        # A static method of a class that the script declares: "[Name]::Method($a, $b)".
+        if match := re.match(r"\s*(\[[\w.]+\]\s*::\s*\w+)\s*(?=\()", text):
+            name = re.sub(r"\s+", "", match[1].casefold())
+            if name in self.functions and not _group(text[match.end():], "(", ")")[1].strip():
+                return name, text[match.end():]
         return None
+
+    def ps_class(self, part, body):
+        """Keep the static methods of a class like functions, so that a call of one runs what stands in it."""
+        if not (declared := re.match(r"(?i)class\s+(\w+)", part)):
+            return
+        masked = _script_code(body, ".ps1", mask_strings=True)
+        methods = re.finditer(r"(?i)\bstatic\s+(?:hidden\s+)?(?:\[[\w.\[\], ]+\]\s*)?(\w+)\s*(?=\()", masked)
+        for method in self.world.limit(methods, MAX_MENTIONS):
+            params, tail = _group(body[method.end():], "(", ")")
+            inside, _ = _group(tail.lstrip(), "{", "}")
+            name = f"[{declared[1]}]::{method[1]}".casefold()
+            self.functions[name] = [inside, True, f"({params})"]  # The class itself is walked, so it counts as read.
 
     def ps_invoke(self, part, word, called, piped, pipe_value):
         """The code, local-scope flag and arguments of a local script invocation."""
@@ -1488,7 +1816,7 @@ class PowerShell:
             source = value[1] if local and isinstance(value, tuple) and value[0] == "scriptblock" else None
             args = opts.get("argumentlist", ())
             return source, "nolocalscope" not in switches, args if isinstance(args, tuple) else (args,)
-        if invoke := re.search(r"\.(invoke|invokereturnasis|invokescript)\s*(?=\()", _script_code(part, ".ps1", mask_strings=True), re.I):
+        if invoke := re.search(r"\.(invoke|invokereturnasis|invokescript)\s*(?=\()", _ps_outer(part), re.I):
             owner = self.ps_assigned(part[:invoke.start()])
             if isinstance(owner, tuple) and owner[0] == "scriptblock" and invoke[1].casefold() != "invokescript":
                 args, tail = _group(part[invoke.end():], "(", ")")
@@ -1585,11 +1913,14 @@ class PowerShell:
             ended = yield from self.powershell(init, guard, depth)
             if ended:
                 return ended
-            start = re.fullmatch(r"(?i)\s*(?:\[int\]\s*)?(\$\w+)\s*=\s*0\s*", init)
-            bound = start and re.fullmatch(r"(?i)\s*" + re.escape(start[1]) + r"\s+-lt\s+(.+?)\s*", test)
+            start = re.fullmatch(r"(?i)\s*(?:\[int\]\s*)?(\$\w+)\s*=(?!=)[^=]+", init)
+            if start and self.names.get(start[1].casefold()) != 0:
+                start = None
+            bound = start and re.fullmatch(r"(?i)\s*" + re.escape(start[1]) + r"\s*-lt(?![a-z])\s*(.+?)\s*", test)
             if bound and update.strip().casefold() in (start[1].casefold() + "++", "++" + start[1].casefold()):
                 count = _value(bound[1], ".ps1", self)
-                if type(count) is int and self.ps_decode_loop(start[1], count, body, guard):
+                if type(count) is int and (self.ps_decode_loop(start[1], count, body, guard)
+                                           or self.ps_emitting_loop(start[1], count, body, guard)):
                     return
             elif bound and re.fullmatch(r"(?i)\s*" + re.escape(start[1]) + r"\s*\+=\s*2\s*", update):
                 if self.ps_hex_loop(start[1], _value(bound[1], ".ps1", self), body, guard):
@@ -1598,14 +1929,24 @@ class PowerShell:
             test, update = _group((head[5:] if word == "while" else re.sub(r"(?i)^\s*(?:while|until)\s*", "", tail)).lstrip(),
                                   "(", ")")[0], ""
         test = test.strip()
+        # "while ($i -lt $n) { ...; $i++ }" is a counting loop in other words.
+        if word == "while" and (bound := re.fullmatch(r"(?i)(\$\w+)\s*-lt(?![a-z])\s*(.+)", test)):
+            counted = re.fullmatch(r"(?s)(.*?)[;\n]\s*(?:" + re.escape(bound[1]) + r"\s*\+\+|\+\+\s*" + re.escape(bound[1])
+                                   + r")\s*;?\s*", _script_code(body, ".ps1"), re.I)
+            if counted and self.names.get(bound[1].casefold()) == 0:
+                count = _value(bound[2], ".ps1", self)
+                if type(count) is int and self.ps_decode_loop(bound[1], count, counted[1], guard):
+                    self.names[bound[1].casefold()] = count
+                    return
         negate = word == "do" and tail.strip().casefold().startswith("until")
-        for i in range(PS_LOOP_LIMIT + 1):
+        limit, endless = self.ps_rounds(test, body) if word != "for" or not test else (self.ps_loop_limit, False)
+        for i in range(limit + 1):
             known = True if word == "do" and not i else self.ps_test(test) if test else True if word == "for" else None
             if negate and i and known is not None:
                 known = not known
             if known is False:
                 return
-            if not self.world.within(i < PS_LOOP_LIMIT) or not self.step(test):
+            if endless and i >= limit or not self.world.within(i < limit and self.ps_worth(i)) or not self.step(test):
                 return "maybe break"
             ended = yield from self.powershell(body, guard or known is None, depth)
             if ended in ("break", "maybe break"):
@@ -1617,10 +1958,18 @@ class PowerShell:
             if known is None or guard:
                 return
 
-    def ps_literals(self, part, unknown_values=False, arrays=False, binary=False):
+    def ps_worth(self, rounds):
+        """Whether a loop that has run this often is still worth another round."""
+        return True
+
+    def ps_rounds(self, test, body):
+        """How often to follow a loop, and whether it has no end by the look of it."""
+        return self.ps_loop_limit, False
+
+    def ps_literals(self, part, unknown_values=False, arrays=False, binary=False, numbers=False):
         """The statement with each value that can be told written in its place."""
-        self.world.within(len(part) <= MAX_SCRIPT)
-        part = part[:MAX_SCRIPT]
+        self.world.within(len(part) <= self.ps_size)
+        part = part[:self.ps_size]
         reader = _Value(part, ".ps1", self)
         if not reader.complete:
             return "$unknown"
@@ -1648,10 +1997,10 @@ class PowerShell:
                     end = reader.tokens[reader.at - 1].end()
                     plain = reader.at == start + 1 and token[0] in "'\"" and "$(" not in token and "`" not in token
                     if isinstance(value, (str, int)) and type(value) is not bool and not plain and part[end:end + 1] in ("", " ", "\t", "\n", "\r", ")", ",", ";"):
-                        written = _ps_quote(str(value))
+                        written = str(value) if numbers and type(value) is int and value >= 0 else _ps_quote(str(value))
                     elif arrays and (isinstance(value, list) and all(isinstance(item, str) for item in value)
                                      or binary and isinstance(value, PS_SEQUENCE) and all(type(item) is int for item in value)):
-                        if self.world.within(len(value) <= MAX_SCRIPT // 6):
+                        if self.world.within(len(value) <= self.ps_size // 6):
                             written = ",".join(_ps_quote(str(item)) for item in value) or "$unknown"
                         else:
                             written = "$unknown"
@@ -1780,7 +2129,7 @@ class PowerShell:
         """A list of texts and numbers as the file cmdlets write it: one to a line. Anything else stays as it is."""
         if not isinstance(value, list) or not all(isinstance(item, (str, int)) for item in value):
             return value
-        fits = self.world.spend(len(value)) and self.world.within(sum(len(str(item)) + 2 for item in value) <= MAX_SCRIPT)
+        fits = self.world.spend(len(value)) and self.world.within(sum(len(str(item)) + 2 for item in value) <= self.ps_size)
         return "\r\n".join(map(str, value)) if fits else None
 
     def ps_content(self, text):
@@ -1909,10 +2258,18 @@ class PowerShell:
             body, tail = _group(text, "(", ")")
             if body and not tail.strip():
                 return self.ps_test(body, depth + 1)
+        if (match := re.fullmatch(r"(?is)(.+?)\s-ne\s+(\$\w+)", text)) and self.ps_never_set(match[2]):
+            left = _value(match[1], ".ps1", self)  # "until the next one is nothing".
+            if isinstance(left, (str, int)):
+                return left != ""
         value = _value(text, ".ps1", self)
         if isinstance(value, (str, bool, int)) and not isinstance(value, _Drawn):
             return bool(value)
         return self.condition(self.ps_expand(text))
+
+    def ps_never_set(self, name):
+        """Whether nothing in the script gives this variable a value, so that it is $null."""
+        return False
 
     def ps_items(self, text):
         word, *tail = text.split(None, 1)
@@ -1965,9 +2322,16 @@ class PowerShell:
                     names[key] = None
                 self.ps_doubted = None
 
+    def ps_quiet(self):
+        """Whether an expression is only looked at, so that reading must not move a stream on."""
+        return False
+
+    ps_size = MAX_SCRIPT  # The longest text or array that is kept.
+    ps_depth_limit = MAX_SHELLS * 2  # Blocks and scripts inside each other.
+
     def ps_statements(self, code, doubtful, depth):
         """Follow conditions, blocks and functions. Returns how the code may have ended early."""
-        if not self.world.within(depth <= MAX_SHELLS * 2) or not self.world.spend(len(code)):
+        if not self.world.within(depth <= self.ps_depth_limit) or not self.world.spend(len(code)):
             return
         self.wmi = self.wmi or "win32_process" in code.casefold()
         leaving, previous, prev_value, prev_assignment = None, "", None, None
@@ -1989,6 +2353,8 @@ class PowerShell:
             if not part:
                 piping = piping or before == "|"  # "| & name" comes as an empty statement and the call.
                 continue
+            if ".(" in part or ".invoke.invoke" in part.casefold():
+                part = self.ps_member_names(part)
             fed, piping = before == "|" or piping and before == "&", False
             guard = doubtful or before in ("&&", "||")
             self.ps_guard = guard or self.doubtful
@@ -2001,11 +2367,16 @@ class PowerShell:
             self.ps_guard = guard or self.doubtful
             if before != "&" or normalized != "& " + part:
                 part = normalized
+            if "get-random" in part.casefold():  # All of a list in random order: the same items.
+                part = PS_SHUFFLE.sub(r"\1", part)
+            if part.startswith(","):  # ",$value" hands an array on as one thing.
+                part = part[1:].lstrip()
             if ".read" in part.casefold():  # What a stream reads into a buffer is not known.
                 for name in re.findall(r"(?i)\.read(?:async)?\s*\(\s*(\$\w+)\s*,", _script_code(part, ".ps1", mask_strings=True)):
                     self.names[name.casefold()] = None
             if self.ps_default_encoding == "cp1252" and (alias := PS_WEB_ALIAS.match(part)):
                 part = "invoke-webrequest" + part[alias.end():]
+            self.ps_see(part, before, piped)
             self.ps_nested_requests(part, guard)
             if ">" in part:
                 part, output, append = _ps_redirect(part)
@@ -2021,6 +2392,10 @@ class PowerShell:
                 guard = guard or bool(uncertainty)
                 self.ps_guard = guard or self.doubtful
                 value = self.ps_assigned(part)
+                if value is None and self.functions and "(" in part:  # A call of a function inside the expression.
+                    called = yield from self.ps_inner_calls(part, guard, depth)
+                    if called != part:
+                        part, value = called, self.ps_assigned(called)
                 if value is not None or assignment[4] in ("++", "--"):
                     if not pipes:
                         self.ps_store(assignment, value, chancy, doubtful)
@@ -2034,6 +2409,11 @@ class PowerShell:
                     continue
                 if not self.ps_function_call(part):
                     self.ps_store(assignment, None, guard)
+            if self.functions and re.match(r"(?i)(?:if|while|elseif)\s*\(", part):
+                # "if (($answer = fetch $list) ...)" calls the function before it looks at the answer.
+                for call in PS_ASSIGNED_CALL.finditer(_ps_outer(part)):
+                    if call[1].casefold() in self.functions:
+                        yield from self.powershell(part[call.start(0) + 1:call.end() - 1], guard, depth + 1)
             condition = re.match(r"if\s*(?=\()", part, re.I)
             if condition:
                 test, branches = _group(part[condition.end():], "(", ")")
@@ -2140,6 +2520,20 @@ class PowerShell:
                 continue
             if word == "attrib" and self.ps_attributes_command(part[len(word):], guard):
                 continue
+            if isinstance(pipe_value, list) and re.fullmatch(r"(?i)(?:where-object|where|\?)\s*\{\s*\$_\s*\}", part):
+                prev_value = [item for item in pipe_value if item != ""]
+                previous, prev_assignment = part, pipe_assignment
+                if pipe_assignment and not pipes:
+                    self.ps_store(pipe_assignment, prev_value, guard)
+                else:
+                    self.ps_emitted(prev_value, guard, pipes)
+                continue
+            if word == "convertto-securestring" and isinstance(pipe_value, str):
+                prev_value = self.ps_secure(_ps_quote(pipe_value) + part[len(word):])
+                previous, prev_assignment = part, pipe_assignment
+                if pipe_assignment and not pipes:
+                    self.ps_store(pipe_assignment, prev_value, guard)
+                continue
             if word == "out-null" and pipe_assignment:
                 self.ps_store(pipe_assignment, None, guard)
                 continue
@@ -2147,7 +2541,7 @@ class PowerShell:
                 rows = pipe_value if isinstance(pipe_value, list) else [pipe_value]
                 if all(isinstance(row, str) for row in rows):
                     size = sum(map(len, rows)) + 2 * len(rows)
-                    prev_value = "".join(row + "\r\n" for row in rows) if self.world.within(size <= MAX_SCRIPT) else None
+                    prev_value = "".join(row + "\r\n" for row in rows) if self.world.within(size <= self.ps_size) else None
                 previous, prev_assignment = part, pipe_assignment
                 if pipe_assignment and not pipes:
                     self.ps_store(pipe_assignment, prev_value, guard)
@@ -2193,7 +2587,7 @@ class PowerShell:
                 continue
             if self.ps_stream_call(part, guard) or self.ps_side_method(part, guard):
                 continue
-            if PS_NATIVE_THREAD.search(_script_code(part, ".ps1", mask_strings=True)):
+            if PS_NATIVE_THREAD.search(_ps_outer(part)):
                 yield _unknown_start(part), True, self.cwd
                 continue
             if invocation := self.ps_invoke(part, word, before == "&", piped, pipe_value):
@@ -2304,12 +2698,14 @@ class PowerShell:
                     self.functions[name[1].casefold()] = [body, False, params]
                     continue
                 head = part[:block.start()].strip()
+                if word == "class":
+                    self.ps_class(part, body)
                 if word in ("where-object", "where", "select-object", "select") and piped:
                     previous = "? " + piped.partition(" ")[2]
                 if not head and before != "&":
                     previous = part
                     continue
-                invoked = head == "." or not head and before == "&"
+                invoked = head in (".", "&") or not head and before == "&"
                 if word in ("start-job", "start-threadjob"):
                     given = re.sub(r"(?i)(?<!\S)-scr\w*\s*$", "", head[len(word):])  # The block stands after it.
                     _, options, _, _ = _ps_parameters(self.ps_literals(given + " " + tail, arrays=True),
@@ -2327,10 +2723,19 @@ class PowerShell:
                     previous = "start-job"
                     continue
                 if word in ("for", "while", "do", "switch"):
-                    if word == "switch":
-                        ended = yield from self.ps_switch(head, body, guard, depth + 1)
-                    else:
-                        ended = yield from self.ps_loop(word, head, body, tail, guard, depth + 1)
+                    with self.ps_result() if assignment else nullcontext() as result:  # $x = for (...) {...} keeps what it gives.
+                        if word == "switch":
+                            ended = yield from self.ps_switch(head, body, guard, depth + 1)
+                        else:
+                            ended = yield from self.ps_loop(word, head, body, tail, guard, depth + 1)
+                    if assignment and result:
+                        self.ps_store(assignment, self.ps_result_value(result), chancy, doubtful)
+                    if word != "switch":  # "do {...} while (...)$text" has one more statement on the same line.
+                        rest = tail
+                        if word == "do" and (end := re.match(r"(?i)\s*(?:while|until)\s*(?=\()", tail)):
+                            rest = _group(tail[end.end():], "(", ")")[1]
+                        if rest.strip(" \t\r\n;)}") and not ended:
+                            yield from self.powershell(rest, guard, depth)
                     if ended in PS_JUMPS and not (trap and ended == "throw"):
                         return ended
                     leaving = leaving or ended
@@ -2351,7 +2756,7 @@ class PowerShell:
                             body = self.ps_params(body, args if isinstance(args, tuple) else (args,))
                             yield from self.powershell(body, guard or unknown or "asjob" in switches, depth + 1)
                     continue
-                certain = invoked or word in ("try", "do", "finally")
+                certain = invoked or word in ("try", "do", "finally", "begin", "process", "end", "clean")
                 rounds = [None]
                 pipeline = word == "foreach-object" or head.casefold() == "foreach"
                 if pipeline and piped:
@@ -2382,6 +2787,7 @@ class PowerShell:
                     if self.ps_decode_loop("$_", len(rounds), body, guard):
                         continue
                 if pipeline and certain and piped and not guard and len(rounds) > 1:
+                    body = self.ps_inline(body)
                     mapping = self.ps_map(body, r"\$(?:_|psitem)\b", "", len(rounds))
                     result = mapping and self.ps_mapped(rounds, mapping, len(rounds))
                     if result is None and isinstance(rounds, range) and rounds == range(len(rounds)):
@@ -2406,7 +2812,9 @@ class PowerShell:
                     if pipeline:
                         self.names["$_"] = item
                     with self.ps_scope(invoked and head != "."):
-                        if pipeline:
+                        if invoked and re.match(r"\s*(?:\[[^\]]*\]\s*)*param\s*\(", body, re.I):
+                            body = self.ps_params(body, self.ps_block_args(tail))
+                        if pipeline or (invoked or loop) and assignment:
                             with self.ps_result() as result:
                                 ended = yield from self.powershell(body, guard or not certain, depth + 1)
                             collected.extend(result)
@@ -2440,6 +2848,8 @@ class PowerShell:
                     doubtful = doubtful or bool(ended)
                     if not self.steps:
                         break
+                if (invoked or loop) and assignment and collected:
+                    self.ps_store(assignment, self.ps_result_value(collected), chancy, doubtful)
                 if pipeline:
                     cuts = len(rounds) > limit or self.steps <= 0
                     prev_value = None if cuts else self.ps_result_value(collected)
@@ -2453,8 +2863,11 @@ class PowerShell:
                 name, rest = function
                 body, _, params = self.functions[name]
                 self.functions[name][1] = True
-                tokens = PS_TOKEN.findall(self.ps_literals(rest, unknown_values=True, arrays=True))
-                args = [None if token == "$unknown" else _ps_value(token) for token in tokens]
+                if name.startswith("["):  # A method of a class: values between commas.
+                    args = _call_values(rest, ".ps1", self) if re.sub(r"[()\s]", "", rest) else []
+                else:
+                    rest = yield from self.ps_inner_calls(rest, guard, depth)
+                    args = self.ps_arguments(rest)
                 with self.ps_scope(not dot):
                     self.arguments = args
                     if params.startswith("("):
@@ -2467,7 +2880,7 @@ class PowerShell:
                     else:
                         ended = yield from self.powershell(body, guard, depth + 1)
                 if assignment:
-                    self.ps_store(assignment, self.ps_result_value(result), guard)
+                    self.ps_store(assignment, self.ps_result_value(result), chancy, doubtful)
                 if ended in PS_JUMPS - {"return"} and not (trap and ended == "throw"):
                     return ended
                 if ended and ended.removeprefix("maybe ") != "return":
@@ -2476,7 +2889,7 @@ class PowerShell:
             if dot and (target := PS_TOKEN.match(self.ps_literals(part[2:].lstrip()))):
                 path = shell_path(_ps_value(target[0]), self.cwd)
                 if path and path.casefold().endswith(".ps1") and (data := self.read_file(path)) is not None:
-                    if self.world.within(len(data) <= MAX_SCRIPT):
+                    if self.world.within(len(data) <= self.ps_size):
                         prior, self.path = self.path, path
                         source, self.ps_source = getattr(self, "ps_source", None), data
                         try:
@@ -2576,8 +2989,17 @@ class PowerShell:
                 self.world.unknown_command(part, self.cwd, piped)
                 yield "powershell " + part, guard, self.cwd
         if not depth:
-            for body, called, _ in list(self.functions.values()):
+            for body, called, params in list(self.functions.values()):
                 if not called:
                     with self.ps_scope(True), self.world.forecasting(True):
+                        # Parameters take their defaults. The others, switches too, are not known.
+                        before = dict(self.names)
+                        if params.startswith("("):
+                            self.ps_bind(_group(params, "(", ")")[0], ())
+                        else:
+                            body = self.ps_params(body, ())
+                        for name, value in self.names.items():
+                            if value is False and before.get(name) is not False:
+                                self.names[name] = None
                         yield from self.powershell(body, True, 1)
         return leaving
