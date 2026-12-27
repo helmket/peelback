@@ -79,6 +79,31 @@ The CArchive reader extracted 55 members from a PyInstaller 6.22.3 macOS one-fil
 build. Both contained the same compiled entry script. The Python library was packaged only in the one-file CArchive.
 A PyInstaller 5.13.2 build with legacy PYZ encryption reported an encrypted PYZ.
 
+## PyArmor
+
+`tests/rebuild_pyarmor_samples.py` protects six small scripts with the official PyArmor trial and compares each function
+that Peelback opens with what the same Python compiles from the source. It compares the instructions, the values they use,
+where they jump and what catches their exceptions. Names of local variables and line numbers are lost, so they are not
+compared. An instruction that does nothing (`NOP`) is left out.
+
+| PyArmor | Python | Options | Functions that match |
+| --- | --- | --- | --- |
+| 9.3.2 | 3.11.18 | 12 | 21 of 21 with each option |
+| 9.3.2 | 3.12.3 | 12 | 18 of 18 with each option |
+| 9.3.2 | 3.13.18 | 12 | 18 of 18 with each option |
+| 8.5.12 | 3.11.18 | 12 | 21 of 21 with each option |
+| 8.5.12 | 3.12.3 | 12 | 18 of 18 with each option |
+
+The options are the defaults, `--obf-code 0`, `--obf-module 0`, `--no-wrap`, `--assert-call`, `--assert-import`, `--private`,
+`--restrict`, `--enable jit`, `-e` with a date, `--outer`, and `--obf-code 0 --no-wrap --assert-call` together. A script for
+Windows (`--platform windows.x86_64`), one with `--enable themida` and a PyInstaller bundle made with `--pack onefile` opened,
+too. The archive of that bundle was put behind a small Windows program first, because Peelback does not open Linux PyInstaller
+programs.
+
+Not tried: `--mix-str`, `--obf-code 2`, `--enable bcc` and `--enable rft`, which the trial does not allow, other PyArmor
+versions, and Python 3.8 to 3.10 and 3.14. The code covers `--mix-str` and Python 3.8 to 3.14, so results there are unproven.
+Older ways to protect (PyArmor 7 and before) are recognized but not opened.
+
 ## Entry point checks on individual files
 
 Tested with Python 3 and Unicorn 2.1.4. Five packer families were sampled from

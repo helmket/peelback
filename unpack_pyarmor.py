@@ -9,9 +9,11 @@ import struct
 
 
 LIMIT = "PyArmor protects code that Peelback could not see."
-MISSING = "The key is in pyarmor_runtime.pyd (or .so), which was not in this upload. Put both into one ZIP."
+MISSING = "The key is in pyarmor_runtime.pyd (or .so), which is missing. Put the script and that file into one ZIP."
+OTHER = "The runtime library that this script names is missing. The upload holds another one, so Peelback tried the key in that."
 OPENED = "Peelback removed the protection with the key in the runtime library. Local variable names are not the original ones."
 MAX_RUNTIMES = 32
+MAX_PAYLOADS = 16
 MODERN = re.compile(r"pyarmor_runtime(?:_[0-9]{6})?")
 LEGACY = re.compile(r"_?pytransform(?:_v[a-z0-9]+_[0-9]+)?")
 NATIVE = re.compile(r"(?P<module>pyarmor_runtime|_?pytransform(?:_v[a-z0-9]+_[0-9]+)?)(?:\.[\w-]+)?\.(?:so|pyd|dll|dylib)")
@@ -79,41 +81,47 @@ def runtime_key(data):
     return {"key": key, "mix": third[:12].hex()}
 
 
-def marker(names, constants):
-    """A bootstrap name and byte payload together identify the wrapper."""
-    if "__pyarmor__" not in names and "pyarmor" not in names:
-        return None
+def ordinary(names):
+    """Whether these are only the names that PyArmor itself writes, so that nothing else stands around the call."""
+    return all(name in ("__pyarmor__", "pyarmor", "__name__", "__file__") or MODERN.fullmatch(name.rsplit(".", 1)[-1])
+               or LEGACY.fullmatch(name.rsplit(".", 1)[-1]) for name in names)
+
+
+def marker(names, constants, computed=False):
+    """A bootstrap name and byte payload together identify the wrapper. computed is for a payload that no constant holds as a whole."""
     modules = sorted({name.rsplit(".", 1)[-1] for name in names})
+    runtime = any(MODERN.fullmatch(name) for name in modules)
     modern = next((name for name in modules if MODERN.fullmatch(name) and name != "pyarmor_runtime"), None)
     legacy = next((name for name in modules if LEGACY.fullmatch(name) and name != "_pytransform"), None)
-    if "__pyarmor__" not in names and not (legacy and "pyarmor" in names):
-        return None
     payloads = [value for value in constants if type(value) is bytes and len(value) > 8]
-    if any(HEADER.match(value) for value in payloads):
+    if ("__pyarmor__" in names or runtime) and any(HEADER.match(value) for value in payloads):
         return modern or "pyarmor_runtime", "8 or 9"
-    if payloads and not modern:
+    if payloads and not modern and "__file__" in names and ("__pyarmor__" in names or legacy and "pyarmor" in names):
         return legacy or "pytransform", "legacy"
+    if computed and runtime and "__pyarmor__" in names:
+        return modern or "pyarmor_runtime", "8 or 9"
     return None
 
 
 def source_marker(tree):
-    names = set()
-    for stmt in tree.body[:64]:
-        if isinstance(stmt, ast.ImportFrom):
-            names.update((stmt.module or "", *(item.name for item in stmt.names)))
-        call = stmt.value if isinstance(stmt, ast.Expr) else None
-        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or len(call.args) not in (3, 4):
-            continue
-        main, file, payload = call.args[:3]
-        if (call.func.id in ("__pyarmor__", "pyarmor") and isinstance(main, ast.Name) and main.id == "__name__"
-                and isinstance(file, ast.Name) and file.id == "__file__" and isinstance(payload, ast.Constant)):
-            if found := marker(names | {call.func.id}, (payload.value,)):
-                return found, payload.value
-    return None
+    """The wrapper, wherever its call and its payload stand. Returns it, all constants, and whether some payload is no plain constant."""
+    names, constants, calls = set(), [], []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update((getattr(node, "module", None) or "", *(item.name for item in node.names)))
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            names.add(node.id if isinstance(node, ast.Name) else node.attr)
+        elif isinstance(node, ast.Constant):
+            constants.append(node.value)
+        elif isinstance(node, ast.Call) and "__pyarmor__" in (getattr(node.func, "id", None), getattr(node.func, "attr", None)):
+            calls.append(len(node.args) > 2 and isinstance(node.args[2], ast.Constant))
+    computed = not all(calls) or not calls and not any(type(value) is bytes and HEADER.match(value) for value in constants)
+    found = marker(names, constants, computed)
+    return found and (found, constants, computed)
 
 
-def report(found, constants, events, deadline):
-    """Say what the wrapper is, and take the protection off when the key is there. Returns the compiled code then, else None."""
+def report(found, constants, events, deadline, computed=False):
+    """Say what the wrapper is, and take the protection off when the key is there. Returns the compiled code of each payload that opened."""
     module, version = found
     wrapper = f"PyArmor wrapper found ({'legacy format' if version == 'legacy' else 'version ' + version + ' format'})."
     context = getattr(events, "context", {})
@@ -127,30 +135,32 @@ def report(found, constants, events, deadline):
             events.note(f"{wrapper} The input contains the expected runtime filename ({ntpath.basename(path)}).")
             break
     else:
-        missing = MISSING if modern else "The runtime file (_pytransform.so or .dll) was missing. Include both in one ZIP to check the match."
+        missing = (OTHER if context.get("pyarmor_keys") or written else MISSING) if modern else "The runtime file (_pytransform.so or .dll) was missing. Include both in one ZIP to check the match."
         events.note(f"{wrapper} {missing}")
     if version == "legacy":
         events.note("Peelback does not open this older format (PyArmor 7 and before).")
         events.note(LIMIT)
-        return None
+        return {}
     keys = [*context.get("pyarmor_keys", ()), *(runtime_key(data) for data in written.values())]
     usable = [key for key in keys if isinstance(key, dict)]
-    payload = next((value for value in constants if type(value) is bytes and HEADER.match(value)), None)
-    if usable and payload:
+    payloads = list(dict.fromkeys(value for value in constants if type(value) is bytes and HEADER.match(value)))
+    opened, closed = {}, computed or not payloads or len(payloads) > MAX_PAYLOADS
+    if usable:
         from unpack_pyarmor_code import open_script
-        try:
-            data, notes = open_script(payload, usable, deadline)
-        except ValueError as error:
-            events.note(str(error))
-        else:
+        for payload in payloads[:MAX_PAYLOADS]:
+            try:
+                opened[payload], notes = open_script(payload, usable, deadline)
+            except ValueError as error:
+                events.note(str(error))
+                closed = True
+                continue
             events.note(OPENED)
             for note in notes:
                 events.note(note)
-            if notes:
-                events.note(LIMIT)
-            events.layer("unprotected.pyc", data, "code that PyArmor protected", "python-bytecode")
-            return data
+            closed = closed or bool(notes)
+            events.layer("unprotected.pyc", opened[payload], "code that PyArmor protected", "python-bytecode")
     elif keys:
-        events.note(next(key for key in keys if isinstance(key, str)))
-    events.note(LIMIT)
-    return None
+        events.note(keys[0])
+    if closed or not usable:
+        events.note(LIMIT)
+    return opened

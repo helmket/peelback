@@ -515,10 +515,10 @@ class Interpreter:
         from unpack_pyarmor import report, source_marker
         opened = []
         if armor := source_marker(tree):
-            found, payload = armor
-            if data := report(found, (payload,), self.events, self.deadline):
-                from unpack_pyc import read_code
-                opened = [lambda: read_code(data, "unprotected.pyc", self, Scope(self.globals), report=True)]
+            from unpack_pyc import read_code
+            found, constants, computed = armor
+            opened = [lambda data=data: read_code(data, "unprotected.pyc", self, Scope(self.globals), report=True)
+                      for data in report(found, constants, self.events, self.deadline, computed).values()]
         self.kept.append(tree)
         self.latest = 0, len(self.source), tree
         whole = self.deadline

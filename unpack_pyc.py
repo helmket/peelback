@@ -8,7 +8,7 @@ import zlib
 from itertools import islice
 from types import SimpleNamespace
 
-from unpack_pyarmor import marker as pyarmor_marker, report as report_pyarmor
+from unpack_pyarmor import LIMIT as PYARMOR_LIMIT, marker as pyarmor_marker, ordinary, report as report_pyarmor
 from unpack_python import (ERRORS, HOLDERS, MAX_DEPTH, MAX_TURNS, MISSING, PLAIN, UNARY as UNARY_OPERATORS, Bound, Builtin, Class,
                            Compiled, Cut, Error, File, Function, Instance, Jump, Marshal, Raised, Real, Remote, Scope, Unknown, bytecode_version)
 
@@ -394,17 +394,31 @@ def read_code(data, name, reader, scope, hint=None, report=False):
         for item in ("system", "popen", "startfile", "remove", "unlink", "rename", "replace", "rmdir", "getlogin", "kill"):
             if item in names:
                 events.used(f"os.{item}")
-    armor = pyarmor_marker(root["names"], root["consts"]) if "__file__" in root["names"] and "__name__" in root["names"] else None
-    if armor and (opened := report_pyarmor(armor, root["consts"], events, reader.deadline)) and reader.level < MAX_WRAPPERS:
+    opened = {}
+    if armor := pyarmor_marker(names, texts, True):
+        opened = report_pyarmor(armor, [*texts][::-1], events, reader.deadline)
+        if opened and reader.level >= MAX_WRAPPERS:
+            events.note(PYARMOR_LIMIT)
+            opened = {}
         reader.level += 1
         try:
-            return read_code(opened, name, reader, scope, hint, report)
+            inner = [read_code(data, name, reader, scope, hint, report) for data in opened.values()]
         finally:
             reader.level -= 1
+        armor = ordinary(names)  # Other code around the call is read below.
+        for payload in opened:
+            texts.pop(payload)
+    release = minor in MAGICS and int.from_bytes(data[:2], "little") == MAGICS[minor]
+    chosen, decoded = (None, {}) if version and not release or armor and not opened else get_version((root, parser.codes), version, hint, reader)
+    if opened:
+        steps = [(op, detail) for body, _ in decoded.values() for op, _, detail, _, _ in body.values()]
+        calls = sum(op.startswith("CALL") and "IN" not in op if armor else op.startswith("LOAD_") and detail == "__pyarmor__" for op, detail in steps)
+        if calls > len(opened):
+            events.note(PYARMOR_LIMIT)  # More calls than payloads: one of them is put together while the program runs.
+        if armor:
+            return inner[-1]
     if version and version != "version unknown":
         events.note(f"Compiled with Python {version}.")
-    release = minor in MAGICS and int.from_bytes(data[:2], "little") == MAGICS[minor]
-    chosen, decoded = (None, {}) if armor or version and not release else get_version((root, parser.codes), version, hint, reader)
     vm = Machine(reader, chosen, decoded)
     result, prior, doubt = Unknown("compiled code"), getattr(reader, "python_minor", None), reader.doubt
     if chosen:
@@ -954,7 +968,7 @@ class Machine:
                 value = stack.pop() if op == "RETURN_VALUE" else name
                 if value is not None:
                     self.add(code, pos, f"return {display(value)}")
-                if code["flags"] & 0x20:
+                if code["flags"] & 0x220:  # A generator, also an async one.
                     return False, iter(yielded)
                 return False, value
             if op == "PUSH_NULL":
@@ -1105,6 +1119,29 @@ class Machine:
                     if trips >= MAX_TURNS * 80:
                         return False, Unknown("loop")
                 return True, target
+            elif op == "GET_AITER":
+                value = stack.pop()
+                stack.append(Unknown("async iterator") if isinstance(value, Instance) else
+                             value if isinstance(value, Unknown) else reader.each(value))
+            elif op == "GET_ANEXT":
+                iterator, value = stack[-1], STOP
+                if not isinstance(iterator, Unknown):
+                    value = next(iterator, STOP)
+                elif not waiting.get((pos, id(iterator))):
+                    waiting[pos, id(iterator)] = 1
+                    value = Unknown(f"{iterator.name} item")
+                if value is STOP or isinstance(iterator, Unknown):
+                    # The loop ends with an exception, and the instruction that takes it is where the program goes on.
+                    end = handler(pos, Unknown("StopAsyncIteration"))
+                    if not end or body[end[0]][0] != "END_ASYNC_FOR":
+                        raise Unsupported(op)
+                    beyond, rest = body[end[0]][3], stack[:-1]
+                    if value is STOP:
+                        stack[:], blocks[:] = rest, end[2]
+                        return True, beyond
+                    fork(beyond, rest, end[2])
+                    reader.doubt += 1
+                stack.append(value)
             elif op == "GET_ITER":
                 value = stack.pop()
                 stack.append(value if isinstance(value, Unknown) else reader.each(value))
@@ -1277,7 +1314,7 @@ class Machine:
                 value = stack[-1]
                 if minor < 12:
                     stack.pop()
-                if code["flags"] & 0x80 or isinstance(value, Unknown):
+                if code["flags"] & 0x280 or isinstance(value, Unknown):
                     stack.append(value)
                 else:
                     yielded.extend(spread(value))
@@ -1310,6 +1347,11 @@ class Machine:
             elif op == "CALL_INTRINSIC_1" and arg == 2:
                 globals_.setdefault("*", []).append(reader.name_of(stack.pop()))
                 stack.append(None)
+            elif op == "CALL_INTRINSIC_1" and arg in (3, 4, 5, 6):
+                if arg == 6:  # 3 to 5 only wrap an exception or a value, or are a plus sign.
+                    if not isinstance(stack[-1], list):
+                        raise Unsupported(op)
+                    stack.append(tuple(stack.pop()))
             else:
                 raise Unsupported(op)
             return True, after

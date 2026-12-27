@@ -3,6 +3,7 @@
 Format facts come from the write-ups and projects credited in THIRD_PARTY.md. Keys come from the runtime library next to the script.
 """
 
+import re
 import struct
 import time
 from types import SimpleNamespace
@@ -19,6 +20,11 @@ OBFUSCATED = 0x20000000
 FILLER = {13: 30, 14: 27}
 TIMES_2, TIMES_3 = (bytes(MIX[factor][value] for value in SBOX) for factor in (2, 3))
 BCC_NOTE = "PyArmor compiled some functions to machine code (BCC mode), and Peelback does not read those."
+MIX_NOTE = ("Some bytes in this script start like constants that PyArmor encrypts (--mix-str). Nothing shows that this option was used, "
+            "so Peelback left them as they are.")
+# What may go with the wrapper, next to its marker calls. None of it is a step of the script.
+BOOKKEEPING = {"NOP", "PUSH_NULL", "LOAD_CONST", "POP_BLOCK", "SETUP_FINALLY", "BEGIN_FINALLY", "CALL_FINALLY", "END_FINALLY", "PUSH_EXC_INFO",
+               "COPY", "POP_EXCEPT", "RERAISE", "RETURN_VALUE", "RETURN_CONST", "JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACKWARD"}
 JUMP_SETUP = ("SETUP_FINALLY", "SETUP_WITH", "SETUP_ASYNC_WITH")
 ENDS = ("RETURN_VALUE", "RETURN_CONST", "RAISE_VARARGS", "RERAISE", "JUMP_FORWARD", "JUMP_ABSOLUTE", "JUMP_BACKWARD",
         "JUMP_BACKWARD_NO_INTERRUPT")
@@ -148,16 +154,40 @@ def _open_body(code, key, mask, minor):
         code["code"] = bytes(body)
 
 
-def _strings(value, key, nonce, seen):
-    """Constants that the mix-str option encrypted start with a marker byte: 0x81 to 0x84. The low bit means text."""
+def _marked(value, seen):
+    """The bytes among constants that start with the marker of a constant that the mix-str option encrypted: 0x81 to 0x84."""
     if isinstance(value, bytes) and len(value) > 1 and 0x81 <= value[0] <= 0x84:
-        plain = ctr(key, nonce, value[1:])
-        if not value[0] & 1:
-            return plain
-        try:
-            return plain.decode("utf-8", "surrogatepass")
-        except UnicodeDecodeError:
-            return value
+        yield value
+    elif type(value) is tuple and id(value) not in seen:
+        seen.add(id(value))
+        for item in value:
+            yield from _marked(item, seen)
+
+
+def _plain(value, key, nonce):
+    """What a marked constant holds. The low bit of the marker means text. None when it is no text."""
+    plain = ctr(key, nonce, value[1:])
+    try:
+        return plain.decode("utf-8", "surrogatepass") if value[0] & 1 else plain
+    except UnicodeDecodeError:
+        return None
+
+
+def _mixed(codes, key, nonce):
+    """Whether the script was made with mix-str. Nothing else says so, and an ordinary constant can start with the same byte.
+
+    The proof is that 8 bytes become readable text, in one constant or in all of them together: other bytes become noise.
+    """
+    marked = {value for code in codes for value in _marked(code["consts"], set()) if value[0] & 1}
+    readable = {value for value in marked if (text := _plain(value, key, nonce)) and all(char.isprintable() or char in "\t\r\n" for char in text)}
+    return any(len(value) > 8 for value in readable) or readable == marked and sum(len(value) - 1 for value in marked) >= 8
+
+
+def _strings(value, key, nonce, seen):
+    """The constants of a script that was made with mix-str, decrypted."""
+    if isinstance(value, bytes) and any(_marked(value, seen)):
+        plain = _plain(value, key, nonce)
+        return value if plain is None else plain
     if type(value) is tuple and id(value) not in seen:
         seen.add(id(value))
         return tuple(_strings(item, key, nonce, seen) for item in value)
@@ -165,7 +195,10 @@ def _strings(value, key, nonce, seen):
 
 
 def unprotect(payload, keys, deadline):
-    """Decrypt one payload. Returns the module code, all code records, the Python version and notes. Raises ValueError with a sentence."""
+    """Decrypt one payload. Raises ValueError with a sentence.
+
+    Returns the module code, all code records, the Python version, whether constants were encrypted by themselves, and notes.
+    """
     notes = []
     if len(payload) > MAX_PAYLOAD:
         raise ValueError("The protected data is larger than Peelback opens.")
@@ -205,10 +238,12 @@ def unprotect(payload, keys, deadline):
                 continue
             for code in parser.codes:
                 _open_body(code, key, mask, minor)
-                code["consts"] = tuple(_strings(value, key, mix, set()) for value in code["consts"])
+            if mixed := _mixed(parser.codes, key, mix):
+                for code in parser.codes:
+                    code["consts"] = tuple(_strings(value, key, mix, set()) for value in code["consts"])
         except (ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError):
             continue
-        return root, parser.codes, minor, notes
+        return root, parser.codes, minor, mixed, notes
     raise ValueError("The key in the runtime library does not open this script: it is from another build, "
                      "or the script needs an outer key or a certain machine.")
 
@@ -220,13 +255,22 @@ class Row:
         self.op, self.arg, self.detail, self.target, self.catch, self.gone = op, arg, detail, None, None, False
 
 
+MARKER = re.compile(r"__pyarmor_(enter|exit|assert)_\d+__")
+
+
+def _marker(row):
+    """Which of PyArmor's own names an instruction loads."""
+    found = MARKER.fullmatch(row.detail) if row.op == "LOAD_CONST" and isinstance(row.detail, str) else None
+    return found and found[1]
+
+
 def restore(code, minor, reader):
     """Take the wrapper out of a protected function: the enter and leave calls and the try block around the body.
 
     Leaves the record as it is when it has no wrapper. Raises Unsupported for a shape that it does not know.
     """
     code["flags"] &= ~OBFUSCATED
-    if not any(isinstance(value, str) and value.startswith("__pyarmor_") for value in code["consts"]):
+    if not any(isinstance(value, str) and MARKER.fullmatch(value) for value in code["consts"]):
         return
     found, handlers = instructions({**code, "code": _filled(code["code"], minor)}, minor, reader)
     starts = sorted(found)
@@ -245,26 +289,46 @@ def restore(code, minor, reader):
             index += 1
         return index
 
-    def calls(prefix):
+    def calls(kind):
         """The stretches of code that call one of PyArmor's marker names, from the first load to the dropped result."""
         for index, row in enumerate(rows):
-            if row.op == "LOAD_CONST" and isinstance(row.detail, str) and row.detail.startswith(prefix):
+            if _marker(row) == kind:
                 first = index - 1 if index and rows[index - 1].op == "PUSH_NULL" else index
-                for end in range(index + 1, min(index + 12, len(rows))):
-                    if rows[end].op == "POP_TOP":
-                        yield first, end
-                        break
-                else:
+                end = next((at for at in range(index + 1, min(index + 12, len(rows))) if rows[at].op == "POP_TOP"), index)
+                shape = [item.op for item in rows[index + 1:end] if item.op not in ("NOP", "PUSH_NULL", "PRECALL")]
+                given = [item.detail for item in rows[index + 1:end] if item.op == "LOAD_CONST"]
+                # It takes one constant, which is bytes. Anything else in its place is a step of the script.
+                if shape not in (["LOAD_CONST", "CALL"], ["LOAD_CONST", "CALL_FUNCTION"],
+                                 ["LOAD_CONST", "BUILD_TUPLE", "CALL_FUNCTION_EX"]) or not isinstance(given[0], bytes):
                     raise Unsupported("marker call")
+                yield first, end
 
-    entered, wrapper = list(calls("__pyarmor_enter_")), None
-    leaves = list(calls("__pyarmor_exit_"))
-    if len(entered) != 1 or not leaves:
+    entered, wrapper = list(calls("enter")), None
+    leaves = list(calls("exit"))
+    if not entered and not leaves:  # The options --no-wrap and --obf-code 0 leave only the checks of --assert-call.
+        _drop_asserts(rows, minor)
+        _finish(code, rows, minor, None, False)
+        return
+    if len(entered) != 1:
         raise Unsupported("wrapper")
     first, end = entered[0]
     outer = None
     for row in rows[first:end + 1]:
         row.gone = True
+    # What PyArmor stores for its own checks at the start of a body
+    for row, following in zip(rows, rows[1:]):
+        if _marker(row) == "assert" and following.op.startswith("STORE_") and following.detail == "__assert_armored__":
+            if any(item.op.startswith("LOAD_") and item.op.partition("_")[2] == following.op.partition("_")[2] and item.arg == following.arg
+                   for item in rows):
+                raise Unsupported("assert name")  # The script itself uses it.
+            row.gone = following.gone = True
+    _drop_asserts(rows, minor)
+    if not leaves:  # The option --no-wrap: only the enter call stands in front of the body.
+        _finish(code, rows, minor, None, False)
+        return
+    index_of = {row: index for index, row in enumerate(rows)}
+    own = {row for first, last in leaves for row in rows[first:last + 1]}
+    steps = [index for index in _reached(rows, index_of) if not (rows[index].gone or rows[index] in own)]
     index = after(end + 1)
     if minor < 11:
         if rows[index].op != "SETUP_FINALLY":
@@ -295,13 +359,7 @@ def restore(code, minor, reader):
                 raise Unsupported("wrapper handler")
             wrapper = rows[start]
 
-    # What PyArmor stores for its own checks at the start of a body
-    for row, following in zip(rows, rows[1:]):
-        if (row.op == "LOAD_CONST" and isinstance(row.detail, str) and row.detail.startswith("__pyarmor_assert_")
-                and following.op in ("STORE_FAST", "STORE_NAME", "STORE_GLOBAL", "STORE_DEREF")):
-            row.gone = following.gone = True
-
-    index_of, patched = {row: index for index, row in enumerate(rows)}, []
+    patched = []
     # 3.8 calls a finally block as a routine. All returns of the body jump to one call of the wrapper's block.
     stubs = [index for index, row in enumerate(rows) if row.op == "CALL_FINALLY" and row.target is wrapper]
     returns.update(rows[index] for index in stubs)
@@ -334,11 +392,23 @@ def restore(code, minor, reader):
             index += 1
     # Before 3.10 CPython keeps code that never runs, so only what the patched returns left behind goes.
     _sweep(rows, index_of, None if minor >= 10 else patched)
+    # A step that could run before and cannot any more is not the wrapper's own.
+    left = _reached(rows, index_of)
+    if any((rows[index].gone or index not in left) and rows[index].op not in BOOKKEEPING for index in steps):
+        raise Unsupported("step in the wrapper")
     if minor < 10:
         _drop_end(rows)
+    _finish(code, rows, minor, outer, True)
+
+
+def _finish(code, rows, minor, outer, wrapped):
+    """Write the function again from the instructions that are left."""
     body = [row for row in rows if not row.gone and row.op != "NOP"]
     if not body:
         raise Unsupported("empty body")
+    guarded = {row.catch[0] for row in body if row.catch}
+    if any(row.gone and row.catch and not row.catch[0].gone and row.catch[0] not in guarded for row in rows):
+        raise Unsupported("marker in a try block")  # The script's own block held nothing else, so its handler would never be reached.
     forward = {}
     pending = []
     for row in rows:
@@ -367,14 +437,16 @@ def restore(code, minor, reader):
                     other.catch = (row.target, *other.catch[1:])
             del body[index]
     if minor >= 11:
+        if not wrapped:  # What catches the start of the body stays as it is.
+            outer = next((row.catch for row in body if row.op == "RESUME" and row.arg == 0), None)
         _move_resume(body, outer)
-    if minor in (12, 13):
+    if minor in (12, 13) and wrapped:
         body = _constant_returns(body, code["consts"])
-    if minor >= 10:
+    if minor >= 10 and wrapped:
         body = _copied_returns(body, code["consts"], minor)
         _sweep(body, {row: index for index, row in enumerate(body)})
         body = [row for row in body if not row.gone]
-    if minor >= 12:
+    if minor >= 12 and wrapped:
         # A yield counts the except blocks around it, and the wrapper was one.
         for row, following in zip(body, body[1:]):
             if minor == 12 and row.op == "YIELD_VALUE" and row.arg > 1:
@@ -385,6 +457,73 @@ def restore(code, minor, reader):
     wrapper_only = {row.arg for row in rows if row.gone and row.op in CONST_OPS}
     _reindex(code, body, minor, wrapper_only)
     _assemble(code, body, minor)
+
+
+# What the instructions of an expression without a branch take from the stack and put on it.
+CALLS = {"CALL": 1, "CALL_FUNCTION": 0, "CALL_METHOD": 1, "CALL_KW": 2, "CALL_FUNCTION_KW": 1}
+
+
+def _stack_change(row, minor):
+    op, arg = row.op, row.arg
+    if op in CALLS:
+        return -arg - CALLS[op]
+    if op in ("NOP", "PRECALL", "KW_NAMES", "CONVERT_VALUE", "FORMAT_SIMPLE", "EXTENDED_ARG", "CACHE") or op.startswith("UNARY_"):
+        return 0
+    if op == "LOAD_GLOBAL":
+        return 1 + (arg & 1 if minor >= 11 else 0)
+    if op == "LOAD_ATTR":
+        return arg & 1 if minor >= 12 else 0
+    if op == "LOAD_FAST_LOAD_FAST":
+        return 2
+    if op in ("LOAD_CONST", "LOAD_SMALL_INT", "LOAD_NAME", "LOAD_FAST", "LOAD_FAST_CHECK", "LOAD_FAST_BORROW", "LOAD_DEREF", "LOAD_CLASSDEREF",
+              "LOAD_CLOSURE", "LOAD_METHOD", "PUSH_NULL"):
+        return 1
+    if op in ("COMPARE_OP", "CONTAINS_OP", "IS_OP", "LIST_EXTEND", "SET_UPDATE", "DICT_UPDATE", "DICT_MERGE", "FORMAT_WITH_SPEC") or op.startswith("BINARY_") and (
+            op != "BINARY_SLICE"):
+        return -1
+    if op in ("BUILD_LIST", "BUILD_TUPLE", "BUILD_SET", "BUILD_STRING"):
+        return 1 - arg
+    if op == "BUILD_MAP":
+        return 1 - 2 * arg
+    if op == "FORMAT_VALUE":
+        return -(arg >> 2 & 1)
+    raise Unsupported("assert call")
+
+
+def _drop_asserts(rows, minor):
+    """The option --assert-call puts a check around the name of each function that is called: check(name)(...) for name(...)."""
+    for index in range(len(rows) - 1, -1, -1):  # The innermost first: what is called can be the result of a call.
+        row = rows[index]
+        if row.gone or _marker(row) != "assert":
+            continue
+        inside, depth = [], 0
+        for item in rows[index + 1:]:
+            if item.gone:
+                continue
+            if minor >= 13 and not inside and item.op == "PUSH_NULL" and not row.gone:  # It belongs to the check.
+                row.gone = item.gone = True
+                continue
+            if item.op in ("CALL", "CALL_FUNCTION") and item.arg == 1 and depth == 1:
+                break
+            depth += _stack_change(item, minor)
+            if depth < 1 and item.op not in ("PRECALL", "NOP", "EXTENDED_ARG", "CACHE"):
+                raise Unsupported("assert call")
+            inside.append(item)
+        else:
+            raise Unsupported("assert call")
+        end = rows.index(item, index)
+        row.gone = item.gone = True
+        if inside and inside[-1].op == "PRECALL":
+            inside.pop().gone = True
+        if minor in (11, 12):  # The null for the check stands in front of it, and the one for the function before that.
+            if not index or rows[index - 1].op != "PUSH_NULL":
+                raise Unsupported("assert call")
+            rows[index - 1].gone = True
+        # The compiler writes the name of a function that is called and the null with it as one instruction.
+        null = rows[index - 2] if minor in (11, 12) and index > 1 else rows[end + 1] if minor >= 13 and end + 1 < len(rows) else None
+        names = [item for item in inside if item.op != "NOP"]
+        if null is not None and null.op == "PUSH_NULL" and not null.gone and len(names) == 1 and names[0].op == "LOAD_GLOBAL":
+            null.gone, names[0].arg = True, names[0].arg | 1
 
 
 def _filled(raw, minor):
@@ -429,11 +568,8 @@ def _drop_pops(rows, index_of):
             index += 1
 
 
-def _sweep(rows, index_of, patched=None):
-    """Keep only what can be reached. The patched exits leave some instructions behind that never run.
-
-    With patched returns named, only the unreachable instructions that follow one of them go.
-    """
+def _reached(rows, index_of):
+    """The places of all instructions that the start of the function leads to."""
     seen, todo = set(), [0]
     while todo:
         index = todo.pop()
@@ -448,6 +584,15 @@ def _sweep(rows, index_of, patched=None):
                 if row.op in ENDS:
                     break
             index += 1
+    return seen
+
+
+def _sweep(rows, index_of, patched=None):
+    """Keep only what can be reached. The patched exits leave some instructions behind that never run.
+
+    With patched returns named, only the unreachable instructions that follow one of them go.
+    """
+    seen = _reached(rows, index_of)
     if patched is None:
         dead = (index for index in range(len(rows)) if index not in seen)
     else:
@@ -737,12 +882,16 @@ def open_script(payload, keys, deadline):
 
     reader, partly = SimpleNamespace(step=step), 0
     try:
-        root, codes, minor, notes = unprotect(payload, keys, deadline)
+        root, codes, minor, mixed, notes = unprotect(payload, keys, deadline)
         for code in codes:
             try:
                 restore(code, minor, reader)
             except (Unsupported, *DAMAGED):
                 partly += 1
+        # What PyArmor gives to its own marker calls is not looked at: it is left only where the wrapper is, too.
+        if not mixed and any(any(_marked(code["consts"], set())) for code in codes if not any(
+                isinstance(value, str) and MARKER.fullmatch(value) for value in code["consts"])):
+            notes = [*notes, MIX_NOTE]
         data = compiled_file(root, minor)
     except Cut:
         raise ValueError("Opening the protected code took too long and was stopped.") from None

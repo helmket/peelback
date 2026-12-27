@@ -129,6 +129,27 @@ asyncio.run(run(label))
         self.assertEqual(done(found), [])
 
     @unittest.skipUnless(8 <= VERSION <= 14, "CPython 3.8 to 3.14")
+    def test_async_loops_and_what_follows_them(self):
+        found = inspect(pyc("""
+import asyncio, subprocess
+async def names():
+    yield 'one'
+    await asyncio.sleep(0)
+    yield 'two'
+async def run(source):
+    async for name in names():
+        subprocess.run(['echo', name])
+    subprocess.run(['echo', *[name async for name in names()]])
+    async for name in source.lines():
+        subprocess.run(['echo', name])
+    subprocess.run(['echo', 'last'])
+asyncio.run(run(asyncio.Queue()))
+"""))
+        self.assertEqual(done(found)[:3], [("run", "echo one"), ("run", "echo two"), ("run", "echo one two")], found.notes)
+        self.assertIn("echo last", [item["detail"] for item in found.actions])
+        self.assertFalse(any("could not follow" in note for note in found.notes), found.notes)
+
+    @unittest.skipUnless(8 <= VERSION <= 14, "CPython 3.8 to 3.14")
     def test_uncertain_paths_keep_mutable_values_apart(self):
         found = inspect(pyc("""
 import subprocess
