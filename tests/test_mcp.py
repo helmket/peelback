@@ -300,6 +300,8 @@ class MCPTests(unittest.TestCase):
         self.assertEqual(summary["score"], {**score, "reasons": [{"points": 40, "what": "Starts a program", "detail": "d" * 500 + "..."}]})
         FakeHandler.score = {"value": 0, "level": "low", "text": "Nothing found.", "reasons": []}
         self.assertEqual(self.value("unpack_file", path=str(self.source))["score"], FakeHandler.score)
+        FakeHandler.score = {"value": 0, "level": "unknown", "text": "Peelback was stopped before the end.", "reasons": [], "limit": "A time limit."}
+        self.assertEqual(self.value("unpack_file", path=str(self.source))["score"], FakeHandler.score)
         for change in ({"value": 101}, {"value": True}, {"level": "none"}, {"text": None}, {"reasons": {}}, {"limit": 3},
                        {"reasons": [{**reason, "points": "40"}]}):
             with self.subTest(change=change):

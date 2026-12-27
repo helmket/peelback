@@ -213,8 +213,8 @@ POWERSHELL_VALUES = re.compile(r"(?<!\S)-(?:e[px]|w|v|inp|o|psc|conf)\w*\s+\S+",
 POWERSHELL_ARGUMENTS = re.compile(r"-(?:argumentlist|args)\s+('[^']*'|\"[^\"]*\"|\S+)", re.I)
 # PowerShell with its options, and the quote that begins its code when all of that is in quotes.
 POWERSHELL_RUNS = re.compile(r'(?:"[^"]*?\b(?:powershell|pwsh)(?:\.exe)?"|(?:[^\s"]*[\\/])?(?:powershell|pwsh)(?:\.exe)?)(?=\s|$)', re.I)
-PS_HERE = r"""@"[ \t]*\r?\n.*?(?:(?<=\n)"@(?=\s|[;|]|$)|\Z)|@'[ \t]*\r?\n.*?(?:(?<=\n)'@(?=\s|[;|]|$)|\Z)"""
-PS_TOKEN = re.compile(PS_HERE + r"""|'(?:''|[^'])*'|"(?:\x60.|[^"\x60])*"|\x60.|[^\s,'"]+""", re.S)
+PS_HERE = r"""@"[ \t]*\r?\n.*?(?:(?<=\n)"@|\Z)|@'[ \t]*\r?\n.*?(?:(?<=\n)'@|\Z)"""
+PS_TOKEN = re.compile(PS_HERE + r"""|'[^']*(?:''[^']*)*'|"[^"\x60]*(?:\x60.[^"\x60]*)*"|\x60.|[^\s,'"]+""", re.S)
 PS_START = re.compile(r"^(?:start-process|saps|start)(?=\s|$)", re.I)
 PS_REGISTRY = {"sp": "set-itemproperty", "rp": "remove-itemproperty", "clp": "clear-itemproperty"}
 
@@ -330,8 +330,9 @@ def split_command_line(text):
             continue
         value, quoted = "", False
         while position < len(text) and (quoted or text[position] not in " \t"):
-            slashes = re.match(r"\\*", text[position:]).end()
-            position += slashes
+            plain = re.compile(r'[^\\" \t]*').match(text, position)  # What has no meaning of its own.
+            slashes = re.compile(r"\\*").match(text, plain.end()).end() - plain.end()
+            value, position = value + plain[0], plain.end() + slashes
             if position < len(text) and text[position] == '"':
                 value += "\\" * (slashes // 2)
                 if slashes % 2:

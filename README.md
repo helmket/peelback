@@ -46,6 +46,8 @@ Drop a file onto the page and choose **Unpack** beside its name. Peelback opens 
 | ZIP, TAR, RAR, 7z, CAB and other archives | Extracts them and analyzes the programs inside |
 | PyInstaller, Electron `.asar`, gzexe | Extracts them |
 | Base64, hex, data appended to a program, XOR | Decodes it |
+| PowerShell scripts (`.ps1`, `.psm1`) | Removes the disguise, says what the script does and saves the code and files that it hides |
+| Python protected with PyArmor 8 or 9 | Opens it with the key from its runtime library, when both are in one ZIP or program |
 
 [How it works](docs/how-it-works.md#what-peelback-unpacks) has the full list. The [test results](tests/REAL_SAMPLES.md) show how 24 packer families compared with the original programs.
 
@@ -60,6 +62,7 @@ The containers that open your files have no network and only limited rights. The
 - The test results are no forecast for other packers or other versions.
 - Each upload has size and [time limits](docs/how-it-works.md#limits-and-times), so large or slow files can be cut short.
 - Of encrypted archives, Peelback can open only ZIP files, with the right password.
+- [PowerShell](docs/how-it-works.md#powershell-scripts) and [PyArmor](docs/how-it-works.md#python-protected-with-pyarmor) have limits of their own.
 - Some [optional analysis tools](docs/analysis-tools.md) have had little testing.
 - The amd64 image does not work on Apple Silicon Macs. The default arm64 image does.
 

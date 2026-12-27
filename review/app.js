@@ -843,7 +843,8 @@ function scorePanel({value,level,text:sentence,reasons,limit}) {
   bar.firstChild.style.width = value + '%';
   bar.setAttribute('aria-hidden','true');
   const out = panel(title('How suspicious this looks'),
-    el('p','score',el('strong','',value + ' of 100'),', ' + level + ' suspicion'),bar,text(sentence));
+    level === 'unknown' ? el('p','score',el('strong','','Not known')) :
+      el('p','score',el('strong','',value + ' of 100'),', ' + level + ' suspicion'),level === 'unknown' ? '' : bar,text(sentence));
   if (reasons.length) out.append(el('ul','reasons',...reasons.map(({points,what,detail}) =>
     el('li','',el('span','points',points + (Math.abs(points) === 1 ? ' point' : ' points')),
       el('div','',el('strong','',what),detail ? el('span','detail',detail) : '')))));

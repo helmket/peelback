@@ -896,6 +896,7 @@ test('a score is shown only when it is complete', () => {
   const score = {value:72,level:'very-high',text:'It sends data away.',
     reasons:[{points:40,what:'Sends data',detail:'https://example.invalid'}]};
   assert.equal(engine.suspicion({score}).level,'very high');
+  assert.equal(engine.suspicion({score:{...score,value:0,level:'unknown',reasons:[]}}).level,'unknown');
   assert.equal(engine.suspicion({score:{...score,value:0,reasons:[],limit:'The program is still packed.'}}).limit,
     'The program is still packed.');
   for (const broken of [undefined,null,'72',{...score,value:101},{...score,value:-1},{...score,value:1.5},{...score,level:'extreme'},

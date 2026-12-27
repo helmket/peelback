@@ -12,7 +12,7 @@ import time
 from unpack_batch import BATCH_CARET, BATCH_DYNAMIC, BATCH_PERCENT, BATCH_TOOLS, CMD_BUILTINS, CMD_RUNS, BatchFiles
 from unpack_batch import _cmd_body
 from unpack_desktop import ENVIRONMENT
-from unpack_shell import FILE_VERBS, Shell, World, _changed, _script_string, _statements
+from unpack_shell import FILE_VERBS, Shell, World, _changed, _script_string, _statements, fetches
 from unpack_source import ENDINGS
 from unpack_start import MAX_COMMAND_LINE, USER_HOME, _stem, cmd_head, registry_start, shell_path, split_command_line, start_target
 
@@ -464,20 +464,14 @@ class _Reader(BatchFiles, Shell):
 
         urls = [match[0] for arg in args for match in [URL.search(arg)] if match]
         if tool in ("curl", "wget"):
-            self._fetch(tool, args, urls, may)
+            self._fetch(tool, args, may)
         elif tool == "bitsadmin":
-            for at, arg in enumerate(args[:-1]):
-                if URL.match(arg):
-                    book.action("download", f"{_shown(arg)} to {self._full(args[at + 1])}", may)
-                    events.used("bitsadmin.exe.download")
+            self._fetch(tool, args, may)
             if "/setnotifycmdline" in low:
                 book.action("persist", command, may)
         elif tool == "certutil":
             if urls and any(arg.lstrip("-/") in ("urlcache", "verifyctl") for arg in low):
-                target = args[-1] if not URL.search(args[-1]) and args[-1][:1] not in "-/" else ""
-                if args[-1].casefold() != "delete":
-                    book.action("download", _shown(urls[0]) + (f" to {self._full(target)}" if target else ""), may)
-                    events.used("certutil.exe.download")
+                self._fetch(tool, args, may)
             elif any(arg.lstrip("-/") in ("decode", "decodehex") for arg in low):
                 book.note("It uses certutil to turn encoded text into a file.")
         elif tool in ("powershell", "pwsh"):
@@ -560,42 +554,13 @@ class _Reader(BatchFiles, Shell):
                 "/flushdns", "/release", "/renew", "/registerdns"}:
             book.action("checks", command, may)
 
-    def _fetch(self, tool, args, urls, may):
-        book, events = self.book, self.book.events
-        outputs, sends, flag = [], [], ""
-        for arg in args:
-            if flag:
-                if flag in ("-o", "--output", "--output-document"):
-                    outputs.append(arg)
-                elif flag in ("-d", "-F", "-T", "--data", "--data-raw", "--data-binary", "--form", "--upload-file", "--post-file",
-                              "--post-data"):
-                    sends.append(arg)
-                flag = ""
-            elif arg in ("-o", "--output", "-d", "-F", "-T", "-H", "-A", "-u", "-x", "-X", "-e", "-b", "-c", "-K", "-m",
-                         "--data", "--data-raw", "--data-binary", "--form", "--upload-file", "--header", "--user-agent", "--user",
-                         "--proxy", "--request", "--url", "--output-document", "--post-file", "--post-data", "--connect-timeout"):
-                flag = arg if arg != "--url" else ""
-            elif arg.startswith(("--output=", "--output-document=")):
-                outputs.append(arg.partition("=")[2])
-            elif arg == "-O" and tool == "curl" or arg == "--remote-name":
-                outputs.append(None)
-            elif re.fullmatch(r"-[a-zA-Z]*o", arg) and tool == "curl" or arg == "-O":
-                flag = "-o"
-        if not urls:  # An address without a protocol is still an address.
-            urls = [arg for arg in args if re.fullmatch(r"[\w-]+(?:\.[\w-]+)+(?::\d+)?/\S*", arg)]
-        for at, url in enumerate(urls[:16]):
-            if sends:
-                book.action("send", f"{_shown(url)} ({_shown(' '.join(sends))})", may)
-                events.used("curl.exe.download")
-                continue
-            path = outputs[at] if at < len(outputs) else ""
-            if path is None:
-                path = url.split("?")[0].rstrip("/").rpartition("/")[2]
-            target = f" to {self._full(path)}" if path and path not in ("-", "nul", "NUL") else ""
-            book.action("download" if target else "request", _shown(url) + target, may)
-            events.used("curl.exe.download")
-            if target:
-                self.world.affect(self._full(path), True)
+    def _fetch(self, tool, args, may):
+        for kind, url, target, data in fetches(tool, args):
+            detail = f" ({_shown(data)})" if data else f" to {self._full(target)}" if target and kind == "download" else ""
+            self.book.action(kind, _shown(url) + detail, may)
+            self.book.events.used(("curl" if tool == "wget" else tool) + ".exe.download")
+            if target and kind == "download" and tool in ("curl", "wget"):
+                self.world.affect(self._full(target), True)
 
     def _reg(self, args, low, after, may):
         book, events = self.book, self.book.events
@@ -610,6 +575,7 @@ class _Reader(BatchFiles, Shell):
             root = {"hkey_current_user": "hkcu", "hkey_local_machine": "hklm"}.get(root, root)
             if "/d" in low and registry_start(f"{root}\\{path}", name.casefold())[0] == "command":
                 book.action("persist", f"{where} = {_shown(value)}", may)
+                events.command(_shown(value), True)  # The code in it is taken out like that of a command that runs.
                 self.book.note("It sets a program to start again with Windows.")
             if re.search(r"disable(?:taskmgr|regedit|registrytools|antispyware|realtimemonitoring|cmd)|enablelua", name, re.I):
                 self.book.note("It turns off a tool or a protection of Windows through the registry.")

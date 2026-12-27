@@ -171,6 +171,25 @@ class ScoreTests(unittest.TestCase):
         self.assertTrue(any("inside another program" in item["what"] for item in result["reasons"]))
         self.assertEqual(sum(item["points"] for item in result["reasons"]), result["value"])
 
+    def test_a_download_to_an_unknown_path(self):
+        one_of_two, other = "‹%PUBLIC%\\a.exe or %PUBLIC%\\b.exe›", "‹%PUBLIC%\\a.exe or %PUBLIC%\\c.exe›"
+        scripts = "‹%PUBLIC%\\a.ps1 or %PUBLIC%\\b.ps1›"
+        for path, step, linked in (
+                (one_of_two, one_of_two, True), (one_of_two, f'"{one_of_two}" /q', True), ("‹d›\\a.exe", "cmd /c ‹d›\\a.exe", True),
+                ("‹%A% or %B%›\\a.exe", "‹%A% or %B%›\\a.exe", True), ("‹a ‹b› or c›\\a.exe", "‹a ‹b› or c›\\a.exe", True),
+                (scripts, "powershell -ep bypass -File " + scripts, True), ("%TEMP%\\‹n›.exe", "%TEMP%\\‹n›.exe", True),
+                (one_of_two, other, False), (one_of_two, "%PUBLIC%\\a.exe", False), ("‹d›\\a.exe", "‹e›\\a.exe", False),
+                ("‹d›\\a.exe", "‹d›\\b.exe", False), ("‹d›\\a.exe", "‹d›\\x\\a.exe", False), ("‹d›\\a.exe", "C:\\x\\‹d›\\a.exe", False),
+                ("%TEMP%\\‹n›.exe", "%TEMP%\\‹m›.exe", False), ("‹d›\\a.exe", "notepad ‹d›\\a.exe", False)):
+            with self.subTest(path=path, step=step):
+                self.assertEqual(score(("download", f"{URL} to {path}"), ("run", step))["level"], "very-high" if linked else "low")
+        for copied, level in ((one_of_two, "very-high"), (other, "low"), ("‹d›\\b.exe", "low")):
+            steps = ("download", f"{URL} to {one_of_two}"), ("copy", f"{copied} to C:\\x.exe"), ("run", "C:\\x.exe")
+            self.assertEqual(score(*steps)["level"], level)
+        for script in ("if ($q) { $x = 'C:\\a.exe' } else { $x = 'C:\\b.exe' }; iwr $u -OutFile $x; saps $x".replace("$u", URL),
+                       "$d = Get-Folder; iwr $u -OutFile \"$d\\a.exe\"; saps \"$d\\a.exe\"".replace("$u", URL)):
+            self.assertEqual(score_report(read(script.encode(), "powershell", "a.ps1", 20).report("powershell"))["level"], "very-high", script)
+
     def test_ordinary_combinations(self):
         capabilities = [{"abilities": [{"can": "write into other programs"}, {"can": "watch the keyboard or mouse"}]}]
         cases = [
@@ -233,6 +252,25 @@ class ScoreTests(unittest.TestCase):
             result = score_report(report)
             self.assertIn(key, result["limit"])
             self.assertEqual(result["text"], "Peelback saw nothing that stands out.")
+
+    def test_a_script_that_was_not_read_is_not_low(self):
+        stopped = {"format": "powershell", "warnings": ["a.ps1: Reading this program took too long and was stopped, so this list can be incomplete."]}
+        result = score_report(stopped)
+        self.assertEqual((result["value"], result["level"]), (0, "unknown"))
+        self.assertIn("time limit", result["limit"])
+        self.assertEqual(score_report({}, [("a.ps1", {"score": result})])["level"], "unknown")
+        # A harmless step or a small sign does not make it low, and a clear sign still counts.
+        for behavior, level in (([{"kind": "read", "detail": "C:\\a.txt"}], "unknown"), ([{"kind": "append", "detail": "C:\\log.txt"}], "unknown"),
+                                ([{"kind": "read", "detail": PASSWORDS}, {"kind": "send", "detail": URL}], "very-high")):
+            result = score_report({**stopped, "behavior": behavior})
+            self.assertEqual(result["level"], level)
+            self.assertIn("time limit", result["limit"])
+        for note in ("The script is larger or runs longer than Peelback follows", "Peelback failed on a part of this script"):
+            self.assertEqual(score_report({"about": {"text": [note + ", so this list can be incomplete."]}})["level"], "unknown")
+        self.assertEqual(score_report({"warnings": ["A loop in it has no end, so the script keeps running."]})["level"], "low")
+        small = {"score": {"value": 5, "level": "low", "text": "Little.", "reasons": []}}
+        for nested in ([("a.ps1", {"score": score_report(stopped)}), ("b.ps1", small)], [("b.ps1", small), ("a.ps1", {"score": score_report(stopped)})]):
+            self.assertEqual(score_report({}, nested)["level"], "unknown")
 
     def test_nested_uses_one_score_and_preserves_inner_name(self):
         child = {"score": score(("read", PASSWORDS), ("send", URL))}

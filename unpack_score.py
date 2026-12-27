@@ -20,7 +20,10 @@ LEVELS = ((0, "low", "low", "Peelback saw nothing that stands out."),
           (15, "some", "some signs", "Peelback saw some signs that stand out."),
           (40, "high", "suspicious", "Peelback saw suspicious behavior."),
           (70, "very-high", "very suspicious", "Peelback saw strong signs of suspicious behavior."))
-LEVEL_WORDS = {level: words for _, level, words, _ in LEVELS}
+LEVEL_WORDS = {**{level: words for _, level, words, _ in LEVELS}, "unknown": "not known"}
+# What each reader of a script says in a note when it gave up on something, whatever stopped it, and when it left out commands.
+STOPPED = "so this list can be incomplete|did not get to these commands"
+NOT_KNOWN = "Peelback did not get through all of it and found little until then, so this score says nothing about the file."
 MAY_VERBS = {"Has": "have", "Uses": "use", "Tries": "try", "Watches": "watch", "Disguises": "disguise"}
 # These actions describe context that is insufficient to weigh even conditionally.
 NEUTRAL_ACTIONS = {"camera", "input", "install", "listen", "microphone", "native", "navigate", "offer", "screen"}
@@ -244,7 +247,26 @@ def _secret(e):
     return ((what, item) for pattern, what in SAVED for item in _matches(reads, pattern))
 
 
+def _same_unknown(command, path):
+    """Both texts with a plain name for each unknown value of the path, such as ‹a or b›, or None for another unknown folder."""
+    begins = path.startswith("‹")
+    if begins and path.replace("/", "\\").casefold() not in command.replace("/", "\\").casefold():
+        return None
+    number = 0xE000  # These characters have no meaning, so a script does not use them.
+    while value := re.search("‹[^‹›]*›", path):  # The inner one first, as in ‹a ‹b››.
+        name = chr(number) + (".ps1" if value[0].endswith(".ps1›") else "")  # PowerShell's -File only takes these.
+        command, path = (text.replace(value[0], name) for text in (command, path))
+        number += 1
+    if begins:  # The unknown value can be a folder, so it needs a place.
+        command = re.sub(r"(?<![^\s\"'=:,])" + re.escape(path[0]), lambda value: "C:\\" + value[0], command)
+        path = "C:\\" + path
+    return command, path
+
+
 def _starts(command, path):
+    if "‹" in path:
+        both = _same_unknown(command, path)
+        return bool(both and started_as(both[0], ntpath.normpath(both[1])))
     if not path.startswith(("/", "./", "../")):
         return bool(started_as(command, ntpath.normpath(path)))
     try:
@@ -362,7 +384,9 @@ def _downloads_run(e, downloads, linked):
                 yield _join(source, start)
             for copy in e("copy"):
                 original, _, target = copy[0].partition(" to ")
-                if not target or not _contains_path(original.replace("+", " "), ntpath.basename(path)):
+                # A name in one unknown folder says nothing about the same name in another one.
+                name = path if path.startswith("‹") else ntpath.basename(path)
+                if not target or not _contains_path(original.replace("+", " "), name):
                     continue
                 for start in starts(target):
                     yield _join(source, copy, start)
@@ -458,7 +482,7 @@ def _drops_msi(e):
 
 def _autostart(e):
     yield from e("autostart")
-    yield from _matches(e("write"), STARTUP + ".*" + PROGRAM + r"$")
+    yield from _matches(e("write", "append"), STARTUP + ".*" + PROGRAM + r"$")
     places = (*_matches(e("registry"), AUTOSTART),
               *_matches(e("persist", "run", "windows-tool"),
                         AUTOSTART + "|" + STARTUP + r"|scheduled task .* runs |schtasks(?:\.exe)?\s+/create\b|"
@@ -682,7 +706,7 @@ def _limit(report, layers):
             or item.get("depth_limit") or item.get("pe_report_omitted") or item.get("emulator_stopped") for item in parts)
             or report.get("transport_limited") or unicorn.get("emulator_error") or unicorn.get("ended") in ("crash", "settled", "waiting")
             or any(item.get("what") == "This list is not complete" for item in _records(report, "actions"))
-            or _find(r"java analysis limit|engine of peelback is not part|peelback failed on this program|list can be incomplete", notes)
+            or _find(r"java analysis limit|engine of peelback is not part|peelback failed on this program|list can be incomplete|did not get to these", notes)
             or _find(r"limit.*(?:left out|reached)|left out.*limit", _text(report.get("final_result_note")))):
         return "Peelback could only see part of the contents or behavior."
     if report.get("format") in ("pe", "elf", "mach-o", "wasm", "upx") and not unicorn.get("arch"):
@@ -744,6 +768,7 @@ def score_report(report, nested=(), layers=None, script_children=()):
         reasons.append({"points": points, "what": what, "detail": detail, **({"file": file} if file else {})})
         assigned += points
     _, level, _, words = next(item for item in reversed(LEVELS) if value >= item[0])
+    stopped = bool(_find(STOPPED, " ".join(map(_text, (*_items(report.get("warnings")), *_items(_dict(report.get("about")).get("text")))))))
     result = {"value": value, "level": level, "text": words, "reasons": reasons}
     own_limit = _limit(report, layers)
     limit = own_limit
@@ -753,12 +778,15 @@ def score_report(report, nested=(), layers=None, script_children=()):
         if type(child_value) is not int or not 0 <= child_value <= 100 or score.get("level") not in tuple(LEVEL_WORDS):
             continue
         limit = limit or _text(score.get("limit"))
+        stopped = stopped or score["level"] == "unknown"
         if child_value > result["value"]:
             file = _brief(name, 120)
             result = {**score, "reasons": [reason if reason.get("file") else
                        {**reason, "file": file, "detail": _brief(f"{file}: {_text(reason.get('detail'))}")}
                        for reason in _records(score, "reasons")]}
             limit = own_limit or _text(score.get("limit")) or limit
+    if stopped and result["level"] == "low":  # What was not read can be anything, so this never looks harmless.
+        result = {**result, "level": "unknown", "text": NOT_KNOWN}
     if limit:
         result["limit"] = limit
     return result

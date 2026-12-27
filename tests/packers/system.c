@@ -816,7 +816,8 @@ static void questions(void)
     CONTEXT context = {0};
     SYSTEM_BASIC_INFORMATION basic;
     SYSTEM_INFO system;
-    BYTE answer[2] = {9, 9}, name[1024];
+    BYTE answer[2] = {9, 9};
+    DECLSPEC_ALIGN(8) BYTE name[1024];  // Windows refuses a buffer that is not aligned for these questions.
     UNICODE_STRING *path = (UNICODE_STRING *)name;
     DWORD id = 0, code = 0;
 

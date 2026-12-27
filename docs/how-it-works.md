@@ -61,6 +61,45 @@ Peelback opens ZIP, ZIP self-extractors, TAR, gzip, bzip2, XZ, Zstandard, zlib, 
 
 Encrypted ZIP files open with the password you give, or with one of the usual sample passwords such as `infected`. When one file holds several ZIP archives, Peelback reads all of them, while many tools show only the first or the last. Data behind the end of an archive, or between two of them, becomes a layer of its own.
 
+### PowerShell scripts
+
+Upload a `.ps1` or `.psm1` file, or paste the code. Peelback reads the script statement by statement in the worker. It never starts PowerShell, and files, requests and programs are only stand-ins. You get:
+
+- **What it does:** each download, request, started program, scheduled task, registry change and similar step, with the values filled in. "May" marks a step that depends on something Peelback does not know, that nothing in the script calls, or that Windows only starts later, such as the command of a scheduled task or a Run key. What the script is started with is not known either, and after code that Peelback could not read, steps that use an older variable are marked in the same way.
+- **The code it hides:** each layer behind `Invoke-Expression`, encoded commands, Base64, GZip, Deflate, XOR, AES and TripleDES with a known key, format strings, reversed text and similar disguises. A layer in another language goes to the reader for that language.
+- **A readable version:** the script with constants worked out, aliases and odd spelling removed, and one statement on each line.
+
+It follows common uses of variables, functions, classes, pipelines, loops, tables, JSON, `-match` and streams. When a table, an object or a text that is built up changes in a way that it does not follow, the value becomes unknown. The report then names the step and shows how the value would be made, or what it can be: `‹A or B›`. Notes name the addresses in the script that no reported step uses, the commands that Peelback did not get to, those that it does not follow, and the calls, such as `$object.Invoke()`, where it could not tell what they do. Calls that hardly ever hide a step, such as `$row.Delete()`, stand in a note of their own ("but they rarely matter"), which does not lower the certainty of the score. When a script gives an alias another meaning or removes it, a command with that name shows the steps of each meaning, all marked "may". That includes a plain `Set-Alias cat C:\tools\bat.exe`: Windows PowerShell 5.1 refuses it, because nearly all of its own aliases have the option `AllScope`, and `cat` stays `Get-Content`. PowerShell 7 has [removed that option from most aliases](https://github.com/MicrosoftDocs/PowerShell-Docs/blob/main/reference/docs-conceptual/whats-new/differences-from-windows-powershell.md#remove-allscope-from-most-default-aliases), so there it works. With `-Option AllScope -Force` every version allows it, and only the new meaning shows. This is a model of the common parts of PowerShell, not PowerShell itself, so check a value against the script before you rely on it.
+
+What it cannot recover:
+
+- code or keys that come from the web, the command line or the machine at run time. The report names the address where it can. A value drawn at random is one example.
+- what happens inside .NET programs or C# code that the script loads. Peelback saves both, and reads .NET programs as layers of their own.
+- dates, decimal numbers, XML, CSV and `[uri]` objects, constructors that a class inherits, the order of a plain table, and .NET methods outside the common ones for text, lists, files, streams, encryption and the web
+- loops that need more work than the time limit allows. The report says so.
+
+### Python protected with PyArmor
+
+PyArmor encrypts Python code and ships a runtime library, `pyarmor_runtime.pyd` or `.so`, that decrypts it. Peelback recognizes these scripts and reads the key out of that library. It decrypts the code, takes PyArmor's wrapper out of each function and saves the result as `unprotected.pyc`. Then it reads that file like any compiled Python program. It loads and runs neither the library nor the script.
+
+Put the script and its `pyarmor_runtime_000000` folder into one ZIP. A PyInstaller program holds both already.
+
+| Input | Result |
+| --- | --- |
+| PyArmor 8 and 9, also with `--no-wrap`, `--assert-call`, `--assert-import`, `--private`, `--restrict`, `--enable jit`, an expiry date or a Windows runtime | Opened |
+| Script without its runtime library | Recognized. The key is missing. |
+| PyArmor 7 and older | Recognized, not opened |
+
+[The test results](../tests/REAL_SAMPLES.md#pyarmor) name the versions that were tried.
+
+What it cannot recover:
+
+- the names of local variables, line numbers and the source text. Names of functions, classes, attributes and globals are there.
+- functions compiled to machine code (`--enable bcc`). The report says so.
+- scripts whose runtime library does not hold the key, because it expects a key file of its own (`--outer`). What the trial makes with `--outer` opens, because the trial still puts the key in the library.
+- the original names after `--enable rft`, which renames them for good
+- constants that `--mix-str` encrypted, when they hold too little readable text (less than 8 bytes) to show that the option was used. Peelback leaves the bytes as they are and says so.
+
 ### Static triage
 
 Every Windows executable (a PE file) is also examined without running it:

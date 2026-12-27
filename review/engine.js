@@ -14,7 +14,7 @@ function reviewEngine() {
   // The scripts of these formats are made of commands rather than of calls into libraries.
   const isCommands = format => ['batch','powershell','vbscript','shell'].includes(format);
   const isCode = format => isCommands(format) || ['python','python-bytecode','javascript','java','java-class'].includes(format);
-  const levels = {low:'low', some:'some', high:'high', 'very-high':'very high'};
+  const levels = {low:'low', some:'some', high:'high', 'very-high':'very high', unknown:'unknown'};
 
   // How suspicious the program looks, or nothing when the report does not say it in full.
   function suspicion(doc) {

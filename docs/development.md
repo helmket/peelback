@@ -92,9 +92,19 @@ Read those files in that order. The tables below group the other modules.
 | [`unpack_script.py`](../unpack_script.py) | Reads what a script or command line starts. |
 | [`unpack_shell.py`](../unpack_shell.py) | What all script kinds share: files, variables and expressions. |
 | [`unpack_batch.py`](../unpack_batch.py) | Reads batch files and `cmd.exe` commands. |
-| [`unpack_powershell.py`](../unpack_powershell.py) | Reads PowerShell files and commands. |
+| [`unpack_powershell.py`](../unpack_powershell.py) | Works out what PowerShell statements do and which values they use. |
+| [`unpack_powershell_objects.py`](../unpack_powershell_objects.py) | Follows tables, classes, objects and built-up texts, which change in place. |
+| [`unpack_powershell_file.py`](../unpack_powershell_file.py) | Reads a PowerShell script that is the input itself: its steps, its layers and a readable version. |
 | [`unpack_wsh.py`](../unpack_wsh.py) | Interprets VBScript and JScript without touching anything real. |
 | [`unpack_wsh_syntax.py`](../unpack_wsh_syntax.py) | Parses VBScript and JScript and the files that hold them, such as HTA and WSF. |
+
+### Compiled Python and PyArmor
+
+| File | What it does |
+| --- | --- |
+| [`unpack_pyc.py`](../unpack_pyc.py) | Reads compiled Python 3.8 to 3.14 without running it. |
+| [`unpack_pyarmor.py`](../unpack_pyarmor.py) | Recognizes PyArmor scripts and finds the key in their runtime library. |
+| [`unpack_pyarmor_code.py`](../unpack_pyarmor_code.py) | Decrypts PyArmor 8 and 9 code, removes the wrapper and writes a `.pyc` file. |
 
 ## Tests
 
@@ -111,6 +121,8 @@ docker compose up -d --build && python3 -B -m unittest discover -s tests -p test
 `tests/test_system.py` checks the emulated Windows functions the same way. It compiles `tests/packers/system.c`, a program that asks 325 questions about memory, exceptions, threads, files, pipes, text, bitmaps and other parts of Windows. It expects every answer to be right in both emulators. To check the questions themselves, run the same program on Windows or with Wine.
 
 `tests/test_native.py` does this with `tests/questions_*.c`, which ask what sandbox checks ask. `tests/test_ui.py` does it with `tests/ui.c`, whose windows wait for a person.
+
+`tests/test_pyarmor.py` protects small scripts in PyArmor's format by itself, so it needs no PyArmor. To check Peelback against the real one, install the PyArmor trial in a virtual environment outside the repository and run `tests/rebuild_pyarmor_samples.py` with that environment's Python and a scratch folder. It protects its own samples with each option, opens them and compares every function with what Python compiles from the source.
 
 Browser tests live in `review/`, see the [web guide](../review/README.md#development).
 

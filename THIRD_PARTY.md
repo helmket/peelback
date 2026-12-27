@@ -28,7 +28,7 @@ Peelback uses these components. Licence files shipped in the image are under `/u
 
 ## PyArmor research
 
-Peelback uses its own bounded marker reader and existing Python bytecode reader. No PyArmor unpacker or runtime library is shipped.
+Peelback recognizes and opens PyArmor scripts with its own Python code and its existing bytecode reader. No PyArmor unpacker or runtime library is shipped.
 
 | Project | Licence | Support and method | Review |
 | --- | --- | --- | --- |
