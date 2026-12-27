@@ -89,6 +89,13 @@ class QueueTests(unittest.TestCase):
         thread.start()
         return thread, result
 
+    def assert_queue_empties(self):
+        # The service deletes the files of a job right after it has sent the reply.
+        end = time.monotonic() + 5
+        while (left := list(self.jobs.rglob("*.*"))) and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual(left, [])
+
     def test_local_interface(self):
         status, headers, page = self.server.request(path="/")
         self.assertEqual(status, 200)
@@ -122,7 +129,7 @@ class QueueTests(unittest.TestCase):
                 status, _, body = self.server.request(b"file")
                 self.assertEqual(status, code)
                 self.assertIn(message, body)
-                self.assertEqual(list(self.jobs.rglob("*.*")), [])
+                self.assert_queue_empties()
 
     def test_bytes_after_the_upload_do_not_busy_the_server(self):
         host = f"127.0.0.1:{self.server.server.server_port}"
@@ -151,7 +158,7 @@ class QueueTests(unittest.TestCase):
             # What only helps to repeat or debug a run stays out of the download.
             for name in archive.namelist():
                 self.assertNotRegex(name, r"session\.json|scripts\.zip|backend\.log|annotations/|unpacked\.meta")
-        self.assertEqual(list(self.jobs.rglob("*.*")), [])
+        self.assert_queue_empties()
         self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_an_oversized_result_still_returns_a_report(self):
